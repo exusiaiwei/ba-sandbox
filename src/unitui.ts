@@ -3,7 +3,7 @@ import { formatDist, type Overlay } from "./overlay";
 import { COLORS, type MarkColor, type Store } from "./store";
 import type { Tools } from "./tools";
 import { unitIcon } from "./icons";
-import { CAT_ZH, eyeHeight, loadUnits, NATION_ZH, observer, SPECS, specName, unitDef, type UnitDef } from "./units";
+import { airEnvelope, isAirDefense, CAT_ZH, eyeHeight, loadUnits, NATION_ZH, observer, SPECS, specName, unitDef, type UnitDef } from "./units";
 import { altitudeOf } from "./minis";
 import type { View } from "./view";
 
@@ -169,6 +169,19 @@ export class UnitUI {
     const obs = this.view.hf ? observer(u, this.view.hf, m.pts[0], m.garrison ?? true, air > 0 ? air : undefined, m.roof) : null;
     const inB = u.type === "Infantry" && (m.roof ?? 0) > 2;
     const curAlt = m.alt ?? (u.type === "Plane" ? "high" : "low");
+    // 防空：雷达开关、常显警戒区、两层包线和覆盖比例
+    const radarOn = m.radar ?? true;
+    const env = airEnvelope(u, radarOn);
+    const st = this.overlay.aaStats.get(m.id);
+    const aaHTML = env ? `<div class="aa">
+      <div class="aah"><b>防空警戒区</b>
+        ${u.radar ? `<label class="chk"><input type="checkbox" data-aa="radar" ${radarOn ? "checked" : ""}/>雷达${u.radar.fixed ? "（需停车）" : ""}</label>` : ""}
+        <label class="chk"><input type="checkbox" data-aa="zone" ${m.aaZone ?? isAirDefense(u) ? "checked" : ""}/>常显</label></div>
+      <table>${(["low", "high"] as const).map((k) => env[k].weapon > 0 ? `<tr><td><span class="dot ${k}"></span>${k === "low" ? "低空" : "高空"}</td>
+        <td class="r">射程 ${km(env[k].weapon)}</td><td class="r">探测 ${km(env[k].detect)}</td>
+        <td class="r">${st ? `覆盖 <b>${Math.round(st[k] * 100)}%</b>` : ""}</td></tr>` : "").join("")}</table>
+      <div class="note">覆盖 = 射程内视线能到达该高度目标的面积比例（地形、建筑、林地遮挡）。拖动单位实时重算，用来比较阵地位置。${u.radar ? `雷达倍率：低空 ×${u.radar.w[0]}、高空 ×${u.radar.w[1]}。` : ""}</div>
+    </div>` : "";
     card.hidden = false;
     card.innerHTML = `<h3><span class="ms">${unitIcon(u, m.color, 26)}</span>${esc(u.name)}</h3>
       <div class="sub">${NATION_ZH[u.nation] ?? ""} · ${CAT_ZH[u.cat] ?? u.cat} · ${esc(u.role ?? "")} · ${u.cost} 点</div>
@@ -180,6 +193,7 @@ export class UnitUI {
         ${obs ? `<dt>观察高度</dt><dd>离地 ${obs.eye.toFixed(1)} m${obs.inBuilding ? "（在建筑内，取楼高）" : air ? `（${curAlt === "low" ? "低空" : "高空"}飞行）` : ""}</dd>` : ""}
       </dl>
       <table>${weapons || `<tr><td class="sub">无武器</td></tr>`}</table>
+      ${aaHTML}
       <div class="opts">
         <label class="chk"><input type="checkbox" data-opt="rings" ${this.opts.rings ? "checked" : ""}/>射程圈</label>
         <label class="chk"><input type="checkbox" data-opt="viewshed" ${this.opts.viewshed ? "checked" : ""} ${canView ? "" : "disabled"}/>地形视野</label>
@@ -197,6 +211,8 @@ export class UnitUI {
         this.overlay.select(id, this.opts);
         this.renderCard();
       }));
+    card.querySelectorAll<HTMLInputElement>("input[data-aa]").forEach((el) =>
+      el.addEventListener("change", () => this.store.update(id!, el.dataset.aa === "radar" ? { radar: el.checked } : { aaZone: el.checked })));
     card.querySelectorAll<HTMLButtonElement>("button[data-alt]").forEach((el) =>
       el.addEventListener("click", () => this.store.update(id!, { alt: el.dataset.alt as "low" | "high" })));
     card.querySelectorAll<HTMLButtonElement>("button[data-rot]").forEach((el) =>

@@ -32,6 +32,39 @@ export interface UnitDef {
   specs: number[];
   /** 游戏标牌名（见 icons.ts） */
   label?: string;
+  /** 雷达：开雷达后低空/高空的武器射程倍率 w、光学（探测）倍率 o；fixed = 只能停车开 */
+  radar?: { w: [number, number]; o: [number, number]; fixed: boolean };
+}
+
+/** 一层空中目标的防空包线：武器射程、探测距离（引擎单位） */
+export interface AirLayer {
+  weapon: number;
+  detect: number;
+  weapons: string[];
+}
+
+/** 低空、高空两层的防空包线；radarOn 时按数据里的雷达倍率放大 */
+export function airEnvelope(u: UnitDef, radarOn: boolean): { low: AirLayer; high: AirLayer } | null {
+  const layer = (i: 0 | 1): AirLayer => {
+    let weapon = 0;
+    const names: string[] = [];
+    for (const w of u.weapons) {
+      const r = w.r[1 + i];
+      if (r <= 0) continue;
+      if (r > weapon) weapon = r;
+      const n = w.g && w.a ? w.a : w.n;
+      if (!names.includes(n)) names.push(n);
+    }
+    const k = radarOn && u.radar ? u.radar.w[i] : 1, ko = radarOn && u.radar ? u.radar.o[i] : 1;
+    return { weapon: weapon * k, detect: u.vision[1 + i] * ko, weapons: names };
+  };
+  const low = layer(0), high = layer(1);
+  return low.weapon > 0 || high.weapon > 0 ? { low, high } : null;
+}
+
+/** 专职防空（近程防空、远程防空导弹、单兵防空）：放下时默认常显警戒区、默认开雷达 */
+export function isAirDefense(u: UnitDef): boolean {
+  return u.role === "SHORAD AA" || u.role === "Long-range SAM" || u.role === "MANPADS";
 }
 
 export interface Spec {

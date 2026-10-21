@@ -6,9 +6,15 @@ import { LineMaterial } from "three/examples/jsm/lines/LineMaterial.js";
 import type { HeightField, LosResult } from "./heightfield";
 import type { MapInfo } from "./maps";
 import { COLORS, type Mark } from "./store";
-import { observer, RING_COLORS, unitDef, unitRings } from "./units";
+import { airEnvelope, isAirDefense, observer, RING_COLORS, unitDef, unitRings } from "./units";
 import { unitIcon } from "./icons";
-import { altitudeOf } from "./minis";
+import { altitudeOf, ALTITUDE } from "./minis";
+
+/** 防空警戒区两层目标的高度（米，与兵模显示的飞行高度一致）和颜色 */
+export const AIR_LAYERS = {
+  low: { alt: ALTITUDE.heli.low, color: "#4fd6ff", name: "低空" },
+  high: { alt: ALTITUDE.plane.high, color: "#b38cff", name: "高空" },
+} as const;
 import type { View } from "./view";
 
 /** 3D 下线条离地高度（米），避免和地面抢深度 */
@@ -56,8 +62,13 @@ export class Overlay {
   private info: MapInfo | null = null;
   private groups = {
     objectives: new THREE.Group(), marks: new THREE.Group(), draft: new THREE.Group(), measure: new THREE.Group(), selection: new THREE.Group(),
+    aa: new THREE.Group(),
   };
-  private labels: Record<keyof Overlay["groups"], Label[]> = { objectives: [], marks: [], draft: [], measure: [], selection: [] };
+  private labels: Record<keyof Overlay["groups"], Label[]> = { objectives: [], marks: [], draft: [], measure: [], selection: [], aa: [] };
+  /** 视线扫描结果缓存（位置、半径、高度不变就不重算） */
+  private vsCache = new Map<string, ReturnType<HeightField["viewshed"]>>();
+  /** 每个防空单位两层的覆盖比例（0–1，按面积），单位卡片显示 */
+  readonly aaStats = new Map<string, { low: number; high: number }>();
   /** 选中的单位：显示射程圈、视野范围 */
   private selected: { id: string; rings: boolean; viewshed: boolean; garrison?: boolean } | null = null;
   private materials = new Set<LineMaterial>();
@@ -98,6 +109,7 @@ export class Overlay {
   select(id: string | null, opts: { rings: boolean; viewshed: boolean; garrison?: boolean } = { rings: true, viewshed: false }) {
     this.selected = id ? { id, ...opts } : null;
     this.rebuildSelection();
+    this.rebuildAA();
   }
 
   setObjectivesVisible(on: boolean) {
@@ -306,6 +318,7 @@ export class Overlay {
     if (this.hf) for (const m of marks) this.drawMark("marks", m);
     if (this.selected && !marks.some((m) => m.id === this.selected!.id)) this.selected = null;
     this.rebuildSelection();
+    this.rebuildAA();
     this.view.requestRender();
   }
 
@@ -324,7 +337,8 @@ export class Overlay {
       if (obs && u.vision[0] > 0) this.viewshedMesh(c, obs.eye, u.vision[0], COLORS[m.color]?.hex ?? "#fff");
     }
     if (sel.rings) {
-      const rings = unitRings(u);
+      // 有防空包线的单位，对空射程由警戒区画（含雷达倍率），这里只画对地和视野
+      const rings = unitRings(u).filter((r) => r.kind !== "air" || !airEnvelope(u, false));
       rings.forEach((r, i) => {
         const col = RING_COLORS[r.kind];
         this.line("selection", circlePts(c, r.r, 160), col, r.kind === "vision" ? 1.8 : 2.2, 0.95, r.kind === "vision" || r.kind === "air");
@@ -338,10 +352,38 @@ export class Overlay {
   }
 
   /** 视野范围：极坐标贴地网格，顶点透明度 = 是否可见 */
-  private viewshedMesh(c: [number, number], eye: number, R: number, color: string) {
+  /** 视线扫描（带缓存） */
+  private scan(c: [number, number], eye: number, R: number, targetH: number) {
+    const key = `${c[0].toFixed(1)},${c[1].toFixed(1)},${eye.toFixed(1)},${R.toFixed(0)},${targetH}`;
+    let r = this.vsCache.get(key);
+    if (!r) {
+      r = this.hf!.viewshed(c, eye, R, 360, targetH);
+      if (this.vsCache.size > 64) this.vsCache.clear();
+      this.vsCache.set(key, r);
+    }
+    return r;
+  }
+
+  /** 覆盖比例：可见格子按所在环的面积加权；只统计地图范围内的部分 */
+  private coverage(c: [number, number], r: ReturnType<HeightField["viewshed"]>, rays: number) {
+    const hf = this.hf!;
+    let vis = 0, all = 0;
+    for (let i = 0; i < rays; i++) {
+      const a = (i / rays) * Math.PI * 2, dx = Math.cos(a), dy = Math.sin(a);
+      for (let k = 1; k <= r.rings; k++) {
+        const d = k * r.ringStep;
+        if (!hf.inside(c[0] + dx * d, c[1] + dy * d)) break;
+        all += k;
+        if (r.vis[i * (r.rings + 1) + k]) vis += k;
+      }
+    }
+    return all ? vis / all : 0;
+  }
+
+  private viewshedMesh(c: [number, number], eye: number, R: number, color: string, targetH = 2, alpha = 0.32, group: keyof Overlay["groups"] = "selection") {
     const hf = this.hf!;
     const rays = 360;
-    const { rings, ringStep, vis } = hf.viewshed(c, eye, R, rays);
+    const { rings, ringStep, vis } = this.scan(c, eye, R, targetH);
     const pos = new Float32Array(rays * (rings + 1) * 3), col = new Float32Array(rays * (rings + 1) * 4);
     const cc = new THREE.Color(color);
     for (let i = 0; i < rays; i++) {
@@ -350,7 +392,7 @@ export class Overlay {
         const j = i * (rings + 1) + k, d = k * ringStep;
         const x = c[0] + dx * d, y = c[1] + dy * d;
         pos[j * 3] = x; pos[j * 3 + 1] = hf.meshHeight(x, y) + LIFT * 0.5; pos[j * 3 + 2] = y;
-        col[j * 4] = cc.r; col[j * 4 + 1] = cc.g; col[j * 4 + 2] = cc.b; col[j * 4 + 3] = vis[j] ? 0.32 : 0;
+        col[j * 4] = cc.r; col[j * 4 + 1] = cc.g; col[j * 4 + 2] = cc.b; col[j * 4 + 3] = vis[j] ? alpha : 0;
       }
     }
     const idx: number[] = [];
@@ -370,7 +412,42 @@ export class Overlay {
     });
     const mesh = new THREE.Mesh(geo, mat);
     mesh.renderOrder = 4;
-    this.groups.selection.add(mesh);
+    this.groups[group].add(mesh);
+  }
+
+  // ---------- 防空警戒区 ----------
+
+  /** 常显警戒区的单位 + 选中的单位：画低空、高空两层被遮挡后的覆盖区和射程圈 */
+  private rebuildAA() {
+    this.clear("aa");
+    this.aaStats.clear();
+    const hf = this.hf;
+    if (!hf) return;
+    for (const m of this.lastMarks) {
+      if (m.type !== "unit") continue;
+      const u = unitDef(m.unitId);
+      if (!u) continue;
+      const show = (m.aaZone ?? isAirDefense(u)) || this.selected?.id === m.id;
+      const env = show ? airEnvelope(u, m.radar ?? true) : null;
+      if (!env) continue;
+      const c = m.pts[0];
+      const obs = observer(u, hf, c, m.garrison ?? true, undefined, m.roof);
+      const eye = (obs?.eye ?? 2) + (u.type === "Infantry" ? 0 : 1.5); // 车载雷达/光学比车顶高一点
+      const stats = { low: 0, high: 0 };
+      // 先画高空（通常更大、更淡），再画低空
+      for (const key of ["high", "low"] as const) {
+        const L = env[key], cfg = AIR_LAYERS[key];
+        if (L.weapon <= 0) continue;
+        this.viewshedMesh(c, eye, L.weapon, cfg.color, cfg.alt, key === "low" ? 0.26 : 0.16, "aa");
+        stats[key] = this.coverage(c, this.scan(c, eye, L.weapon, cfg.alt), 360);
+        this.line("aa", circlePts(c, L.weapon, 160), cfg.color, 1.8, 0.9, true);
+        const a = key === "low" ? Math.PI * 0.25 : Math.PI * 0.32;
+        this.label("aa", c[0] + Math.cos(a) * L.weapon, c[1] + Math.sin(a) * L.weapon,
+          `${cfg.name} ${formatDist(L.weapon)}<small>覆盖 ${Math.round(stats[key] * 100)}%</small>`, "ringlbl", cfg.color);
+      }
+      this.aaStats.set(m.id, stats);
+    }
+    this.view.requestRender();
   }
 
   setDraft(m: Mark | null) {
