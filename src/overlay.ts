@@ -402,11 +402,11 @@ export class Overlay {
   // ---------- 防空警戒区（圆锥模型） ----------
 
   /**
-   * 对空计算参数：两层目标的离地高度（米）、林地是否遮挡对空视线；全局生效。
-   * 林地默认不遮挡：社区经验是防空/单兵防空在树林里照样能对空开火，树林只影响被发现的距离（减半），
-   * 没有资料说它挡对空视线。地形和建筑照算（直升机贴地飞可以躲在地形后面）。
+   * 对空计算参数：两层目标的离地高度（米），全局生效。
+   * 林地不遮挡对空视线：林子里的重型防空在游戏里照样能对高空开火（按林地遮挡算覆盖会是 0%），
+   * 社区资料里树林只影响被发现的距离（减半）。地形和建筑照算（直升机贴地飞可以躲在地形后面）。
    */
-  air = { low: AIR_LAYERS.low.alt as number, high: AIR_LAYERS.high.alt as number, forest: false };
+  air = { low: AIR_LAYERS.low.alt as number, high: AIR_LAYERS.high.alt as number };
 
   setAir(p: Partial<Overlay["air"]>) {
     Object.assign(this.air, p);
@@ -427,10 +427,10 @@ export class Overlay {
   }
 
   private shadow(c: [number, number], eye: number, R: number, rays = 360, step?: number) {
-    const key = `${c[0].toFixed(1)},${c[1].toFixed(1)},${eye.toFixed(1)},${R.toFixed(0)},${this.air.forest},${rays},${step ?? 0}`;
+    const key = `${c[0].toFixed(1)},${c[1].toFixed(1)},${eye.toFixed(1)},${R.toFixed(0)},${rays},${step ?? 0}`;
     let r = this.shadowCache.get(key);
     if (!r) {
-      r = this.hf!.airShadow(c, eye, R, rays, this.air.forest, step);
+      r = this.hf!.airShadow(c, eye, R, rays, step);
       if (this.shadowCache.size > 64) this.shadowCache.clear();
       this.shadowCache.set(key, r);
     }

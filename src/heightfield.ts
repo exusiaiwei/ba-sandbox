@@ -163,9 +163,9 @@ export class HeightField {
    * 对空遮蔽（圆锥模型）：从 p 处离地 eye 米的雷达/光学向 rays 个方向扫描到 R，
    * 每个方向上越过此前最高的遮挡物形成一条"遮蔽线"，线以下是盲区、以上全可见。
    * 返回每个（射线, 环）位置"目标至少要离地多高才能被看到"（米）：0 = 贴地也可见。
-   * forest = 林地（按 FOREST_HEIGHT）是否算遮挡；建筑和地形总是算。离雷达 END_CLEARANCE 内的林地和建筑不算。
+   * 只算地形和建筑（林地不挡对空视线）；离雷达 END_CLEARANCE 内的建筑不算。
    */
-  airShadow(p: [number, number], eye: number, R: number, rays = 360, forest = true, step?: number): { rings: number; ringStep: number; need: Float32Array } {
+  airShadow(p: [number, number], eye: number, R: number, rays = 360, step?: number): { rings: number; ringStep: number; need: Float32Array } {
     const ringStep = step ?? Math.max(this.px * 2, R / 300);
     const rings = Math.ceil(R / ringStep);
     const need = new Float32Array(rays * (rings + 1)).fill(Infinity);
@@ -187,7 +187,6 @@ export class HeightField {
           if (d > END_CLEARANCE) {
             const b = this.building(x, y);
             if (b > 0) top = g + b;
-            else if (forest && this.cover(x, y) === FOREST) top = g + FOREST_HEIGHT;
           }
           const so = (top - z0) / d;
           if (so > maxSlope) maxSlope = so;

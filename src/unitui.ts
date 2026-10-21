@@ -19,7 +19,7 @@ export class UnitUI {
   private opts = { rings: true, viewshed: true };
   private drag: { id: string; moved: boolean } | null = null;
   /** 对空计算参数改动后通知主程序保存 */
-  onAirChange: ((a: { low: number; high: number; forest: boolean }) => void) | null = null;
+  onAirChange: ((a: { low: number; high: number }) => void) | null = null;
   /** 位置吸附（步兵进楼），由主程序提供 */
   snap: ((u: UnitDef, p: [number, number]) => { p: [number, number]; roof?: number }) | null = null;
 
@@ -186,8 +186,7 @@ export class UnitUI {
         ${u.radar ? `<label class="chk"><input type="checkbox" data-aa="radar" ${radarOn ? "checked" : ""}/>雷达${u.radar.fixed ? "（需停车）" : ""}</label>` : ""}
         <label class="chk"><input type="checkbox" data-aa="zone" ${m.aaZone ?? isAirDefense(u) ? "checked" : ""}/>常显</label></div>
       <div class="aap">目标离地高度 低空 <input type="number" data-air="low" min="5" max="2000" step="5" value="${this.overlay.air.low}"/> m
-        高空 <input type="number" data-air="high" min="5" max="3000" step="10" value="${this.overlay.air.high}"/> m
-        <label class="chk"><input type="checkbox" data-air="forest" ${this.overlay.air.forest ? "checked" : ""}/>林地遮挡对空</label></div>
+        高空 <input type="number" data-air="high" min="5" max="3000" step="10" value="${this.overlay.air.high}"/> m</div>
       <table>${(["low", "high"] as const).map((k) => env[k].weapon > 0 ? `<tr><td><span class="dot ${k}"></span>${k === "low" ? "低空" : "高空"}</td>
         <td class="r">射程 ${km(env[k].weapon)}</td><td class="r">探测 ${km(env[k].detect)}</td>
         <td class="r">${st ? `覆盖 <b>${Math.round(st[k] * 100)}%</b>` : ""}</td></tr>` : "").join("")}</table>
@@ -225,12 +224,9 @@ export class UnitUI {
       }));
     card.querySelectorAll<HTMLInputElement>("input[data-air]").forEach((el) =>
       el.addEventListener("change", () => {
-        const k = el.dataset.air as "low" | "high" | "forest";
-        if (k === "forest") this.overlay.setAir({ forest: el.checked });
-        else {
-          const v = Number(el.value);
-          if (v > 0) this.overlay.setAir({ [k]: v });
-        }
+        const k = el.dataset.air as "low" | "high";
+        const v = Number(el.value);
+        if (v > 0) this.overlay.setAir({ [k]: v });
         this.onAirChange?.(this.overlay.air);
         this.renderCard();
       }));
