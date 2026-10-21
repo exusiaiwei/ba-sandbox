@@ -8,7 +8,10 @@ export type IconMode = "game" | "nato";
 
 let labels: Set<string> | null = null;
 export let iconMode: IconMode = "nato";
-const base = `${import.meta.env.BASE_URL}game/labels/`;
+// 必须是绝对地址：它会写进 CSS 变量 --img，再由 style.css 的 mask: var(--img) 使用，
+// CSS 变量里的相对 url() 按"使用它的样式表"解析。构建后样式表在 /assets/，相对的 ./game/labels/
+// 会变成 /assets/game/labels/（404）；开发模式样式是注入进页面的，所以本地看不出来。
+const base = new URL(`${import.meta.env.BASE_URL}game/labels/`, document.baseURI).href;
 
 /** 标牌名统一规则，和 scripts/extract_labels.py 的 label_key 一致 */
 export function labelKey(name: string | undefined): string {
