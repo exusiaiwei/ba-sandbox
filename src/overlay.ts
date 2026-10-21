@@ -6,7 +6,9 @@ import { LineMaterial } from "three/examples/jsm/lines/LineMaterial.js";
 import type { HeightField, LosResult } from "./heightfield";
 import type { MapInfo } from "./maps";
 import { COLORS, type Mark } from "./store";
-import { CAT_GLYPH, observer, RING_COLORS, unitDef, unitRings } from "./units";
+import { observer, RING_COLORS, unitDef, unitRings } from "./units";
+import { unitIcon } from "./icons";
+import { altitudeOf } from "./minis";
 import type { View } from "./view";
 
 /** 3D 下线条离地高度（米），避免和地面抢深度 */
@@ -18,6 +20,8 @@ interface Label {
   el: HTMLElement;
   x: number;
   y: number;
+  /** 离地高度（米，不含垂直夸张）；默认 LIFT */
+  lift?: () => number;
 }
 
 /**
@@ -58,6 +62,8 @@ export class Overlay {
   private selected: { id: string; rings: boolean; viewshed: boolean; garrison?: boolean } | null = null;
   private materials = new Set<LineMaterial>();
   showObjectives = true;
+  /** 兵模顶部高度（由 Minis 提供），单位名牌放在兵模上方 */
+  unitTop: ((m: Mark) => number) | null = null;
   private lastMarks: Mark[] = [];
 
   constructor(private view: View, private labelRoot: HTMLElement) {
@@ -230,7 +236,7 @@ export class Overlay {
     const w = this.view.canvas.clientWidth, h = this.view.canvas.clientHeight;
     for (const list of Object.values(this.labels))
       for (const l of list) {
-        const p = this.view.project(l.x, l.y, LIFT);
+        const p = this.view.project(l.x, l.y, l.lift ? l.lift() / this.view.exag : LIFT);
         const on = p.visible && p.x > -50 && p.y > -50 && p.x < w + 50 && p.y < h + 50;
         l.el.style.display = on ? "" : "none";
         if (on) l.el.style.transform = `translate(${p.x.toFixed(1)}px, ${p.y.toFixed(1)}px)`;
@@ -281,8 +287,10 @@ export class Overlay {
       case "unit": {
         const u = unitDef(m.unitId);
         const sel = this.selected?.id === m.id ? " sel" : "";
-        const el = this.label(key, p0[0], p0[1], `<b>${u ? CAT_GLYPH[u.cat] : "?"}</b>${escapeHtml(u?.name ?? "未知单位")}`, `unit${sel}`, col);
+        const el = this.label(key, p0[0], p0[1], `<span class="ms">${u ? unitIcon(u, m.color) : "?"}</span><span class="nm">${escapeHtml(u?.name ?? "未知单位")}</span>`, `unit${sel}`, col);
         el.dataset.id = m.id;
+        const list = this.labels[key];
+        list[list.length - 1].lift = () => (this.unitTop ? this.unitTop(m) : LIFT);
         break;
       }
     }
@@ -311,7 +319,8 @@ export class Overlay {
     if (!sel || !m || !u || !hf) return this.view.requestRender();
     const c = m.pts[0];
     if (sel.viewshed) {
-      const obs = observer(u, hf, c, sel.garrison ?? true);
+      const air = altitudeOf(u, m);
+      const obs = observer(u, hf, c, m.garrison ?? true, air > 0 ? air : undefined, m.roof);
       if (obs && u.vision[0] > 0) this.viewshedMesh(c, obs.eye, u.vision[0], COLORS[m.color]?.hex ?? "#fff");
     }
     if (sel.rings) {

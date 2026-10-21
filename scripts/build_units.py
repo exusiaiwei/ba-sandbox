@@ -5,7 +5,7 @@
 
 距离都是数据原值（引擎单位，和地图坐标同一套）；游戏界面显示的距离约为它的 2 倍，换算在网页里做。
 每个单位：
-  id, name, nation（ru/us）, cat（类别）, role, type, cost, stealth, h（车高，米）
+  id, name, nation（ru/us）, cat（类别）, role, type, cost, stealth, h / len / wid（车高、车长、车宽，米）
   vision: [对地, 低空, 高空]
   speed: [公路, 越野]
   weapons: [{n 武器名, a 弹药名, r: [对地, 低空, 高空], min 最小射程, pen 穿深, g 是否制导, at 是否攻顶}]
@@ -50,6 +50,8 @@ def main():
         sp = sa_spec.get(t["SpecializationAvailabilityId"])
         if sp:
             unit_specs.setdefault(t["UnitId"], []).append(sp)
+    # 游戏内单位标牌（白色剪影）的文件名，提取见 scripts/extract_labels.py
+    thumb = {r["Id"]: r.get("ThumbnailFileName") for r in json.loads((BAU / "database.json").read_text())["Units"]}
     out = []
     for u in units:
         ws, seen = [], set()
@@ -69,10 +71,12 @@ def main():
             "id": u["id"], "name": u["name"], "nation": NATION.get(u.get("nation"), u.get("nation")),
             "cat": u.get("category"), "role": u.get("role"), "type": u.get("type"), "cost": u.get("cost"),
             "stealth": u.get("stealth"), "h": (u.get("dimensions") or {}).get("height"),
+            "len": (u.get("dimensions") or {}).get("length"), "wid": (u.get("dimensions") or {}).get("width"),
             "vision": [v.get("ground") or 0, v.get("lowAlt") or 0, v.get("highAlt") or 0],
             "speed": [m.get("roadSpeed") or 0, m.get("crossCountrySpeed") or 0],
             "weapons": ws,
             "specs": sorted(set(unit_specs.get(u["id"], []))),
+            "label": thumb.get(u["id"]),
         })
     out.sort(key=lambda x: (x["nation"] or "", x["cat"] or "", x["cost"] or 0, x["name"]))
     OUT.write_text(json.dumps({"specs": specs, "units": out}, ensure_ascii=False, separators=(",", ":")))

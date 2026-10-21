@@ -18,6 +18,14 @@ export interface Mark {
   label?: string;
   /** type = unit 时的单位 id（对应 public/units.json） */
   unitId?: number;
+  /** 单位朝向（弧度，0 = 面朝北，顺时针为负——与 three.js 绕 +Y 一致） */
+  yaw?: number;
+  /** 直升机/飞机的飞行高度档 */
+  alt?: "low" | "high";
+  /** 步兵在建筑上时是否站楼顶观察（默认是） */
+  garrison?: boolean;
+  /** 步兵吸附进楼时记录的楼顶离地高度（米）；没在楼里则没有 */
+  roof?: number;
   by?: string;
   at: number;
 }

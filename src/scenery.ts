@@ -162,6 +162,46 @@ export class Scenery {
     if (this.trees) this.layoutTrees();
   }
 
+  /**
+   * 找离 (x, y) 最近的建筑体块：点到体块轮廓（考虑朝向）的距离不超过 R 米就算。
+   * 返回该体块的中心和楼顶高度；步兵"进楼"吸附用。
+   */
+  findBuilding(x: number, y: number, R: number): { x: number; y: number; top: number; dist: number } | null {
+    if (!this.buildings) return null;
+    const { src, types } = this.buildings;
+    let best: { x: number; y: number; top: number; dist: number } | null = null;
+    let hit = -1;
+    for (let i = 0; i < src.length; i += 8) {
+      const px = src[i], pz = src[i + 1];
+      if (Math.abs(px - x) > 300 || Math.abs(pz - y) > 300) continue;
+      const t = types[src[i + 7]];
+      if (!t) continue;
+      const yaw = src[i + 3], c = Math.cos(yaw), s = Math.sin(yaw);
+      const sx = src[i + 4], sy = src[i + 5], sz = src[i + 6];
+      for (const [cx, cy, cz, hx, hy, hz] of t.boxes) {
+        if (hy * sy < 1.5) continue; // 太矮的（围墙、棚子）不算
+        const wx = px + c * sx * cx + s * sz * cz, wz = pz - s * sx * cx + c * sz * cz;
+        // 世界 → 体块局部（旋转矩阵的逆）
+        const dx = x - wx, dz = y - wz;
+        const lx = dx * c - dz * s, lz = dx * s + dz * c;
+        const d = Math.hypot(Math.max(Math.abs(lx) - hx * sx, 0), Math.max(Math.abs(lz) - hz * sz, 0));
+        if (d <= R && (!best || d < best.dist)) {
+          best = { x: wx, y: wz, top: src[i + 2] + sy * (cy + hy), dist: d };
+          hit = i;
+        }
+      }
+    }
+    if (!best || hit < 0) return best;
+    // 一栋楼由多个体块组成（裙楼 + 塔楼），步兵站到这栋楼最高的那块顶上
+    const t = types[src[hit + 7]], yaw = src[hit + 3], c = Math.cos(yaw), s = Math.sin(yaw);
+    const sx = src[hit + 4], sy = src[hit + 5], sz = src[hit + 6];
+    for (const [cx, cy, cz, , hy] of t.boxes) {
+      const top = src[hit + 2] + sy * (cy + hy);
+      if (top > best.top) best = { ...best, top, x: src[hit] + c * sx * cx + s * sz * cz, y: src[hit + 1] - s * sx * cx + c * sz * cz };
+    }
+    return best;
+  }
+
   // ---------- 建筑 ----------
 
   private makeBuildings(src: Float32Array, types: BuildingType[]) {

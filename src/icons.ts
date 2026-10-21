@@ -1,0 +1,45 @@
+// 单位图标：自己部署的版本用游戏标牌（public/game/labels，本机游戏提取、不进 git），
+// 公开版本没有这些文件，自动改用北约军标（milsymbol 生成）。
+import { symbolSVG } from "./milsym";
+import { COLORS, type MarkColor } from "./store";
+import type { UnitDef } from "./units";
+
+export type IconMode = "game" | "nato";
+
+let labels: Set<string> | null = null;
+export let iconMode: IconMode = "nato";
+const base = `${import.meta.env.BASE_URL}game/labels/`;
+
+/** 标牌名统一规则，和 scripts/extract_labels.py 的 label_key 一致 */
+export function labelKey(name: string | undefined): string {
+  const n = (name ?? "").replace(/\\/g, "/").split("/").pop()!.toLowerCase();
+  return n.endsWith("-label") ? n : `${n}-label`;
+}
+
+/** 检测有没有游戏标牌；有就默认用标牌 */
+export async function initIcons(): Promise<boolean> {
+  try {
+    const r = await fetch(`${base}index.json`);
+    if (r.ok) labels = new Set(await r.json());
+  } catch {
+    labels = null;
+  }
+  if (labels?.size) iconMode = "game";
+  return !!labels?.size;
+}
+
+export function setIconMode(m: IconMode) {
+  iconMode = m === "game" && labels?.size ? "game" : "nato";
+}
+
+/** 单位图标 HTML：游戏标牌（白色剪影按阵营色染色）或军标 SVG；没有对应标牌的单位退回军标 */
+export function unitIcon(u: UnitDef, color: MarkColor, size = 22): string {
+  if (iconMode === "game" && labels) {
+    const k = labelKey(u.label);
+    if (labels.has(k)) {
+      const w = Math.round(size * 2.4), h = Math.round(size * 1.25);
+      return `<span class="gl" style="--img:url('${base}${k}.png');--gc:${COLORS[color]?.hex ?? "#fff"};width:${w}px;height:${h}px"></span>`;
+    }
+  }
+  return symbolSVG(u, color, size);
+}

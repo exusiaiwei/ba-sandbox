@@ -4,6 +4,27 @@ import * as THREE from "three";
 import type { HeightField } from "./heightfield";
 import type { MapInfo } from "./maps";
 import { GRID_STEP } from "./view";
+import { loadIndex, template } from "./minis";
+
+/**
+ * 桌上的冷战摆件（Poly Haven CC0、Sketchfab CC-BY，见 CREDITS.md）。
+ * len = 真实尺寸（米，取最长边）；at = 位置（相对地图的倍数，x 按宽、y 按高；负数和 >1 在框外）；
+ * rot = 绕竖轴转角；flat = 原模型是立着建的，放倒平躺。
+ */
+const PROPS: { key: string; len: number; at: [number, number]; rot: number; flat?: boolean }[] = [
+  { key: "prop_phone", len: 0.24, at: [1.13, -0.16], rot: -0.5 },
+  { key: "prop_radio", len: 0.32, at: [-0.16, 1.02], rot: 0.35 },
+  { key: "russian_food_cans_01", len: 0.14, at: [-0.08, 1.16], rot: 1.1 },
+  { key: "vintage_binocular", len: 0.19, at: [-0.14, 0.72], rot: 0.9 },
+  { key: "cigarette_pack", len: 0.1, at: [1.07, 0.02], rot: 0.3, flat: true },
+  { key: "vintage_lighter", len: 0.07, at: [1.1, 0.09], rot: -0.6 },
+  { key: "round_spectacles", len: 0.15, at: [1.17, 0.66], rot: 2.4 },
+  { key: "vintage_pocket_watch", len: 0.06, at: [-0.05, -0.12], rot: 0.4, flat: true },
+  { key: "magnifying_glass_01", len: 0.27, at: [0.18, 1.1], rot: -0.8, flat: true },
+  { key: "chess_set", len: 0.4, at: [1.2, 1.12], rot: 0.25 },
+];
+/** 桌面比例：沙盘的长边相当于真实世界里多少米 */
+const BOARD_REAL = 1.4;
 
 /** 沙盘底面比地图最低点低多少（米） */
 const BOARD_DEPTH = 160;
@@ -136,10 +157,14 @@ function frameTopTexture(along: number, labels: string[], offset: number): THREE
 
 export class Backdrop {
   readonly group = new THREE.Group();
+  /** 摆件单独一组：不跟着垂直夸张拉伸，只把高度跟上桌面 */
+  readonly props = new THREE.Group();
   private textures: THREE.Texture[] = [];
+  private tableY = 0;
+  private buildSeq = 0;
 
   constructor(scene: THREE.Scene) {
-    scene.add(this.group);
+    scene.add(this.group, this.props);
   }
 
   private dispose() {
@@ -151,6 +176,7 @@ export class Backdrop {
     for (const t of this.textures) t.dispose();
     this.textures = [];
     this.group.clear();
+    this.props.clear(); // 摆件是共享模板的克隆，不单独释放
   }
 
   build(hf: HeightField, info: MapInfo, exag: number) {
@@ -260,10 +286,40 @@ export class Backdrop {
       P * 0.75, P, -F - P * 0.6, H * 0.4, 0.1, 2);
     deco(compassTexture(), P * 0.9, P * 0.9, -F - P * 0.65, -F - P * 0.3, 0, 1.5, true);
 
+    this.tableY = base - 8;
     this.setExag(exag);
+    this.placeProps(W, H);
+  }
+
+  private async placeProps(W: number, H: number) {
+    const seq = ++this.buildSeq;
+    const idx = await loadIndex();
+    const k = Math.max(W, H) / BOARD_REAL; // 每米多少地图单位
+    for (const p of PROPS) {
+      const info = idx[p.key];
+      if (!info) continue;
+      template(p.key).then((t) => {
+        if (!t || seq !== this.buildSeq) return;
+        const o = t.clone();
+        const [sx, sy, sz] = info.size;
+        const s = (p.len * k) / Math.max(sx, sy, sz);
+        const holder = new THREE.Group();
+        if (p.flat) {
+          // 放倒：绕 X 转 -90°，原来的高度方向变成水平，抬起半个厚度让底面贴桌
+          o.rotation.x = -Math.PI / 2;
+          o.position.y = (sz / 2) * s;
+        }
+        o.scale.setScalar(s);
+        holder.add(o);
+        holder.rotation.y = p.rot;
+        holder.position.set(p.at[0] * W, 0, p.at[1] * H);
+        this.props.add(holder);
+      });
+    }
   }
 
   setExag(v: number) {
     this.group.scale.y = v;
+    this.props.position.y = this.tableY * v;
   }
 }

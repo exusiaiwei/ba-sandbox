@@ -171,15 +171,31 @@ button:disabled { opacity: 0.4; cursor: default; }
 #unitCard .btns button { white-space: nowrap; }
 #unitCard .note { color: var(--muted); font-size: 10px; margin-top: 6px; line-height: 1.5; }
 
+/* 单位名牌：军标在上，名字在下，锚点在兵模正上方 */
 .lbl.unit {
-  pointer-events: auto; cursor: grab; transform-origin: 0 0; margin: -11px 0 0 -11px;
-  display: flex; align-items: center; gap: 4px; padding: 1px 6px 1px 2px; border-radius: 4px;
-  background: rgba(13, 15, 17, 0.85); border: 2px solid var(--c); font-size: 11px; font-weight: 600; user-select: none;
+  pointer-events: auto; cursor: grab; transform-origin: 0 0;
+  display: flex; flex-direction: column; align-items: center; user-select: none;
+  translate: -50% -100%;
 }
-.lbl.unit b { display: grid; place-items: center; width: 16px; height: 16px; border-radius: 3px; background: var(--c); color: #111; font-size: 11px; }
-.lbl.unit.sel { box-shadow: 0 0 0 2px var(--accent), 0 0 12px rgba(245, 197, 24, 0.6); }
+.lbl.unit .ms { line-height: 0; filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.6)); }
+.lbl.unit .nm {
+  margin-top: 1px; padding: 0 5px; border-radius: 3px; font-size: 10px; font-weight: 600; white-space: nowrap;
+  background: rgba(13, 15, 17, 0.78); border-bottom: 2px solid var(--c);
+}
+.lbl.unit.sel .ms { filter: drop-shadow(0 0 3px var(--accent)) drop-shadow(0 0 6px var(--accent)); }
+.lbl.unit.sel .nm { background: #3a3315; }
+.uitem .g svg { display: block; margin: auto; }
+#unitCard h3 { display: flex; align-items: center; gap: 8px; }
+#unitCard h3 .ms { line-height: 0; }
 .lbl.ringlbl { margin: -9px 0 0 6px; font-size: 11px; font-weight: 700; color: var(--c); text-shadow: 0 0 3px #000, 0 0 2px #000; white-space: nowrap; }
 .lbl.ringlbl small { font-weight: 500; margin-left: 4px; opacity: 0.85; }
 
 /* 带 display 的元素要显式让 hidden 生效 */
 [hidden] { display: none !important; }
+
+/* 游戏标牌：白色剪影用遮罩按阵营色染色 */
+.gl {
+  display: inline-block; background: var(--gc);
+  -webkit-mask: var(--img) center / contain no-repeat; mask: var(--img) center / contain no-repeat;
+}
+.lbl.unit .ms:has(.gl) { filter: drop-shadow(0 0 1px #000) drop-shadow(0 1px 2px rgba(0, 0, 0, 0.8)); }

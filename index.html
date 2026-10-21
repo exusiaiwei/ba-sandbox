@@ -26,7 +26,10 @@
       <label class="chk"><input type="checkbox" id="lyBuildings" checked />建筑</label>
       <label class="chk"><input type="checkbox" id="lyTrees" checked />树木</label>
       <label class="chk"><input type="checkbox" id="lyShadows" checked />阴影</label>
+      <label class="chk"><input type="checkbox" id="lyMinis" checked />兵模</label>
+      <label class="chk exag" title="兵模相对真实尺寸的放大倍数">大小 <input type="range" id="miniScale" min="1" max="6" step="0.5" value="3" /> <span id="miniScaleVal">×3</span></label>
       <label class="chk"><input type="checkbox" id="lyObjectives" checked />占领点</label>
+      <select id="iconSel" title="单位图标" hidden><option value="game">游戏标牌</option><option value="nato">北约军标</option></select>
       <label class="chk exag" title="垂直夸张：地图大多很平，放大高差更容易看出起伏">
         高差 <input type="range" id="exag" min="1" max="6" step="0.5" value="1" /> <span id="exagVal">×1</span>
       </label>
@@ -71,7 +74,7 @@
       <div id="labels"></div>
       <div id="loading" hidden>加载地图…</div>
       <div id="labelInput" hidden><input type="text" maxlength="60" placeholder="文字（回车确定，Esc 取消）" /></div>
-      <div id="hint">滚轮缩放 · 中键/右键拖动平移 · 3D 下右键旋转 · Shift+左键临时平移 · 双击标注改文字</div>
+      <div id="hint">滚轮缩放 · 中键/右键拖动平移 · 3D 下右键旋转 · Shift+左键临时平移 · 双击标注改文字 · 选中单位按 Z/X 转向</div>
     </main>
 
     <footer id="status">

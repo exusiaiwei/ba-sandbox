@@ -2,6 +2,7 @@
 // 2D 是正交相机从正上方看（屏幕上方 = 北），3D 是透视相机绕目标点旋转。
 import * as THREE from "three";
 import { MapControls } from "three/examples/jsm/controls/MapControls.js";
+import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 import type { HeightField } from "./heightfield";
 import type { MapData } from "./maps";
 
@@ -139,6 +140,7 @@ export class View {
   readonly hemi = new THREE.HemisphereLight(0xdde8f3, 0x5d5444, 1.15);
   private sky = skyTexture();
   shadows = true;
+  envMap: THREE.Texture | null = null;
   private resizeHooks: ((w: number, h: number) => void)[] = [];
   private panLeft = true;
 
@@ -155,6 +157,10 @@ export class View {
     this.sun.shadow.bias = -0.0004;
     this.sun.shadow.normalBias = 0.6;
     this.scene.add(this.sun, this.sun.target, this.hemi);
+    // 环境光照贴图：只给写实兵模用（材质多带金属度，没有环境贴图会发黑），不影响地形和建筑
+    const pmrem = new THREE.PMREMGenerator(this.renderer);
+    this.envMap = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    pmrem.dispose();
     this.ortho.up.set(0, 0, -1);
     this.scene.add(this.overlay);
     this.makeControls();

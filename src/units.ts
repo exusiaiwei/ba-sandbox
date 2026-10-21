@@ -22,11 +22,16 @@ export interface UnitDef {
   cost: number;
   stealth: number;
   h: number;
+  /** 车长、车宽（米，引擎单位） */
+  len: number;
+  wid: number;
   vision: [number, number, number];
   speed: [number, number];
   weapons: Weapon[];
   /** 可用的专精 id */
   specs: number[];
+  /** 游戏标牌名（见 icons.ts） */
+  label?: string;
 }
 
 export interface Spec {
@@ -107,11 +112,11 @@ export function unitRings(u: UnitDef): Ring[] {
  * 观察者离地高度：步兵（含狙击手）站在建筑上时取楼高——进楼的步兵从高层观察，能越过周围的树和矮房子。
  * 游戏里驻楼是否还有额外的视距加成没有数据，这里只体现高度带来的通视变化。
  */
-export function observer(u: UnitDef, hf: HeightField, p: [number, number], garrison = true): { eye: number; inBuilding: boolean } | null {
-  const base = eyeHeight(u);
+export function observer(u: UnitDef, _hf: HeightField, _p: [number, number], garrison = true, alt?: number, roof?: number): { eye: number; inBuilding: boolean } | null {
+  const base = alt ?? eyeHeight(u);
   if (base === null) return null;
-  const b = u.type === "Infantry" && garrison ? hf.building(p[0], p[1]) : 0;
-  return b > 2 ? { eye: b, inBuilding: true } : { eye: base, inBuilding: false };
+  const b = u.type === "Infantry" && garrison ? roof ?? 0 : 0;
+  return b > 2 ? { eye: b + 1.6, inBuilding: true } : { eye: base, inBuilding: false };
 }
 
 /** 视野计算用的眼高（米）：直升机按悬停高度算，飞机不算 */

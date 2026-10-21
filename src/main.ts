@@ -4,6 +4,8 @@ import { COVER_NAMES, loadIndex, loadMap, mapBase, type MapEntry } from "./maps"
 import { Scenery } from "./scenery";
 import { Backdrop } from "./backdrop";
 import { UnitUI } from "./unitui";
+import { Minis } from "./minis";
+import { iconMode, initIcons, setIconMode, type IconMode } from "./icons";
 import { formatDist, Overlay } from "./overlay";
 import { COLORS, Store, type MarkColor } from "./store";
 import { TOOLS, Tools, type Tool } from "./tools";
@@ -20,6 +22,8 @@ interface Prefs {
   exag?: number;
   color?: MarkColor;
   ringR?: number;
+  miniScale?: number;
+  icons?: IconMode;
 }
 function loadPrefs(): Prefs {
   try {
@@ -43,8 +47,11 @@ const view = new View($("stage"));
 const overlay = new Overlay(view, $("labels"));
 const scenery = new Scenery(view.scene);
 const backdrop = new Backdrop(view.scene);
+const minis = new Minis(view);
 view.onBeforeRender(() => scenery.update(view.camera.position, view.mode, view.metersPerPixel()));
 const store = new Store();
+minis.marks = store.marks;
+overlay.unitTop = (m) => minis.topOf(m);
 let maps: MapEntry[] = [];
 let slug = "";
 let hf: HeightField | null = null;
@@ -59,6 +66,15 @@ const tools = new Tools(view, overlay, store, {
   placed: (id) => unitUI.placed(id),
 });
 const unitUI = new UnitUI(view, overlay, store, tools, () => slug);
+/** 步兵吸附进楼：和楼的轮廓相距 SNAP_R 米以内就吸到楼的中心（兵模站楼顶、视野按楼高算） */
+const SNAP_R = 25;
+unitUI.snap = (u, p) => {
+  if (u.type !== "Infantry" || !hf) return { p };
+  const b = scenery.findBuilding(p[0], p[1], SNAP_R);
+  if (!b) return { p };
+  // 楼顶离地高度：体块顶面的世界高度减去该处地面
+  return { p: [b.x, b.y], roof: Math.max(0, Math.round((b.top - hf.ground(b.x, b.y)) * 10) / 10) };
+};
 
 function gridName(x: number, y: number) {
   const c = Math.floor(x / GRID_STEP), r = Math.floor(y / GRID_STEP) + 1;
@@ -84,7 +100,11 @@ view.onFrame(() => {
 });
 
 function redrawMarks() {
-  if (slug) overlay.setMarks(store.forMap(slug));
+  if (slug) {
+    const list = store.forMap(slug);
+    minis.sync(list);
+    overlay.setMarks(list);
+  }
   $<HTMLButtonElement>("undoBtn").disabled = !store.undo.canUndo();
   $<HTMLButtonElement>("redoBtn").disabled = !store.undo.canRedo();
 }
@@ -105,6 +125,7 @@ async function openMap(s: string) {
     hf = new HeightField(data);
     view.setMap(hf, data);
     backdrop.build(hf, data.info, view.exag);
+    minis.setMap(hf);
     overlay.setMap(hf, data.info);
     $("loading").textContent = `加载 ${entry.nameZh} 的建筑和树木…`;
     await scenery.load(data.info, hf, mapBase(entry.slug), view.exag);
@@ -217,6 +238,7 @@ function applyLayers() {
   const buildings = $<HTMLInputElement>("lyBuildings").checked;
   const trees = $<HTMLInputElement>("lyTrees").checked;
   const shadows = $<HTMLInputElement>("lyShadows").checked;
+  minis.setVisible($<HTMLInputElement>("lyMinis").checked);
   const l = {
     base: $<HTMLSelectElement>("baseSel").value as Layers["base"],
     grid: $<HTMLInputElement>("lyGrid").checked,
@@ -233,8 +255,15 @@ function applyLayers() {
   if (objectives !== overlay.showObjectives) overlay.setObjectivesVisible(objectives);
   savePrefs({ layers: { ...l, buildings, objectives, trees, shadows } });
 }
-for (const id of ["baseSel", "lyGrid", "lyContours", "lyBuildings", "lyTrees", "lyShadows", "lyObjectives"]) $(id).addEventListener("change", applyLayers);
+for (const id of ["baseSel", "lyGrid", "lyContours", "lyBuildings", "lyTrees", "lyShadows", "lyMinis", "lyObjectives"]) $(id).addEventListener("change", applyLayers);
 
+$<HTMLInputElement>("miniScale").oninput = (e) => {
+  const v = Number((e.target as HTMLInputElement).value);
+  $("miniScaleVal").textContent = `×${v}`;
+  minis.scale = v;
+  view.requestRender();
+  savePrefs({ miniScale: v });
+};
 $<HTMLInputElement>("exag").oninput = (e) => {
   const v = Number((e.target as HTMLInputElement).value);
   $("exagVal").textContent = `×${v}`;
@@ -287,6 +316,8 @@ addEventListener("keydown", (e) => {
     return;
   }
   if (e.ctrlKey || e.metaKey || e.altKey) return;
+  // 选中单位时 Z/X 转向（E 是橡皮擦，不能复用）
+  if ((k === "z" || k === "x") && unitUI.rotate(k === "z" ? 1 : -1)) return;
   const t = TOOLS.find((t) => t.key.toLowerCase() === k);
   if (t) return setTool(t.id);
   const colors = Object.keys(COLORS) as MarkColor[];
@@ -315,9 +346,26 @@ async function start() {
   }
   setTool("pan");
   setColor(prefs.color ?? "own");
+  if (prefs.miniScale) {
+    minis.scale = prefs.miniScale;
+    $<HTMLInputElement>("miniScale").value = String(prefs.miniScale);
+    $("miniScaleVal").textContent = `×${prefs.miniScale}`;
+  }
 
   $("loading").hidden = false;
-  [maps] = await Promise.all([loadIndex(), store.ready, unitUI.init()]);
+  const [idx, , , hasLabels] = await Promise.all([loadIndex(), store.ready, unitUI.init(), initIcons()]);
+  maps = idx;
+  // 有游戏标牌（自己部署的版本）才显示切换；公开版本只有军标
+  const iconSel = $<HTMLSelectElement>("iconSel");
+  iconSel.hidden = !hasLabels;
+  if (hasLabels && prefs.icons) setIconMode(prefs.icons);
+  iconSel.value = iconMode;
+  iconSel.onchange = () => {
+    setIconMode(iconSel.value as IconMode);
+    savePrefs({ icons: iconMode });
+    unitUI.refresh();
+    redrawMarks();
+  };
   const sel = $<HTMLSelectElement>("mapSel");
   for (const m of maps) {
     const o = document.createElement("option");
