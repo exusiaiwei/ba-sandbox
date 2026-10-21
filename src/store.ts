@@ -26,10 +26,6 @@ export interface Mark {
   garrison?: boolean;
   /** 步兵吸附进楼时记录的楼顶离地高度（米）；没在楼里则没有 */
   roof?: number;
-  /** 防空：是否开雷达（有雷达的单位，默认开） */
-  radar?: boolean;
-  /** 防空：不选中时也显示警戒区（专职防空默认显示） */
-  aaZone?: boolean;
   by?: string;
   at: number;
 }

@@ -25,7 +25,6 @@ interface Prefs {
   ringR?: number;
   miniScale?: number;
   icons?: IconMode;
-  air?: { low: number; high: number };
   peer?: { name: string; color: string };
 }
 function loadPrefs(): Prefs {
@@ -110,8 +109,6 @@ room.onRoomChange = () => {
 };
 /** 步兵吸附进楼：和楼的轮廓相距 SNAP_R 米以内就吸到楼的中心（兵模站楼顶、视野按楼高算） */
 const SNAP_R = 25;
-unitUI.onAirChange = (a) => savePrefs({ air: { ...a } });
-if (prefs.air) overlay.air = { low: prefs.air.low ?? overlay.air.low, high: prefs.air.high ?? overlay.air.high };
 unitUI.snap = (u, p) => {
   if (u.type !== "Infantry" || !hf) return { p };
   const b = scenery.findBuilding(p[0], p[1], SNAP_R);

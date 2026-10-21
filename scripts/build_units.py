@@ -10,7 +10,6 @@
   speed: [公路, 越野]
   weapons: [{n 武器名, a 弹药名, r: [对地, 低空, 高空], min 最小射程, pen 穿深, g 是否制导, at 是否攻顶}]
   （同名同射程的武器合并，只保留默认配置里的武器）
-  radar: {w: [低空, 高空] 武器射程倍率, o: [低空, 高空] 光学倍率, fixed: 只能停车开}（只有带雷达的单位有）
   specs: [专精 id]（来自 BA-Units 的 SpecializationAvailabilities，运输载具经 TransportAvailabilities 归到对应专精）
 顶层：{"specs": [{id, nation, name, nameZh}], "units": [...]}
 """
@@ -52,17 +51,7 @@ def main():
         if sp:
             unit_specs.setdefault(t["UnitId"], []).append(sp)
     # 游戏内单位标牌（白色剪影）的文件名，提取见 scripts/extract_labels.py
-    bau = json.loads((BAU / "database.json").read_text())
-    thumb = {r["Id"]: r.get("ThumbnailFileName") for r in bau["Units"]}
-    # 雷达：开雷达后低空/高空的武器射程倍率、光学（探测）倍率，以及是否只能停车开（固定雷达）
-    abil = {a["Id"]: a for a in bau["Abilities"]}
-    radar = {}
-    for ua in bau["UnitAbilities"]:
-        a = abil.get(ua["AbilityId"])
-        if a and a.get("IsRadar"):
-            radar[ua["UnitId"]] = {"w": [a["RadarLowAltWeaponRangeModifier"], a["RadarHighAltWeaponRangeModifier"]],
-                                   "o": [a["RadarLowAltOpticsModifier"], a["RadarHighAltOpticsModifier"]],
-                                   "fixed": bool(a.get("IsRadarStatic"))}
+    thumb = {r["Id"]: r.get("ThumbnailFileName") for r in json.loads((BAU / "database.json").read_text())["Units"]}
     out = []
     for u in units:
         ws, seen = [], set()
@@ -88,7 +77,6 @@ def main():
             "weapons": ws,
             "specs": sorted(set(unit_specs.get(u["id"], []))),
             "label": thumb.get(u["id"]),
-            **({"radar": radar[u["id"]]} if u["id"] in radar else {}),
         })
     out.sort(key=lambda x: (x["nation"] or "", x["cat"] or "", x["cost"] or 0, x["name"]))
     OUT.write_text(json.dumps({"specs": specs, "units": out}, ensure_ascii=False, separators=(",", ":")))
