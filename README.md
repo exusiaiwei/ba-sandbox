@@ -15,16 +15,15 @@ npm run build      # 输出 dist/，纯静态，可直接放 GitHub Pages 或任
 
 ## 部署到自己的 VPS
 
-自己部署的版本带游戏标牌（先在本机运行 `../.venv/bin/python scripts/extract_labels.py`）。
-VPS 上只需要 Docker 和 docker compose；本机能用 ssh 主机别名登录。
+两个容器：nginx（静态网页 + `/ws/` 转发）和房间同步服务（`server/`）。完整步骤、网关配置、备份和更新见 [deploy/DEPLOY.md](deploy/DEPLOY.md)。
+自己部署的版本带游戏标牌，要先在本机运行 `../.venv/bin/python scripts/extract_labels.py`。
 
 ```bash
-DEPLOY_HOST=你的ssh主机别名 DEPLOY_DIR=/srv/ba-sandbox npm run deploy
+npm run package     # 生成 release/ba-sandbox-<日期>-<提交>.tar.gz，交给 VPS 按 DEPLOY.md 部署
+DEPLOY_HOST=你的ssh主机别名 DEPLOY_DIR=/srv/ba-sandbox npm run deploy   # 或者从本机直接 rsync 部署
 ```
 
-脚本会在本机构建，用 rsync 把 `dist/` 同步到 VPS 的 `$DEPLOY_DIR/site`，再用 `deploy/docker-compose.yml` 起一个 nginx。
-默认只监听 VPS 的 `127.0.0.1:8080`，由已有的网关 / 反向代理转发；要直接对外，设置 `BIND=0.0.0.0`。
-需要访问密码时，生成 `deploy/htpasswd`（`htpasswd -c deploy/htpasswd 用户名`），并按注释打开 compose 和 nginx.conf 里的两处。
+本地开发时房间功能需要同时跑同步服务：`cd server && npm i && node server.mjs`（Vite 把 `/ws` 代理到 1234 端口）。
 
 ## 地图数据
 

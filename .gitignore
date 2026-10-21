@@ -5,3 +5,4 @@ dist/
 .claude/
 assets_src/
 public/game/
+release/
