@@ -138,7 +138,7 @@ export class UnitUI {
     $("unitList").innerHTML = rows
       .slice(0, 400)
       .map((u) => `<div class="uitem${u.id === this.pending ? " on" : ""}" data-id="${u.id}">
-        <span class="g">${unitIcon(u, "own", 16)}</span>
+        <span class="g">${unitIcon(u, "own", 18)}</span>
         <span>${esc(u.name)}<small>${NATION_ZH[u.nation] ?? ""} · ${CAT_ZH[u.cat] ?? u.cat} · ${u.specs.map(specName).join(" / ")}</small></span>
         <span class="c">${u.cost}</span></div>`)
       .join("");

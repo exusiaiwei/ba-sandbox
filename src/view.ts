@@ -213,13 +213,13 @@ export class View {
     if (this.mode === "2d") {
       c.enableRotate = false;
       c.screenSpacePanning = true;
-      c.minZoom = 0.05;
+      c.minZoom = 0.8; // 最远看到地图外两成，再远就是桌面摆件以外的空白
       c.maxZoom = 400;
     } else {
       c.screenSpacePanning = false;
       c.maxPolarAngle = 1.45;
       c.minDistance = 30;
-      c.maxDistance = 40000;
+      c.maxDistance = this.hf ? Math.max(this.hf.W, this.hf.H) * 1.6 : 15000;
     }
     if (target) c.target.copy(target);
     c.addEventListener("change", () => this.requestRender());
@@ -309,6 +309,7 @@ export class View {
       (this.terrain.material as THREE.Material).dispose();
     }
     this.hf = hf;
+    if (this.mode === "3d") this.controls.maxDistance = Math.max(hf.W, hf.H) * 1.6;
     const { info } = data;
     const verts = hf.buildMesh(MAX_SEGMENTS);
     const nw = hf.meshW, nh = hf.meshH;
@@ -462,7 +463,7 @@ export class View {
     } else {
       const d = this.persp.position.distanceTo(t);
       const visH = 2 * d * Math.tan(THREE.MathUtils.degToRad(this.persp.fov / 2));
-      this.ortho.zoom = THREE.MathUtils.clamp((this.ortho.top - this.ortho.bottom) / visH, 0.05, 400);
+      this.ortho.zoom = THREE.MathUtils.clamp((this.ortho.top - this.ortho.bottom) / visH, 0.8, 400);
       this.ortho.position.set(t.x, 50000, t.z);
       this.ortho.lookAt(t.x, 0, t.z);
       this.ortho.updateProjectionMatrix();
