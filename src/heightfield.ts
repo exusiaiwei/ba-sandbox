@@ -159,6 +159,44 @@ export class HeightField {
     return { rings, ringStep, vis };
   }
 
+  /**
+   * 对空遮蔽（圆锥模型）：从 p 处离地 eye 米的雷达/光学向 rays 个方向扫描到 R，
+   * 每个方向上越过此前最高的遮挡物形成一条"遮蔽线"，线以下是盲区、以上全可见。
+   * 返回每个（射线, 环）位置"目标至少要离地多高才能被看到"（米）：0 = 贴地也可见。
+   * forest = 林地（按 FOREST_HEIGHT）是否算遮挡；建筑和地形总是算。离雷达 END_CLEARANCE 内的林地和建筑不算。
+   */
+  airShadow(p: [number, number], eye: number, R: number, rays = 360, forest = true, step?: number): { rings: number; ringStep: number; need: Float32Array } {
+    const ringStep = step ?? Math.max(this.px * 2, R / 300);
+    const rings = Math.ceil(R / ringStep);
+    const need = new Float32Array(rays * (rings + 1)).fill(Infinity);
+    const z0 = this.ground(p[0], p[1]) + eye;
+    const sub = Math.max(1, Math.round(ringStep / this.px));
+    for (let i = 0; i < rays; i++) {
+      const a = (i / rays) * Math.PI * 2, dx = Math.cos(a), dy = Math.sin(a);
+      let maxSlope = -Infinity;
+      need[i * (rings + 1)] = 0;
+      for (let k = 1; k <= rings; k++) {
+        for (let s = 1; s <= sub; s++) {
+          const d = (k - 1 + s / sub) * ringStep;
+          const x = p[0] + dx * d, y = p[1] + dy * d;
+          if (!this.inside(x, y)) break;
+          const g = this.ground(x, y);
+          // 先算这个位置的最低可见高度（只受它之前的遮挡物影响），再把它自己的遮挡物计入
+          if (s === sub) need[i * (rings + 1) + k] = Math.max(0, z0 + maxSlope * d - g);
+          let top = g;
+          if (d > END_CLEARANCE) {
+            const b = this.building(x, y);
+            if (b > 0) top = g + b;
+            else if (forest && this.cover(x, y) === FOREST) top = g + FOREST_HEIGHT;
+          }
+          const so = (top - z0) / d;
+          if (so > maxSlope) maxSlope = so;
+        }
+      }
+    }
+    return { rings, ringStep, need };
+  }
+
   /** 两点通视：eyeA/eyeB 为离地高度（米） */
   lineOfSight(a: [number, number], b: [number, number], eyeA = 2, eyeB = 2): LosResult {
     const dx = b[0] - a[0], dy = b[1] - a[1];

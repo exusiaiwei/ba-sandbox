@@ -18,6 +18,8 @@ export class UnitUI {
   private pending: number | null = null;
   private opts = { rings: true, viewshed: true };
   private drag: { id: string; moved: boolean } | null = null;
+  /** 对空计算参数改动后通知主程序保存 */
+  onAirChange: ((a: { low: number; high: number; forest: boolean }) => void) | null = null;
   /** 位置吸附（步兵进楼），由主程序提供 */
   snap: ((u: UnitDef, p: [number, number]) => { p: [number, number]; roof?: number }) | null = null;
 
@@ -56,6 +58,7 @@ export class UnitUI {
       this.select(id);
       // 选中会重绘图标，按下的元素随即被替换，所以拖动期间监听 window 而不是元素
       this.drag = { id, moved: false };
+      this.overlay.setDragging(id);
     });
     addEventListener("pointermove", (e) => {
       if (!this.drag) return;
@@ -68,7 +71,12 @@ export class UnitUI {
       // 连续更新会被 UndoManager 按 300 ms 合并成一步
       this.store.update(this.drag.id, { pts: [[Math.round(q.p[0] * 10) / 10, Math.round(q.p[1] * 10) / 10]], roof: q.roof });
     });
-    const end = () => (this.drag = null);
+    const end = () => {
+      if (!this.drag) return;
+      this.drag = null;
+      this.overlay.setDragging(null); // 松手后按全精度重算视野和警戒区
+      this.renderCard();
+    };
     addEventListener("pointerup", end);
     addEventListener("pointercancel", end);
 
@@ -177,10 +185,14 @@ export class UnitUI {
       <div class="aah"><b>防空警戒区</b>
         ${u.radar ? `<label class="chk"><input type="checkbox" data-aa="radar" ${radarOn ? "checked" : ""}/>雷达${u.radar.fixed ? "（需停车）" : ""}</label>` : ""}
         <label class="chk"><input type="checkbox" data-aa="zone" ${m.aaZone ?? isAirDefense(u) ? "checked" : ""}/>常显</label></div>
+      <div class="aap">目标离地高度 低空 <input type="number" data-air="low" min="5" max="2000" step="5" value="${this.overlay.air.low}"/> m
+        高空 <input type="number" data-air="high" min="5" max="3000" step="10" value="${this.overlay.air.high}"/> m
+        <label class="chk"><input type="checkbox" data-air="forest" ${this.overlay.air.forest ? "checked" : ""}/>林地遮挡对空</label></div>
       <table>${(["low", "high"] as const).map((k) => env[k].weapon > 0 ? `<tr><td><span class="dot ${k}"></span>${k === "low" ? "低空" : "高空"}</td>
         <td class="r">射程 ${km(env[k].weapon)}</td><td class="r">探测 ${km(env[k].detect)}</td>
         <td class="r">${st ? `覆盖 <b>${Math.round(st[k] * 100)}%</b>` : ""}</td></tr>` : "").join("")}</table>
-      <div class="note">覆盖 = 射程内视线能到达该高度目标的面积比例（地形、建筑、林地遮挡）。拖动单位实时重算，用来比较阵地位置。${u.radar ? `雷达倍率：低空 ×${u.radar.w[0]}、高空 ×${u.radar.w[1]}。` : ""}</div>
+      <div class="note">圆锥模型：每个方向越过最高遮挡物形成遮蔽线，线以上全可见。地面颜色 = 目标至少要飞多高才看得见（青 = 贴地可见 → 紫 = 要到高空），
+        覆盖 = 射程内、按上面设定的目标高度能被看到的面积比例。拖动时先粗略估算，松手后精确计算。${u.radar ? `雷达倍率：低空 ×${u.radar.w[0]}、高空 ×${u.radar.w[1]}。` : ""}</div>
     </div>` : "";
     card.hidden = false;
     card.innerHTML = `<h3><span class="ms">${unitIcon(u, m.color, 26)}</span>${esc(u.name)}</h3>
@@ -209,6 +221,17 @@ export class UnitUI {
         if (el.dataset.opt === "garrison") return this.store.update(id!, { garrison: el.checked });
         this.opts[el.dataset.opt as "rings" | "viewshed"] = el.checked;
         this.overlay.select(id, this.opts);
+        this.renderCard();
+      }));
+    card.querySelectorAll<HTMLInputElement>("input[data-air]").forEach((el) =>
+      el.addEventListener("change", () => {
+        const k = el.dataset.air as "low" | "high" | "forest";
+        if (k === "forest") this.overlay.setAir({ forest: el.checked });
+        else {
+          const v = Number(el.value);
+          if (v > 0) this.overlay.setAir({ [k]: v });
+        }
+        this.onAirChange?.(this.overlay.air);
         this.renderCard();
       }));
     card.querySelectorAll<HTMLInputElement>("input[data-aa]").forEach((el) =>

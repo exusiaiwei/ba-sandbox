@@ -353,37 +353,21 @@ export class Overlay {
 
   /** 视野范围：极坐标贴地网格，顶点透明度 = 是否可见 */
   /** 视线扫描（带缓存） */
-  private scan(c: [number, number], eye: number, R: number, targetH: number) {
-    const key = `${c[0].toFixed(1)},${c[1].toFixed(1)},${eye.toFixed(1)},${R.toFixed(0)},${targetH}`;
+  private scan(c: [number, number], eye: number, R: number, targetH: number, rays = 360) {
+    const key = `${c[0].toFixed(1)},${c[1].toFixed(1)},${eye.toFixed(1)},${R.toFixed(0)},${targetH},${rays}`;
     let r = this.vsCache.get(key);
     if (!r) {
-      r = this.hf!.viewshed(c, eye, R, 360, targetH);
+      r = this.hf!.viewshed(c, eye, R, rays, targetH);
       if (this.vsCache.size > 64) this.vsCache.clear();
       this.vsCache.set(key, r);
     }
     return r;
   }
 
-  /** 覆盖比例：可见格子按所在环的面积加权；只统计地图范围内的部分 */
-  private coverage(c: [number, number], r: ReturnType<HeightField["viewshed"]>, rays: number) {
-    const hf = this.hf!;
-    let vis = 0, all = 0;
-    for (let i = 0; i < rays; i++) {
-      const a = (i / rays) * Math.PI * 2, dx = Math.cos(a), dy = Math.sin(a);
-      for (let k = 1; k <= r.rings; k++) {
-        const d = k * r.ringStep;
-        if (!hf.inside(c[0] + dx * d, c[1] + dy * d)) break;
-        all += k;
-        if (r.vis[i * (r.rings + 1) + k]) vis += k;
-      }
-    }
-    return all ? vis / all : 0;
-  }
-
   private viewshedMesh(c: [number, number], eye: number, R: number, color: string, targetH = 2, alpha = 0.32, group: keyof Overlay["groups"] = "selection") {
     const hf = this.hf!;
-    const rays = 360;
-    const { rings, ringStep, vis } = this.scan(c, eye, R, targetH);
+    const rays = this.dragging && this.dragging === this.selected?.id ? 90 : 360;
+    const { rings, ringStep, vis } = this.scan(c, eye, R, targetH, rays);
     const pos = new Float32Array(rays * (rings + 1) * 3), col = new Float32Array(rays * (rings + 1) * 4);
     const cc = new THREE.Color(color);
     for (let i = 0; i < rays; i++) {
@@ -415,14 +399,50 @@ export class Overlay {
     this.groups[group].add(mesh);
   }
 
-  // ---------- 防空警戒区 ----------
+  // ---------- 防空警戒区（圆锥模型） ----------
 
-  /** 常显警戒区的单位 + 选中的单位：画低空、高空两层被遮挡后的覆盖区和射程圈 */
+  /** 对空计算参数：两层目标的离地高度（米）、林地是否遮挡对空视线；全局生效 */
+  air = { low: AIR_LAYERS.low.alt as number, high: AIR_LAYERS.high.alt as number, forest: true };
+
+  setAir(p: Partial<Overlay["air"]>) {
+    Object.assign(this.air, p);
+    this.rebuildAA();
+  }
+
+  private shadowCache = new Map<string, ReturnType<HeightField["airShadow"]>>();
+  /** 正在拖动的单位：它的视野和警戒区用粗网格估算 */
+  private dragging: string | null = null;
+
+  setDragging(id: string | null) {
+    if (id === this.dragging) return;
+    this.dragging = id;
+    if (!id) {
+      this.rebuildSelection();
+      this.rebuildAA();
+    }
+  }
+
+  private shadow(c: [number, number], eye: number, R: number, rays = 360, step?: number) {
+    const key = `${c[0].toFixed(1)},${c[1].toFixed(1)},${eye.toFixed(1)},${R.toFixed(0)},${this.air.forest},${rays},${step ?? 0}`;
+    let r = this.shadowCache.get(key);
+    if (!r) {
+      r = this.hf!.airShadow(c, eye, R, rays, this.air.forest, step);
+      if (this.shadowCache.size > 64) this.shadowCache.clear();
+      this.shadowCache.set(key, r);
+    }
+    return r;
+  }
+
+  /**
+   * 常显警戒区的单位 + 选中的单位：按"最低可见高度"给地面着色（青 = 贴地也看得见 → 紫 = 要飞到高空才看得见），
+   * 并统计两层目标高度下的覆盖比例。
+   */
   private rebuildAA() {
     this.clear("aa");
     this.aaStats.clear();
     const hf = this.hf;
     if (!hf) return;
+    const lowC = new THREE.Color(AIR_LAYERS.low.color), highC = new THREE.Color(AIR_LAYERS.high.color);
     for (const m of this.lastMarks) {
       if (m.type !== "unit") continue;
       const u = unitDef(m.unitId);
@@ -433,19 +453,61 @@ export class Overlay {
       const c = m.pts[0];
       const obs = observer(u, hf, c, m.garrison ?? true, undefined, m.roof);
       const eye = (obs?.eye ?? 2) + (u.type === "Infantry" ? 0 : 1.5); // 车载雷达/光学比车顶高一点
-      const stats = { low: 0, high: 0 };
-      // 先画高空（通常更大、更淡），再画低空
-      for (const key of ["high", "low"] as const) {
+      const lowR = env.low.weapon, highR = env.high.weapon, R = Math.max(lowR, highR);
+      // 拖动中的单位用粗网格估算（约 1/16 计算量），松手后按全精度重算
+      const coarse = this.dragging === m.id;
+      const rays = coarse ? 90 : 360;
+      const { rings, ringStep, need } = this.shadow(c, eye, R, rays, coarse ? R / 75 : undefined);
+      const n = rays * (rings + 1);
+      const pos = new Float32Array(n * 3), col = new Float32Array(n * 4);
+      let lowVis = 0, lowAll = 0, highVis = 0, highAll = 0;
+      const tmp = new THREE.Color();
+      for (let i = 0; i < rays; i++) {
+        const a = (i / rays) * Math.PI * 2, dx = Math.cos(a), dy = Math.sin(a);
+        for (let k = 0; k <= rings; k++) {
+          const j = i * (rings + 1) + k, d = k * ringStep;
+          const x = c[0] + dx * d, y = c[1] + dy * d, g = hf.meshHeight(x, y);
+          const inMap = hf.inside(x, y), h = need[j];
+          pos[j * 3] = x; pos[j * 3 + 1] = g + LIFT * 0.5; pos[j * 3 + 2] = y;
+          const okLow = d <= lowR && h <= this.air.low, okHigh = d <= highR && h <= this.air.high;
+          if (inMap && k > 0) {
+            if (d <= lowR) { lowAll += k; if (okLow) lowVis += k; }
+            if (d <= highR) { highAll += k; if (okHigh) highVis += k; }
+          }
+          tmp.copy(lowC).lerp(highC, Math.min(1, h / Math.max(this.air.high, 1)));
+          tmp.toArray(col, j * 4);
+          col[j * 4 + 3] = inMap && (okLow || okHigh) ? (okLow ? 0.3 : 0.2) : 0;
+        }
+      }
+      const idx: number[] = [];
+      for (let i = 0; i < rays; i++) {
+        const i2 = (i + 1) % rays;
+        for (let k = 0; k < rings; k++) {
+          const a = i * (rings + 1) + k, b = i2 * (rings + 1) + k;
+          idx.push(a, b, a + 1, b, b + 1, a + 1);
+        }
+      }
+      const mesh = (p: Float32Array, cc: Float32Array, order: number) => {
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute("position", new THREE.BufferAttribute(p, 3));
+        geo.setAttribute("color", new THREE.BufferAttribute(cc, 4));
+        geo.setIndex(idx);
+        const mat = new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, depthWrite: false, side: THREE.DoubleSide, depthTest: this.view.mode === "3d" });
+        const me = new THREE.Mesh(geo, mat);
+        me.renderOrder = order;
+        this.groups.aa.add(me);
+      };
+      mesh(pos, col, 4);
+      const stats = { low: lowAll ? lowVis / lowAll : 0, high: highAll ? highVis / highAll : 0 };
+      this.aaStats.set(m.id, stats);
+      for (const key of ["low", "high"] as const) {
         const L = env[key], cfg = AIR_LAYERS[key];
         if (L.weapon <= 0) continue;
-        this.viewshedMesh(c, eye, L.weapon, cfg.color, cfg.alt, key === "low" ? 0.26 : 0.16, "aa");
-        stats[key] = this.coverage(c, this.scan(c, eye, L.weapon, cfg.alt), 360);
         this.line("aa", circlePts(c, L.weapon, 160), cfg.color, 1.8, 0.9, true);
         const a = key === "low" ? Math.PI * 0.25 : Math.PI * 0.32;
         this.label("aa", c[0] + Math.cos(a) * L.weapon, c[1] + Math.sin(a) * L.weapon,
-          `${cfg.name} ${formatDist(L.weapon)}<small>覆盖 ${Math.round(stats[key] * 100)}%</small>`, "ringlbl", cfg.color);
+          `${cfg.name} ${formatDist(L.weapon)}<small>离地 ${this.air[key]} m 覆盖 ${Math.round(stats[key] * 100)}%</small>`, "ringlbl", cfg.color);
       }
-      this.aaStats.set(m.id, stats);
     }
     this.view.requestRender();
   }
