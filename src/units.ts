@@ -1,4 +1,5 @@
 // 单位库与射程。数据见 scripts/build_units.py；距离都是引擎单位（和地图坐标一致），显示时乘 UI_SCALE。
+import type { HeightField } from "./heightfield";
 
 export interface Weapon {
   n: string;
@@ -24,6 +25,15 @@ export interface UnitDef {
   vision: [number, number, number];
   speed: [number, number];
   weapons: Weapon[];
+  /** 可用的专精 id */
+  specs: number[];
+}
+
+export interface Spec {
+  id: number;
+  nation: "ru" | "us";
+  name: string;
+  nameZh: string;
 }
 
 export const CAT_ZH: Record<UnitDef["cat"], string> = {
@@ -37,14 +47,21 @@ export const NATION_ZH = { ru: "俄", us: "美" };
 
 let defs: Map<number, UnitDef> | null = null;
 let list: UnitDef[] = [];
+export let SPECS: Spec[] = [];
 
 export async function loadUnits(): Promise<UnitDef[]> {
   if (defs) return list;
   const r = await fetch(`${import.meta.env.BASE_URL}units.json`);
   if (!r.ok) throw new Error(`单位数据加载失败：${r.status}`);
-  list = await r.json();
+  const d: { specs: Spec[]; units: UnitDef[] } = await r.json();
+  list = d.units;
+  SPECS = d.specs;
   defs = new Map(list.map((u) => [u.id, u]));
   return list;
+}
+
+export function specName(id: number) {
+  return SPECS.find((s) => s.id === id)?.nameZh ?? String(id);
 }
 
 export function unitDef(id: number | undefined): UnitDef | undefined {
@@ -84,6 +101,17 @@ export function unitRings(u: UnitDef): Ring[] {
   const rings = [...by.values()].map((e) => ({ r: e.r, kind: e.kind, label: e.names.slice(0, 2).join(" / ") }));
   if (u.vision[0] > 0) rings.push({ r: u.vision[0], kind: "vision", label: "视野" });
   return rings.sort((a, b) => a.r - b.r);
+}
+
+/**
+ * 观察者离地高度：步兵（含狙击手）站在建筑上时取楼高——进楼的步兵从高层观察，能越过周围的树和矮房子。
+ * 游戏里驻楼是否还有额外的视距加成没有数据，这里只体现高度带来的通视变化。
+ */
+export function observer(u: UnitDef, hf: HeightField, p: [number, number], garrison = true): { eye: number; inBuilding: boolean } | null {
+  const base = eyeHeight(u);
+  if (base === null) return null;
+  const b = u.type === "Infantry" && garrison ? hf.building(p[0], p[1]) : 0;
+  return b > 2 ? { eye: b, inBuilding: true } : { eye: base, inBuilding: false };
 }
 
 /** 视野计算用的眼高（米）：直升机按悬停高度算，飞机不算 */

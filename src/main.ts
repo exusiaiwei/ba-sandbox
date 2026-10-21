@@ -2,6 +2,7 @@ import "./style.css";
 import { HeightField } from "./heightfield";
 import { COVER_NAMES, loadIndex, loadMap, mapBase, type MapEntry } from "./maps";
 import { Scenery } from "./scenery";
+import { Backdrop } from "./backdrop";
 import { UnitUI } from "./unitui";
 import { formatDist, Overlay } from "./overlay";
 import { COLORS, Store, type MarkColor } from "./store";
@@ -41,6 +42,7 @@ function savePrefs(p: Partial<Prefs>) {
 const view = new View($("stage"));
 const overlay = new Overlay(view, $("labels"));
 const scenery = new Scenery(view.scene);
+const backdrop = new Backdrop(view.scene);
 view.onBeforeRender(() => scenery.update(view.camera.position, view.mode, view.metersPerPixel()));
 const store = new Store();
 let maps: MapEntry[] = [];
@@ -102,6 +104,7 @@ async function openMap(s: string) {
     slug = entry.slug;
     hf = new HeightField(data);
     view.setMap(hf, data);
+    backdrop.build(hf, data.info, view.exag);
     overlay.setMap(hf, data.info);
     $("loading").textContent = `加载 ${entry.nameZh} 的建筑和树木…`;
     await scenery.load(data.info, hf, mapBase(entry.slug), view.exag);
@@ -237,6 +240,7 @@ $<HTMLInputElement>("exag").oninput = (e) => {
   $("exagVal").textContent = `×${v}`;
   view.setExag(v);
   scenery.setExag(v);
+  backdrop.setExag(v);
   savePrefs({ exag: v });
 };
 
@@ -329,6 +333,7 @@ async function start() {
     $("exagVal").textContent = `×${prefs.exag}`;
     view.setExag(prefs.exag);
     scenery.setExag(prefs.exag);
+    backdrop.setExag(prefs.exag);
   }
   const mode = h.view ?? prefs.view ?? "2d";
   if (mode === "3d") setMode("3d");

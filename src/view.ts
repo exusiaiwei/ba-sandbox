@@ -101,16 +101,17 @@ TerrainSample terrainSample() {
 
 /** 太阳方向：西北、高度角约 40°（世界坐标，-x 西，-z 北） */
 const SUN_DIR = new THREE.Vector3(-0.54, 0.64, -0.54).normalize();
-const HAZE = new THREE.Color(0xb9c6cf);
+/** 3D 远景色：作战室的暗暖色调，桌面远处渐隐进去 */
+const HAZE = new THREE.Color(0x2a221c);
 
 function skyTexture(): THREE.Texture {
   const c = document.createElement("canvas");
   c.width = 2; c.height = 256;
   const g = c.getContext("2d")!;
   const grad = g.createLinearGradient(0, 0, 0, 256);
-  grad.addColorStop(0, "#5f86b0");
-  grad.addColorStop(0.55, "#a9bfd2");
-  grad.addColorStop(1, "#d4dbdf");
+  grad.addColorStop(0, "#0e0b09");
+  grad.addColorStop(0.6, "#1f1915");
+  grad.addColorStop(1, "#2a221c");
   g.fillStyle = grad;
   g.fillRect(0, 0, 2, 256);
   const t = new THREE.CanvasTexture(c);
@@ -130,8 +131,6 @@ export class View {
   exag = 1;
   hf: HeightField | null = null;
   private terrain: THREE.Mesh | null = null;
-  /** 地图外围的延伸地面，3D 下避免地图边缘直接露出天空 */
-  private skirt: THREE.Mesh | null = null;
   private uniforms: Record<string, THREE.IUniform> | null = null;
   private dirty = true;
   private frameHooks: (() => void)[] = [];
@@ -391,23 +390,6 @@ export class View {
     };
     this.terrain = new THREE.Mesh(geo, mat);
     this.terrain.receiveShadow = true;
-    if (this.skirt) {
-      this.scene.remove(this.skirt);
-      this.skirt.geometry.dispose();
-      (this.skirt.material as THREE.Material).dispose();
-    }
-    const R = Math.max(hf.W, hf.H) * 6;
-    const ring = new THREE.Shape();
-    ring.moveTo(-R, -R); ring.lineTo(R, -R); ring.lineTo(R, R); ring.lineTo(-R, R);
-    const hole = new THREE.Path();
-    hole.moveTo(0, 0); hole.lineTo(0, hf.H); hole.lineTo(hf.W, hf.H); hole.lineTo(hf.W, 0);
-    ring.holes.push(hole);
-    const sg = new THREE.ShapeGeometry(ring).rotateX(Math.PI / 2);
-    this.skirt = new THREE.Mesh(sg, new THREE.MeshStandardMaterial({ color: 0x8a949a, roughness: 1, side: THREE.DoubleSide }));
-    this.skirt.position.y = info.height.display[0] - 1;
-    this.skirt.scale.y = this.exag;
-    this.skirt.visible = this.mode === "3d";
-    this.scene.add(this.skirt);
     this.terrain.scale.y = this.exag;
     this.scene.add(this.terrain);
     this.setOrthoFrustum();
@@ -427,7 +409,6 @@ export class View {
   setExag(v: number) {
     this.exag = v;
     if (this.terrain) this.terrain.scale.y = v;
-    if (this.skirt && this.hf) this.skirt.position.y = (this.hf.data.info.height.display[0] - 1) * v;
     this.overlay.scale.y = v;
     if (this.uniforms) this.uniforms.uExag.value = v;
     if (this.mode === "3d" && this.hf) {
@@ -482,7 +463,6 @@ export class View {
       t.y = 0;
     }
     this.mode = mode;
-    if (this.skirt) this.skirt.visible = mode === "3d";
     this.controls.target.copy(t);
     this.makeControls();
     this.controls.target.copy(t);

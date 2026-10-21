@@ -6,7 +6,7 @@ import { LineMaterial } from "three/examples/jsm/lines/LineMaterial.js";
 import type { HeightField, LosResult } from "./heightfield";
 import type { MapInfo } from "./maps";
 import { COLORS, type Mark } from "./store";
-import { CAT_GLYPH, eyeHeight, RING_COLORS, unitDef, unitRings } from "./units";
+import { CAT_GLYPH, observer, RING_COLORS, unitDef, unitRings } from "./units";
 import type { View } from "./view";
 
 /** 3D 下线条离地高度（米），避免和地面抢深度 */
@@ -55,7 +55,7 @@ export class Overlay {
   };
   private labels: Record<keyof Overlay["groups"], Label[]> = { objectives: [], marks: [], draft: [], measure: [], selection: [] };
   /** 选中的单位：显示射程圈、视野范围 */
-  private selected: { id: string; rings: boolean; viewshed: boolean } | null = null;
+  private selected: { id: string; rings: boolean; viewshed: boolean; garrison?: boolean } | null = null;
   private materials = new Set<LineMaterial>();
   showObjectives = true;
   private lastMarks: Mark[] = [];
@@ -89,7 +89,7 @@ export class Overlay {
     return this.selected?.id ?? null;
   }
 
-  select(id: string | null, opts: { rings: boolean; viewshed: boolean } = { rings: true, viewshed: false }) {
+  select(id: string | null, opts: { rings: boolean; viewshed: boolean; garrison?: boolean } = { rings: true, viewshed: false }) {
     this.selected = id ? { id, ...opts } : null;
     this.rebuildSelection();
   }
@@ -311,8 +311,8 @@ export class Overlay {
     if (!sel || !m || !u || !hf) return this.view.requestRender();
     const c = m.pts[0];
     if (sel.viewshed) {
-      const eye = eyeHeight(u);
-      if (eye !== null && u.vision[0] > 0) this.viewshedMesh(c, eye, u.vision[0], COLORS[m.color]?.hex ?? "#fff");
+      const obs = observer(u, hf, c, sel.garrison ?? true);
+      if (obs && u.vision[0] > 0) this.viewshedMesh(c, obs.eye, u.vision[0], COLORS[m.color]?.hex ?? "#fff");
     }
     if (sel.rings) {
       const rings = unitRings(u);
