@@ -1,0 +1,528 @@
+// 渲染：一个场景两台相机。世界坐标 X = 地图 x（东），Z = 地图 y（南），Y = 高度。
+// 2D 是正交相机从正上方看（屏幕上方 = 北），3D 是透视相机绕目标点旋转。
+import * as THREE from "three";
+import { MapControls } from "three/examples/jsm/controls/MapControls.js";
+import type { HeightField } from "./heightfield";
+import type { MapData } from "./maps";
+
+export type ViewMode = "2d" | "3d";
+export interface Layers {
+  base: "terrain" | "tactical";
+  contours: boolean;
+  grid: boolean;
+  buildings: boolean;
+}
+
+/** 网格线间距（米），与游戏内 500 m 网格一致 */
+export const GRID_STEP = 500;
+const MAX_SEGMENTS = 1024;
+
+// 注入到 MeshStandardMaterial 的地形着色：颜色、逐像素法线（用全分辨率高程算）、等高线和网格。
+// 颜色按 sRGB 写，最后转线性交给光照。
+const TERRAIN_FRAG = /* glsl */ `
+uniform sampler2D uH;      // r = 视线高度，g = 建筑高度
+uniform sampler2D uLC;     // 地物分类拆成四个通道：r 水 g 林 b 路 a 建筑，线性采样得到平滑边界
+uniform sampler2D uTac;    // 战术图
+uniform vec2 uSize, uTexel, uDisp;
+uniform float uPx, uExag, uGridStep;
+uniform int uBase;         // 0 地形 1 战术图
+uniform bool uContours, uGrid, uBuildings;
+varying vec2 vXZ;
+
+struct TerrainSample { vec3 color; vec3 normal; bool water; };
+
+float hAt(vec2 uv) { vec4 t = texture2D(uH, uv); return t.r + (uBuildings ? t.g : 0.0); }
+
+vec3 ramp(float t) {
+  // 实景配色：都是草地/农田的绿色系，高处略偏黄、偏亮，起伏主要靠光照表现
+  vec3 c0 = vec3(92., 118., 82.) / 255., c1 = vec3(106., 128., 84.) / 255., c2 = vec3(120., 136., 88.) / 255.,
+       c3 = vec3(134., 140., 94.) / 255., c4 = vec3(146., 142., 104.) / 255.;
+  t = clamp(t, 0., 1.) * 4.;
+  if (t < 1.) return mix(c0, c1, t);
+  if (t < 2.) return mix(c1, c2, t - 1.);
+  if (t < 3.) return mix(c2, c3, t - 2.);
+  return mix(c3, c4, t - 3.);
+}
+
+float lineAA(float v, float width) {
+  float fw = max(fwidth(v), 1e-5);
+  float d = abs(fract(v - 0.5) - 0.5) / fw;
+  return 1.0 - clamp(d - width * 0.5 + 0.5, 0.0, 1.0);
+}
+
+// 便宜的值噪声，给大片同色地面一点起伏变化
+float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+float vnoise(vec2 p) {
+  vec2 i = floor(p), f = fract(p); f = f * f * (3. - 2. * f);
+  return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y);
+}
+
+TerrainSample terrainSample() {
+  TerrainSample ts;
+  vec2 uv = vXZ / uSize;
+  vec4 hb = texture2D(uH, uv);
+  float h = hb.r, b = hb.g;
+  float hl = hAt(uv - vec2(uTexel.x, 0.)), hr = hAt(uv + vec2(uTexel.x, 0.));
+  float hu = hAt(uv - vec2(0., uTexel.y)), hd = hAt(uv + vec2(0., uTexel.y));
+  ts.normal = normalize(vec3((hl - hr) * uExag, 2.0 * uPx, (hu - hd) * uExag));
+  vec4 lc = smoothstep(0.35, 0.65, texture2D(uLC, uv));
+  ts.water = lc.r > 0.5;
+  float n = vnoise(vXZ / 60.) * 0.6 + vnoise(vXZ / 14.) * 0.4;
+
+  vec3 col;
+  if (uBase == 1) {
+    col = texture2D(uTac, uv).rgb;
+  } else {
+    // 色带至少跨 40 m：几乎全平的地图不会被拉满成一片黄
+    col = ramp((h - uDisp.x) / max(uDisp.y - uDisp.x, 40.0)) * (0.92 + 0.16 * n);
+    col = mix(col, vec3(0.22, 0.30, 0.17), 0.7 * lc.g);
+    col = mix(col, vec3(0.50, 0.49, 0.46) * (0.95 + 0.1 * n), lc.b);
+    col = mix(col, mix(col, vec3(0.55, 0.53, 0.50), 0.6), lc.a);
+    if (uBuildings && b > 0.5) col = vec3(0.62, 0.60, 0.57);
+    col = mix(col, vec3(0.18, 0.29, 0.38) * (0.95 + 0.1 * n), lc.r);
+    if (ts.water) ts.normal = vec3(0., 1., 0.);
+  }
+
+  if (uContours && !ts.water) {
+    float t2 = lineAA(h / 2.0, 1.0) * (1.0 - smoothstep(0.25, 0.6, fwidth(h / 2.0)));
+    float t10 = lineAA(h / 10.0, 1.6) * (1.0 - smoothstep(0.35, 0.8, fwidth(h / 10.0)));
+    col = mix(col, vec3(1.0, 0.84, 0.47), t2 * 0.5);
+    col = mix(col, vec3(1.0, 0.72, 0.30), t10 * 0.85);
+  }
+  if (uGrid) {
+    vec2 g = vXZ / uGridStep;
+    float gl = max(lineAA(g.x, 1.2), lineAA(g.y, 1.2));
+    col = mix(col, vec3(1.0), gl * 0.4);
+  }
+  ts.color = pow(col, vec3(2.2));
+  return ts;
+}
+`;
+
+/** 太阳方向：西北、高度角约 40°（世界坐标，-x 西，-z 北） */
+const SUN_DIR = new THREE.Vector3(-0.54, 0.64, -0.54).normalize();
+const HAZE = new THREE.Color(0xb9c6cf);
+
+function skyTexture(): THREE.Texture {
+  const c = document.createElement("canvas");
+  c.width = 2; c.height = 256;
+  const g = c.getContext("2d")!;
+  const grad = g.createLinearGradient(0, 0, 0, 256);
+  grad.addColorStop(0, "#5f86b0");
+  grad.addColorStop(0.55, "#a9bfd2");
+  grad.addColorStop(1, "#d4dbdf");
+  g.fillStyle = grad;
+  g.fillRect(0, 0, 2, 256);
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+
+export class View {
+  readonly renderer: THREE.WebGLRenderer;
+  readonly scene = new THREE.Scene();
+  readonly ortho = new THREE.OrthographicCamera(-1, 1, 1, -1, 1, 200000);
+  readonly persp = new THREE.PerspectiveCamera(45, 1, 1, 200000);
+  /** 标注、占领点等叠加物；scale.y = 垂直夸张 */
+  readonly overlay = new THREE.Group();
+  controls!: MapControls;
+  mode: ViewMode = "2d";
+  exag = 1;
+  hf: HeightField | null = null;
+  private terrain: THREE.Mesh | null = null;
+  /** 地图外围的延伸地面，3D 下避免地图边缘直接露出天空 */
+  private skirt: THREE.Mesh | null = null;
+  private uniforms: Record<string, THREE.IUniform> | null = null;
+  private dirty = true;
+  private frameHooks: (() => void)[] = [];
+  private beforeHooks: (() => void)[] = [];
+  readonly sun = new THREE.DirectionalLight(0xfff1dc, 2.4);
+  readonly hemi = new THREE.HemisphereLight(0xdde8f3, 0x5d5444, 1.15);
+  private sky = skyTexture();
+  shadows = true;
+  private resizeHooks: ((w: number, h: number) => void)[] = [];
+  private panLeft = true;
+
+  constructor(readonly el: HTMLElement) {
+    this.renderer = new THREE.WebGLRenderer({ antialias: true });
+    this.renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+    this.renderer.setClearColor(0x0d0f11);
+    this.renderer.toneMapping = THREE.NeutralToneMapping;
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
+    el.appendChild(this.renderer.domElement);
+    this.sun.castShadow = true;
+    this.sun.shadow.mapSize.set(4096, 4096);
+    this.sun.shadow.bias = -0.0004;
+    this.sun.shadow.normalBias = 0.6;
+    this.scene.add(this.sun, this.sun.target, this.hemi);
+    this.ortho.up.set(0, 0, -1);
+    this.scene.add(this.overlay);
+    this.makeControls();
+    new ResizeObserver(() => this.resize()).observe(el);
+    this.resize();
+    const loop = () => {
+      requestAnimationFrame(loop);
+      if (!this.dirty) return;
+      this.dirty = false;
+      this.updateClipping();
+      this.updateSun();
+      for (const f of this.beforeHooks) f();
+      this.renderer.render(this.scene, this.camera);
+      for (const f of this.frameHooks) f();
+    };
+    loop();
+  }
+
+  get camera(): THREE.Camera {
+    return this.mode === "2d" ? this.ortho : this.persp;
+  }
+
+  get canvas(): HTMLCanvasElement {
+    return this.renderer.domElement;
+  }
+
+  requestRender() {
+    this.dirty = true;
+  }
+
+  onFrame(f: () => void) {
+    this.frameHooks.push(f);
+  }
+
+  /** 每帧渲染前调用（实景层按距离剔除等） */
+  onBeforeRender(f: () => void) {
+    this.beforeHooks.push(f);
+  }
+
+  onResize(f: (w: number, h: number) => void) {
+    this.resizeHooks.push(f);
+  }
+
+  private makeControls() {
+    const target = this.controls?.target.clone();
+    this.controls?.dispose();
+    const c = new MapControls(this.camera, this.canvas);
+    c.enableDamping = false;
+    c.zoomToCursor = true;
+    if (this.mode === "2d") {
+      c.enableRotate = false;
+      c.screenSpacePanning = true;
+      c.minZoom = 0.05;
+      c.maxZoom = 400;
+    } else {
+      c.screenSpacePanning = false;
+      c.maxPolarAngle = 1.45;
+      c.minDistance = 30;
+      c.maxDistance = 40000;
+    }
+    if (target) c.target.copy(target);
+    c.addEventListener("change", () => this.requestRender());
+    this.controls = c;
+    this.setLeftPan(this.panLeft);
+  }
+
+  /** 左键是否用来平移（平移工具）；否则左键留给绘图工具，中键/右键平移，3D 下右键旋转 */
+  setLeftPan(on: boolean) {
+    this.panLeft = on;
+    const c = this.controls;
+    c.mouseButtons = {
+      LEFT: on ? THREE.MOUSE.PAN : (null as unknown as THREE.MOUSE),
+      MIDDLE: THREE.MOUSE.PAN,
+      RIGHT: this.mode === "3d" ? THREE.MOUSE.ROTATE : THREE.MOUSE.PAN,
+    };
+    c.touches = {
+      ONE: on ? THREE.TOUCH.PAN : (null as unknown as THREE.TOUCH),
+      TWO: this.mode === "3d" ? THREE.TOUCH.DOLLY_ROTATE : THREE.TOUCH.DOLLY_PAN,
+    };
+  }
+
+  private resize() {
+    const w = this.el.clientWidth, h = this.el.clientHeight;
+    if (!w || !h) return;
+    this.renderer.setSize(w, h);
+    this.persp.aspect = w / h;
+    this.persp.updateProjectionMatrix();
+    this.setOrthoFrustum();
+    for (const f of this.resizeHooks) f(w, h);
+    this.requestRender();
+  }
+
+  private setOrthoFrustum() {
+    const w = this.el.clientWidth || 1, h = this.el.clientHeight || 1;
+    const span = this.hf ? Math.max(this.hf.H, this.hf.W * (h / w)) * 0.55 : 5000;
+    this.ortho.top = span;
+    this.ortho.bottom = -span;
+    this.ortho.left = -span * (w / h);
+    this.ortho.right = span * (w / h);
+    this.ortho.updateProjectionMatrix();
+  }
+
+  /** 3D 下按距离调整近远裁剪面，保证深度精度 */
+  private updateClipping() {
+    if (this.mode !== "3d") {
+      this.scene.fog = null;
+      this.scene.background = null;
+      return;
+    }
+    const d = this.persp.position.distanceTo(this.controls.target);
+    this.persp.near = Math.min(Math.max(d * 0.01, 0.5), 100);
+    this.persp.far = d * 6 + 30000;
+    this.persp.updateProjectionMatrix();
+    const fog = (this.scene.fog as THREE.Fog | null) ?? (this.scene.fog = new THREE.Fog(HAZE, 1, 2));
+    fog.near = d * 1.1 + 500;
+    fog.far = d * 3.2 + 7000;
+    this.scene.background = this.sky;
+  }
+
+  /** 视野可见范围（米），用来决定阴影覆盖多大、要不要开阴影 */
+  viewSpan(): number {
+    if (this.mode === "2d") return (this.ortho.top - this.ortho.bottom) / this.ortho.zoom;
+    return this.persp.position.distanceTo(this.controls.target) * 1.6;
+  }
+
+  /** 太阳和阴影相机跟着视野中心走；视野太大时阴影分辨率不够，干脆关掉 */
+  private updateSun() {
+    const t = this.controls.target;
+    const span = this.viewSpan();
+    const r = THREE.MathUtils.clamp(span * 0.75, 250, 3500);
+    this.sun.position.copy(t).addScaledVector(SUN_DIR, 8000);
+    this.sun.target.position.copy(t);
+    this.sun.target.updateMatrixWorld();
+    const cam = this.sun.shadow.camera;
+    cam.left = -r; cam.right = r; cam.top = r; cam.bottom = -r;
+    cam.near = 1000; cam.far = 16000;
+    cam.updateProjectionMatrix();
+    this.sun.castShadow = this.shadows && span < 7000;
+  }
+
+  setMap(hf: HeightField, data: MapData) {
+    if (this.terrain) {
+      this.scene.remove(this.terrain);
+      this.terrain.geometry.dispose();
+      for (const u of Object.values(this.uniforms ?? {})) (u.value as THREE.Texture)?.dispose?.();
+      (this.terrain.material as THREE.Material).dispose();
+    }
+    this.hf = hf;
+    const { info } = data;
+    const verts = hf.buildMesh(MAX_SEGMENTS);
+    const nw = hf.meshW, nh = hf.meshH;
+    const pos = new Float32Array(nw * nh * 3);
+    const sx = hf.W / (nw - 1), sy = hf.H / (nh - 1);
+    for (let j = 0, k = 0; j < nh; j++)
+      for (let i = 0; i < nw; i++, k++) {
+        pos[k * 3] = i * sx;
+        pos[k * 3 + 1] = verts[k];
+        pos[k * 3 + 2] = j * sy;
+      }
+    const idx = new Uint32Array((nw - 1) * (nh - 1) * 6);
+    for (let j = 0, k = 0; j < nh - 1; j++)
+      for (let i = 0; i < nw - 1; i++) {
+        const a = j * nw + i, b = a + 1, c = a + nw, d = c + 1;
+        idx.set([a, c, b, b, c, d], k);
+        k += 6;
+      }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+    geo.setIndex(new THREE.BufferAttribute(idx, 1));
+    geo.computeBoundingBox();
+    geo.computeBoundingSphere();
+
+    const n = info.height.w * info.height.h;
+    const rg = new Float32Array(n * 2);
+    for (let i = 0; i < n; i++) {
+      rg[i * 2] = data.height[i];
+      rg[i * 2 + 1] = data.building[i];
+    }
+    const hTex = new THREE.DataTexture(rg, info.height.w, info.height.h, THREE.RGFormat, THREE.FloatType);
+    hTex.magFilter = hTex.minFilter = THREE.NearestFilter;
+    hTex.needsUpdate = true;
+    // 地物分类拆成四个 0/255 通道（水、林、路、建筑），线性过滤后在着色器里取阈值，边界就是平滑曲线
+    const lcN = info.landcover.w * info.landcover.h, oneHot = new Uint8Array(lcN * 4);
+    for (let i = 0; i < lcN; i++) {
+      const c = data.landcover[i];
+      if (c >= 1 && c <= 4) oneHot[i * 4 + c - 1] = 255;
+      else if (c === 5) { oneHot[i * 4] = 128; oneHot[i * 4 + 1] = 128; } // 湿地：一半水色一半林色
+      else if (c === 6) oneHot[i * 4 + 2] = 255; // 硬化地面按路面画
+    }
+    const lcTex = new THREE.DataTexture(oneHot, info.landcover.w, info.landcover.h, THREE.RGBAFormat, THREE.UnsignedByteType);
+    lcTex.magFilter = THREE.LinearFilter;
+    lcTex.minFilter = THREE.LinearFilter;
+    lcTex.needsUpdate = true;
+    let tacTex: THREE.Texture;
+    if (data.tactical) {
+      tacTex = new THREE.Texture(data.tactical);
+      tacTex.flipY = false;
+      tacTex.colorSpace = THREE.NoColorSpace;
+      tacTex.anisotropy = 8;
+      tacTex.needsUpdate = true;
+    } else {
+      tacTex = new THREE.DataTexture(new Uint8Array([14, 16, 18, 255]), 1, 1);
+      tacTex.needsUpdate = true;
+    }
+    const prev = this.uniforms;
+    this.uniforms = {
+      uH: { value: hTex },
+      uLC: { value: lcTex },
+      uTac: { value: tacTex },
+      uSize: { value: new THREE.Vector2(hf.W, hf.H) },
+      uTexel: { value: new THREE.Vector2(1 / info.height.w, 1 / info.height.h) },
+      uDisp: { value: new THREE.Vector2(...info.height.display) },
+      uPx: { value: info.height.px },
+      uExag: { value: this.exag },
+      uGridStep: { value: GRID_STEP },
+      uBase: { value: prev?.uBase.value ?? 0 },
+      uContours: { value: prev?.uContours.value ?? false },
+      uGrid: { value: prev?.uGrid.value ?? true },
+      uBuildings: { value: prev?.uBuildings.value ?? true },
+    };
+    const mat = new THREE.MeshStandardMaterial({ roughness: 0.93, metalness: 0 });
+    const uniforms = this.uniforms;
+    mat.onBeforeCompile = (sh) => {
+      Object.assign(sh.uniforms, uniforms);
+      sh.vertexShader = sh.vertexShader
+        .replace("#include <common>", "#include <common>\nvarying vec2 vXZ;")
+        .replace("#include <begin_vertex>", "#include <begin_vertex>\nvXZ = position.xz;");
+      sh.fragmentShader = sh.fragmentShader
+        .replace("#include <common>", "#include <common>\n" + TERRAIN_FRAG)
+        .replace("#include <color_fragment>", "#include <color_fragment>\nTerrainSample ts = terrainSample();\ndiffuseColor.rgb = ts.color;")
+        .replace("#include <roughnessmap_fragment>", "#include <roughnessmap_fragment>\nif (ts.water) roughnessFactor = 0.62;")
+        .replace("#include <normal_fragment_begin>", "#include <normal_fragment_begin>\nnormal = normalize((viewMatrix * vec4(ts.normal, 0.0)).xyz);");
+    };
+    this.terrain = new THREE.Mesh(geo, mat);
+    this.terrain.receiveShadow = true;
+    if (this.skirt) {
+      this.scene.remove(this.skirt);
+      this.skirt.geometry.dispose();
+      (this.skirt.material as THREE.Material).dispose();
+    }
+    const R = Math.max(hf.W, hf.H) * 6;
+    const ring = new THREE.Shape();
+    ring.moveTo(-R, -R); ring.lineTo(R, -R); ring.lineTo(R, R); ring.lineTo(-R, R);
+    const hole = new THREE.Path();
+    hole.moveTo(0, 0); hole.lineTo(0, hf.H); hole.lineTo(hf.W, hf.H); hole.lineTo(hf.W, 0);
+    ring.holes.push(hole);
+    const sg = new THREE.ShapeGeometry(ring).rotateX(Math.PI / 2);
+    this.skirt = new THREE.Mesh(sg, new THREE.MeshStandardMaterial({ color: 0x8a949a, roughness: 1, side: THREE.DoubleSide }));
+    this.skirt.position.y = info.height.display[0] - 1;
+    this.skirt.scale.y = this.exag;
+    this.skirt.visible = this.mode === "3d";
+    this.scene.add(this.skirt);
+    this.terrain.scale.y = this.exag;
+    this.scene.add(this.terrain);
+    this.setOrthoFrustum();
+    this.fit();
+  }
+
+  setLayers(l: Partial<Layers>) {
+    const u = this.uniforms;
+    if (!u) return;
+    if (l.base) u.uBase.value = l.base === "tactical" ? 1 : 0;
+    if (l.contours !== undefined) u.uContours.value = l.contours;
+    if (l.grid !== undefined) u.uGrid.value = l.grid;
+    if (l.buildings !== undefined) u.uBuildings.value = l.buildings;
+    this.requestRender();
+  }
+
+  setExag(v: number) {
+    this.exag = v;
+    if (this.terrain) this.terrain.scale.y = v;
+    if (this.skirt && this.hf) this.skirt.position.y = (this.hf.data.info.height.display[0] - 1) * v;
+    this.overlay.scale.y = v;
+    if (this.uniforms) this.uniforms.uExag.value = v;
+    if (this.mode === "3d" && this.hf) {
+      const t = this.controls.target;
+      const dy = this.hf.ground(t.x, t.z) * v - t.y;
+      t.y += dy;
+      this.persp.position.y += dy;
+      this.controls.update();
+    }
+    this.requestRender();
+  }
+
+  /** 整张图居中 */
+  fit() {
+    if (!this.hf) return;
+    const cx = this.hf.W / 2, cz = this.hf.H / 2;
+    this.ortho.zoom = 1;
+    this.ortho.position.set(cx, 50000, cz);
+    this.ortho.lookAt(cx, 0, cz);
+    this.ortho.updateProjectionMatrix();
+    if (this.mode === "2d") {
+      this.controls.target.set(cx, 0, cz);
+    } else {
+      const gy = this.hf.ground(cx, cz) * this.exag;
+      const d = Math.max(this.hf.W, this.hf.H) * 0.9;
+      this.controls.target.set(cx, gy, cz);
+      this.persp.position.set(cx, gy + d * Math.cos(0.85), cz + d * Math.sin(0.85));
+    }
+    this.controls.update();
+    this.requestRender();
+  }
+
+  setMode(mode: ViewMode) {
+    if (mode === this.mode || !this.hf) return;
+    const t = this.controls.target.clone();
+    const hf = this.hf;
+    if (mode === "3d") {
+      // 用当前 2D 可见高度推算 3D 距离，镜头从南往北看
+      const visH = (this.ortho.top - this.ortho.bottom) / this.ortho.zoom;
+      const d = visH / 2 / Math.tan(THREE.MathUtils.degToRad(this.persp.fov / 2));
+      const gy = hf.ground(t.x, t.z) * this.exag;
+      t.y = gy;
+      this.persp.position.set(t.x, gy + d * Math.cos(0.85), t.z + d * Math.sin(0.85));
+      this.persp.up.set(0, 1, 0);
+    } else {
+      const d = this.persp.position.distanceTo(t);
+      const visH = 2 * d * Math.tan(THREE.MathUtils.degToRad(this.persp.fov / 2));
+      this.ortho.zoom = THREE.MathUtils.clamp((this.ortho.top - this.ortho.bottom) / visH, 0.05, 400);
+      this.ortho.position.set(t.x, 50000, t.z);
+      this.ortho.lookAt(t.x, 0, t.z);
+      this.ortho.updateProjectionMatrix();
+      t.y = 0;
+    }
+    this.mode = mode;
+    if (this.skirt) this.skirt.visible = mode === "3d";
+    this.controls.target.copy(t);
+    this.makeControls();
+    this.controls.target.copy(t);
+    this.controls.update();
+    this.requestRender();
+  }
+
+  /** 屏幕坐标（相对画布）→ 地图坐标 */
+  pick(sx: number, sy: number): [number, number] | null {
+    if (!this.hf) return null;
+    const w = this.canvas.clientWidth, h = this.canvas.clientHeight;
+    const ndc = new THREE.Vector2((sx / w) * 2 - 1, -(sy / h) * 2 + 1);
+    const ray = new THREE.Raycaster();
+    ray.setFromCamera(ndc, this.camera);
+    const o = ray.ray.origin, d = ray.ray.direction;
+    if (this.mode === "2d") return [o.x, o.z];
+    return this.hf.raycast([o.x, o.y, o.z], [d.x, d.y, d.z], this.exag);
+  }
+
+  /** 地图坐标 → 屏幕坐标；lift 为离地高度（米） */
+  project(x: number, y: number, lift = 0): { x: number; y: number; visible: boolean } {
+    const h = this.hf ? this.hf.meshHeight(x, y) : 0;
+    const v = new THREE.Vector3(x, (h + lift) * this.exag, y).project(this.camera);
+    const w = this.canvas.clientWidth, hh = this.canvas.clientHeight;
+    return { x: (v.x + 1) * 0.5 * w, y: (1 - v.y) * 0.5 * hh, visible: v.z > -1 && v.z < 1 };
+  }
+
+  /** 视野中心附近每个屏幕像素约多少米 */
+  metersPerPixel(): number {
+    const h = this.canvas.clientHeight || 1;
+    if (this.mode === "2d") return (this.ortho.top - this.ortho.bottom) / this.ortho.zoom / h;
+    const d = this.persp.position.distanceTo(this.controls.target);
+    return (2 * d * Math.tan(THREE.MathUtils.degToRad(this.persp.fov / 2))) / h;
+  }
+
+  /** 3D 下把北向朝上并转回俯视角 */
+  resetNorth() {
+    if (this.mode !== "3d") return;
+    const t = this.controls.target, d = this.persp.position.distanceTo(t);
+    this.persp.position.set(t.x, t.y + d * Math.cos(0.85), t.z + d * Math.sin(0.85));
+    this.controls.update();
+  }
+}

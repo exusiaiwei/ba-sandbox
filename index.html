@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>断箭战术沙盘</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23171b20'/%3E%3Cpath d='M6 24 L16 6 L26 24' fill='none' stroke='%23f5c518' stroke-width='3'/%3E%3C/svg%3E" />
+  </head>
+  <body>
+    <header id="bar">
+      <div class="brand">断箭沙盘</div>
+      <select id="mapSel" title="切换地图"></select>
+      <div class="seg" id="viewSeg">
+        <button data-v="2d" class="on" title="俯视 2D（T 切换）">2D</button>
+        <button data-v="3d" title="立体 3D（T 切换）">3D</button>
+      </div>
+      <button id="northBtn" class="icon" title="3D：转回正北俯视角" hidden>⌖</button>
+      <button id="fitBtn" class="icon" title="显示整张地图（F）">⤢</button>
+      <span class="sep"></span>
+      <select id="baseSel" title="底图">
+        <option value="terrain">地形</option>
+        <option value="tactical">战术图</option>
+      </select>
+      <label class="chk"><input type="checkbox" id="lyGrid" checked />网格</label>
+      <label class="chk"><input type="checkbox" id="lyContours" />等高线</label>
+      <label class="chk"><input type="checkbox" id="lyBuildings" checked />建筑</label>
+      <label class="chk"><input type="checkbox" id="lyTrees" checked />树木</label>
+      <label class="chk"><input type="checkbox" id="lyShadows" checked />阴影</label>
+      <label class="chk"><input type="checkbox" id="lyObjectives" checked />占领点</label>
+      <label class="chk exag" title="垂直夸张：地图大多很平，放大高差更容易看出起伏">
+        高差 <input type="range" id="exag" min="1" max="6" step="0.5" value="1" /> <span id="exagVal">×1</span>
+      </label>
+      <span class="grow"></span>
+      <button id="undoBtn" class="icon" title="撤销（Ctrl+Z）">↶</button>
+      <button id="redoBtn" class="icon" title="重做（Ctrl+Shift+Z）">↷</button>
+      <button id="exportBtn" title="把全部标注存成 .json 文件">导出</button>
+      <button id="importBtn" title="从 .json 文件合并导入标注">导入</button>
+      <button id="clearBtn" class="danger" title="删除当前地图的全部标注（可撤销）">清空本图</button>
+      <input type="file" id="importFile" accept=".json,application/json" hidden />
+    </header>
+
+    <aside id="tools">
+      <div id="toolBtns"></div>
+      <div class="divider"></div>
+      <div id="colorBtns"></div>
+      <div id="ringOpts" hidden>
+        <div class="cap">半径（界面）</div>
+        <select id="ringSel">
+          <option>500</option><option>1000</option><option>1500</option><option selected>2000</option><option>2500</option>
+          <option>3000</option><option>4000</option><option>5000</option><option>6000</option>
+        </select>
+      </div>
+    </aside>
+
+    <aside id="unitPanel" hidden>
+      <div class="uhead">
+        <input type="search" id="unitSearch" placeholder="搜索单位名…" />
+        <div class="urow">
+          <select id="unitNation"><option value="">全部</option><option value="ru">俄罗斯</option><option value="us">美国</option></select>
+          <select id="unitCat"><option value="">全部兵种</option></select>
+        </div>
+        <div class="uhint" id="unitHint">选一个单位，然后点地图放置（颜色选阵营）</div>
+      </div>
+      <div id="unitList"></div>
+    </aside>
+
+    <div id="unitCard" hidden></div>
+
+    <main id="stage">
+      <div id="labels"></div>
+      <div id="loading" hidden>加载地图…</div>
+      <div id="labelInput" hidden><input type="text" maxlength="60" placeholder="文字（回车确定，Esc 取消）" /></div>
+      <div id="hint">滚轮缩放 · 中键/右键拖动平移 · 3D 下右键旋转 · Shift+左键临时平移 · 双击标注改文字</div>
+    </main>
+
+    <footer id="status">
+      <span id="stGrid">—</span>
+      <span id="stXY"></span>
+      <span id="stH"></span>
+      <span id="stCover"></span>
+      <span class="grow"></span>
+      <span id="stScale"></span>
+      <span id="stSave">本地保存</span>
+    </footer>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

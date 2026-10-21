@@ -1,0 +1,157 @@
+// 单位库面板、单位卡片、单位图标的拖动与选择。
+import { formatDist, type Overlay } from "./overlay";
+import { COLORS, type MarkColor, type Store } from "./store";
+import type { Tools } from "./tools";
+import { CAT_GLYPH, CAT_ZH, eyeHeight, loadUnits, NATION_ZH, unitDef, type UnitDef } from "./units";
+import type { View } from "./view";
+
+const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
+
+function esc(s: string) {
+  return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
+}
+
+export class UnitUI {
+  private units: UnitDef[] = [];
+  private pending: number | null = null;
+  private opts = { rings: true, viewshed: true };
+  private drag: { id: string; moved: boolean } | null = null;
+
+  constructor(private view: View, private overlay: Overlay, private store: Store, private tools: Tools, private slug: () => string) {}
+
+  async init() {
+    this.units = await loadUnits();
+    const cats = [...new Set(this.units.map((u) => u.cat))];
+    for (const c of cats) {
+      const o = document.createElement("option");
+      o.value = c;
+      o.textContent = CAT_ZH[c] ?? c;
+      $("unitCat").appendChild(o);
+    }
+    for (const id of ["unitSearch", "unitNation", "unitCat"]) $(id).addEventListener("input", () => this.renderList());
+    this.renderList();
+    $("unitList").addEventListener("click", (e) => {
+      const el = (e.target as HTMLElement).closest<HTMLElement>(".uitem");
+      if (!el) return;
+      this.pending = Number(el.dataset.id);
+      this.renderList();
+      const u = unitDef(this.pending)!;
+      $("unitHint").textContent = `点地图放置 ${u.name}（当前颜色 = 阵营，可连续放）`;
+    });
+
+    // 单位图标：按下即选中，拖动移位；橡皮工具下点击删除
+    $("labels").addEventListener("pointerdown", (e) => {
+      const el = (e.target as HTMLElement).closest<HTMLElement>(".lbl.unit");
+      if (!el || e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const id = el.dataset.id!;
+      if (this.tools.tool === "eraser") return this.store.remove([id]);
+      this.select(id);
+      // 选中会重绘图标，按下的元素随即被替换，所以拖动期间监听 window 而不是元素
+      this.drag = { id, moved: false };
+    });
+    addEventListener("pointermove", (e) => {
+      if (!this.drag) return;
+      const r = this.view.canvas.getBoundingClientRect();
+      const p = this.view.pick(e.clientX - r.left, e.clientY - r.top);
+      if (!p) return;
+      this.drag.moved = true;
+      // 连续更新会被 UndoManager 按 300 ms 合并成一步
+      this.store.update(this.drag.id, { pts: [[Math.round(p[0] * 10) / 10, Math.round(p[1] * 10) / 10]] });
+    });
+    const end = () => (this.drag = null);
+    addEventListener("pointerup", end);
+    addEventListener("pointercancel", end);
+
+    // 平移工具下在空白处单击（没有拖动）取消选择
+    let down: [number, number] | null = null;
+    this.view.canvas.addEventListener("pointerdown", (e) => (down = [e.clientX, e.clientY]));
+    this.view.canvas.addEventListener("pointerup", (e) => {
+      if (down && Math.hypot(e.clientX - down[0], e.clientY - down[1]) < 4 && this.tools.tool === "pan") this.select(null);
+      down = null;
+    });
+    this.store.onChange(() => this.renderCard());
+  }
+
+  pendingUnit() {
+    return this.pending;
+  }
+
+  placed(id: string) {
+    this.select(id);
+  }
+
+  setPanel(on: boolean) {
+    $("unitPanel").hidden = !on;
+  }
+
+  select(id: string | null) {
+    this.overlay.select(id, this.opts);
+    this.overlay.setMarks(this.store.forMap(this.slug()));
+    this.renderCard();
+  }
+
+  private renderList() {
+    const q = $<HTMLInputElement>("unitSearch").value.trim().toLowerCase();
+    const nation = $<HTMLSelectElement>("unitNation").value, cat = $<HTMLSelectElement>("unitCat").value;
+    const rows = this.units.filter((u) => (!nation || u.nation === nation) && (!cat || u.cat === cat) && (!q || u.name.toLowerCase().includes(q)));
+    $("unitList").innerHTML = rows
+      .slice(0, 400)
+      .map((u) => `<div class="uitem${u.id === this.pending ? " on" : ""}" data-id="${u.id}">
+        <span class="g">${CAT_GLYPH[u.cat] ?? "?"}</span>
+        <span>${esc(u.name)}<small>${NATION_ZH[u.nation] ?? ""} · ${CAT_ZH[u.cat] ?? u.cat} · ${esc(u.role ?? "")}</small></span>
+        <span class="c">${u.cost}</span></div>`)
+      .join("");
+  }
+
+  private renderCard() {
+    const card = $("unitCard");
+    const id = this.overlay.selectedId;
+    const m = id ? this.store.marks.get(id) : undefined;
+    const u = m && unitDef(m.unitId);
+    if (!m || !u) {
+      card.hidden = true;
+      return;
+    }
+    const km = (v: number) => (v > 0 ? formatDist(v) : "—");
+    const weapons = u.weapons
+      .map((w) => {
+        const air = Math.max(w.r[1], w.r[2]);
+        return `<tr><td>${esc(w.n)}<br><span class="sub">${esc(w.a ?? "")}${w.g ? " · 制导" : ""}${w.at ? " · 攻顶" : ""}${w.pen ? ` · 穿深 ${w.pen}` : ""}</span></td>
+          <td class="r">${w.r[0] ? `对地 ${km(w.r[0])}` : ""}${air ? `<br>对空 ${km(air)}` : ""}${w.min ? `<br>最小 ${km(w.min)}` : ""}</td></tr>`;
+      })
+      .join("");
+    const colors = (Object.keys(COLORS) as MarkColor[])
+      .map((c) => `<button class="swatch${m.color === c ? " on" : ""}" data-color="${c}" title="${COLORS[c].name}"><i style="background:${COLORS[c].hex}"></i></button>`)
+      .join("");
+    const canView = eyeHeight(u) !== null;
+    card.hidden = false;
+    card.innerHTML = `<h3>${esc(u.name)}</h3>
+      <div class="sub">${NATION_ZH[u.nation] ?? ""} · ${CAT_ZH[u.cat] ?? u.cat} · ${esc(u.role ?? "")} · ${u.cost} 点</div>
+      <dl>
+        <dt>速度</dt><dd>公路 ${u.speed[0]} · 越野 ${u.speed[1]} km/h</dd>
+        <dt>隐蔽</dt><dd>${u.stealth}</dd>
+        <dt>视野</dt><dd>对地 ${km(u.vision[0])} · 低空 ${km(u.vision[1])} · 高空 ${km(u.vision[2])}</dd>
+      </dl>
+      <table>${weapons || `<tr><td class="sub">无武器</td></tr>`}</table>
+      <div class="opts">
+        <label class="chk"><input type="checkbox" data-opt="rings" ${this.opts.rings ? "checked" : ""}/>射程圈</label>
+        <label class="chk"><input type="checkbox" data-opt="viewshed" ${this.opts.viewshed ? "checked" : ""} ${canView ? "" : "disabled"}/>地形视野</label>
+      </div>
+      <div class="btns">${colors}<span class="grow"></span><button data-act="del" class="danger">删除</button></div>
+      <div class="note">距离为游戏界面值（数据值 × 2）。地形视野：按对地视野距离，计算地形、林地（15 m）、建筑的遮挡，
+        目标按离地 2 m 算；不含隐蔽值和侦察加成，只看"视线能不能到"。</div>`;
+    card.querySelectorAll<HTMLInputElement>("input[data-opt]").forEach((el) =>
+      el.addEventListener("change", () => {
+        this.opts[el.dataset.opt as "rings" | "viewshed"] = el.checked;
+        this.overlay.select(id, this.opts);
+      }));
+    card.querySelectorAll<HTMLButtonElement>("button[data-color]").forEach((el) =>
+      el.addEventListener("click", () => this.store.update(id!, { color: el.dataset.color as MarkColor })));
+    card.querySelector<HTMLButtonElement>('[data-act="del"]')!.onclick = () => {
+      this.store.remove([id!]);
+      this.select(null);
+    };
+  }
+}

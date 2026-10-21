@@ -1,0 +1,94 @@
+// 单位库与射程。数据见 scripts/build_units.py；距离都是引擎单位（和地图坐标一致），显示时乘 UI_SCALE。
+
+export interface Weapon {
+  n: string;
+  a: string;
+  /** 对地、低空、高空射程 */
+  r: [number, number, number];
+  min: number;
+  pen: number;
+  g: boolean;
+  at: boolean;
+}
+
+export interface UnitDef {
+  id: number;
+  name: string;
+  nation: "ru" | "us";
+  cat: "Recon" | "Infantry" | "Combat" | "Support" | "Helicopters" | "Air";
+  role: string;
+  type: "Vehicle" | "Infantry" | "Helicopter" | "Plane";
+  cost: number;
+  stealth: number;
+  h: number;
+  vision: [number, number, number];
+  speed: [number, number];
+  weapons: Weapon[];
+}
+
+export const CAT_ZH: Record<UnitDef["cat"], string> = {
+  Recon: "侦察", Infantry: "步兵", Combat: "战斗", Support: "支援", Helicopters: "直升机", Air: "空中",
+};
+/** 兵种符号（简化的北约符号意象） */
+export const CAT_GLYPH: Record<UnitDef["cat"], string> = {
+  Recon: "◇", Infantry: "✕", Combat: "◼", Support: "◎", Helicopters: "⌖", Air: "✈",
+};
+export const NATION_ZH = { ru: "俄", us: "美" };
+
+let defs: Map<number, UnitDef> | null = null;
+let list: UnitDef[] = [];
+
+export async function loadUnits(): Promise<UnitDef[]> {
+  if (defs) return list;
+  const r = await fetch(`${import.meta.env.BASE_URL}units.json`);
+  if (!r.ok) throw new Error(`单位数据加载失败：${r.status}`);
+  list = await r.json();
+  defs = new Map(list.map((u) => [u.id, u]));
+  return list;
+}
+
+export function unitDef(id: number | undefined): UnitDef | undefined {
+  return id === undefined ? undefined : defs?.get(id);
+}
+
+export interface Ring {
+  r: number;
+  label: string;
+  kind: "weapon" | "at" | "air" | "vision";
+}
+
+export const RING_COLORS: Record<Ring["kind"], string> = {
+  weapon: "#ffb347",
+  at: "#ff6b6b",
+  air: "#5ad1ff",
+  vision: "#f4f4f4",
+};
+
+/** 射程圈：对地武器按半径合并，制导/攻顶反坦克单独一类；有对空能力时加对空圈；最后是对地视野 */
+export function unitRings(u: UnitDef): Ring[] {
+  const by = new Map<string, { r: number; names: string[]; kind: Ring["kind"] }>();
+  const add = (r: number, kind: Ring["kind"], name: string) => {
+    if (r <= 0) return;
+    const key = `${kind}:${r}`;
+    const e = by.get(key) ?? { r, names: [], kind };
+    if (!e.names.includes(name)) e.names.push(name);
+    by.set(key, e);
+  };
+  for (const w of u.weapons) {
+    const kind: Ring["kind"] = w.g && w.pen >= 200 ? "at" : "weapon";
+    // 导弹和炮共用发射器名（如 2A46M-5-01），制导武器标弹药名更好认
+    const name = w.g && w.a ? w.a : w.n;
+    add(w.r[0], kind, name);
+    add(Math.max(w.r[1], w.r[2]), "air", name);
+  }
+  const rings = [...by.values()].map((e) => ({ r: e.r, kind: e.kind, label: e.names.slice(0, 2).join(" / ") }));
+  if (u.vision[0] > 0) rings.push({ r: u.vision[0], kind: "vision", label: "视野" });
+  return rings.sort((a, b) => a.r - b.r);
+}
+
+/** 视野计算用的眼高（米）：直升机按悬停高度算，飞机不算 */
+export function eyeHeight(u: UnitDef): number | null {
+  if (u.type === "Plane") return null;
+  if (u.type === "Helicopter") return 40;
+  return Math.max(1.6, u.h || 2);
+}
