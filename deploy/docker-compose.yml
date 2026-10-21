@@ -1,0 +1,13 @@
+# 自己部署的沙盘：nginx 提供 site/ 里的静态文件（由 scripts/deploy.sh 从本机 dist/ 同步过来）。
+# 默认只绑定本机 127.0.0.1:8080，由 VPS 上已有的网关 / 反向代理转发进来；需要直接对外时改 BIND。
+services:
+  sandbox:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    ports:
+      - "${BIND:-127.0.0.1}:${PORT:-8080}:80"
+    volumes:
+      - ./site:/usr/share/nginx/html:ro
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      # 可选的访问密码：生成 deploy/htpasswd 后取消下一行注释，并打开 nginx.conf 里的 auth_basic
+      # - ./htpasswd:/etc/nginx/htpasswd:ro

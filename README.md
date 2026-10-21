@@ -13,6 +13,19 @@ npm run dev        # http://localhost:5180
 npm run build      # 输出 dist/，纯静态，可直接放 GitHub Pages 或任意静态服务器
 ```
 
+## 部署到自己的 VPS
+
+自己部署的版本带游戏标牌（先在本机运行 `../.venv/bin/python scripts/extract_labels.py`）。
+VPS 上只需要 Docker 和 docker compose；本机能用 ssh 主机别名登录。
+
+```bash
+DEPLOY_HOST=你的ssh主机别名 DEPLOY_DIR=/srv/ba-sandbox npm run deploy
+```
+
+脚本会在本机构建，用 rsync 把 `dist/` 同步到 VPS 的 `$DEPLOY_DIR/site`，再用 `deploy/docker-compose.yml` 起一个 nginx。
+默认只监听 VPS 的 `127.0.0.1:8080`，由已有的网关 / 反向代理转发；要直接对外，设置 `BIND=0.0.0.0`。
+需要访问密码时，生成 `deploy/htpasswd`（`htpasswd -c deploy/htpasswd 用户名`），并按注释打开 compose 和 nginx.conf 里的两处。
+
 ## 地图数据
 
 `public/maps/` 由上级项目的脚本从本机游戏文件生成（需要先只读挂载游戏所在分区）：
