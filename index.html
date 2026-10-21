@@ -36,6 +36,7 @@
       <span class="grow"></span>
       <button id="undoBtn" class="icon" title="撤销（Ctrl+Z）">↶</button>
       <button id="redoBtn" class="icon" title="重做（Ctrl+Shift+Z）">↷</button>
+      <button id="roomBtn" data-status="local">房间</button>
       <button id="exportBtn" title="把全部标注存成 .json 文件">导出</button>
       <button id="importBtn" title="从 .json 文件合并导入标注">导入</button>
       <button id="clearBtn" class="danger" title="删除当前地图的全部标注（可撤销）">清空本图</button>
@@ -69,6 +70,23 @@
     </aside>
 
     <div id="unitCard" hidden></div>
+
+    <div id="roomPanel" hidden>
+      <div class="rph"><b>多人房间</b><span id="roomStatus">本地方案</span></div>
+      <label class="rpf">我的名字 <input id="roomName" maxlength="16" /></label>
+      <div id="roomLocal">
+        <button id="roomCreate" class="primary">创建房间</button>
+        <label class="chk"><input type="checkbox" id="roomCarry" checked />带上当前地图的标注</label>
+        <div class="rpj"><input id="roomJoinKey" placeholder="粘贴房间链接或密钥" /><button id="roomJoin">加入</button></div>
+        <p class="note">房间内容存在服务器上，队友打开同一个链接就能一起编辑；链接里的密钥就是进入权限，只发给队友。</p>
+      </div>
+      <div id="roomIn" hidden>
+        <div class="rpj"><input id="roomLink" readonly /><button id="roomCopy">复制</button></div>
+        <div class="rpm">在线 <span id="roomCount">1</span> 人</div>
+        <ul id="roomMembers"></ul>
+        <button id="roomLeave" class="danger">离开房间</button>
+      </div>
+    </div>
 
     <main id="stage">
       <div id="labels"></div>

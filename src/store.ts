@@ -1,7 +1,7 @@
-// 标注存储：一个 Yjs 文档 = 一份方案。现在只存在本机 IndexedDB；
-// 以后开房间时把同一个文档接到 y-websocket，界面代码不用改。
+// 标注存储（本地方案 / 房间），见 Store 注释。
 import * as Y from "yjs";
 import { IndexeddbPersistence } from "y-indexeddb";
+import { WebsocketProvider } from "y-websocket";
 
 export type MarkType = "pen" | "arrow" | "area" | "ring" | "mark" | "unit";
 export type MarkColor = "own" | "enemy" | "warn" | "route" | "neutral";
@@ -42,15 +42,106 @@ export const COLORS: Record<MarkColor, { hex: string; name: string }> = {
   neutral: { hex: "#f1f1f1", name: "中性" },
 };
 
-export class Store {
-  readonly doc = new Y.Doc();
-  readonly marks = this.doc.getMap<Mark>("marks");
-  readonly undo = new Y.UndoManager(this.marks, { captureTimeout: 300 });
-  readonly ready: Promise<void>;
+/** 房间：key 是分享链接里的密钥（32 位十六进制），id = sha256(key) 前 32 位，服务器只认 id + 校验 key */
+export interface RoomInfo {
+  key: string;
+  id: string;
+}
 
-  constructor(name = "local-default") {
-    const p = new IndexeddbPersistence(`ba-sandbox:${name}`, this.doc);
-    this.ready = p.whenSynced.then(() => undefined);
+export type SyncStatus = "local" | "connecting" | "connected" | "disconnected";
+
+export async function roomId(key: string): Promise<string> {
+  const h = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(key));
+  return [...new Uint8Array(h)].map((b) => b.toString(16).padStart(2, "0")).join("").slice(0, 32);
+}
+
+export function newRoomKey(): string {
+  return [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/**
+ * 标注存储：一个 Yjs 文档 = 一份方案。
+ * 本地方案只存在本机 IndexedDB；进房间时换成房间文档：接到同步服务（y-websocket），同时在本机缓存一份。
+ * 切换文档后 doc / marks / undo 都会换成新的，界面代码统一通过 Store 访问，onChange 照常触发。
+ */
+export class Store {
+  doc!: Y.Doc;
+  marks!: Y.Map<Mark>;
+  undo!: Y.UndoManager;
+  ready: Promise<void> = Promise.resolve();
+  room: RoomInfo | null = null;
+  provider: WebsocketProvider | null = null;
+  status: SyncStatus = "local";
+  private idb: IndexeddbPersistence | null = null;
+  private listeners: (() => void)[] = [];
+  private docListeners: (() => void)[] = [];
+  private statusListeners: ((s: SyncStatus) => void)[] = [];
+
+  constructor() {
+    this.open("local-default", null);
+  }
+
+  private fire = () => {
+    for (const f of this.listeners) f();
+  };
+
+  private open(name: string, room: RoomInfo | null) {
+    this.provider?.destroy();
+    this.idb?.destroy();
+    this.undo?.destroy();
+    this.marks?.unobserve(this.fire);
+    this.doc?.destroy();
+    this.doc = new Y.Doc();
+    this.marks = this.doc.getMap<Mark>("marks");
+    // 只追踪本地改动：远端同步来的更新不会进撤销栈
+    this.undo = new Y.UndoManager(this.marks, { captureTimeout: 300 });
+    this.marks.observe(this.fire);
+    this.undo.on("stack-item-added", this.fire);
+    this.undo.on("stack-item-popped", this.fire);
+    this.idb = new IndexeddbPersistence(`ba-sandbox:${name}`, this.doc);
+    this.ready = this.idb.whenSynced.then(() => undefined);
+    this.room = room;
+    this.provider = null;
+    if (room) {
+      const url = new URL("ws", location.href);
+      url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+      // 密钥放在子协议里，不进网址（访问日志里只有 room id）
+      this.provider = new WebsocketProvider(url.href.replace(/\/$/, ""), room.id, this.doc, { protocols: ["ba-sandbox", `k${room.key}`] });
+      this.setStatus("connecting");
+      this.provider.on("status", (e: { status: string }) => this.setStatus(e.status === "connected" ? "connected" : e.status === "connecting" ? "connecting" : "disconnected"));
+    } else this.setStatus("local");
+    for (const f of this.docListeners) f();
+    this.fire();
+  }
+
+  private setStatus(s: SyncStatus) {
+    this.status = s;
+    for (const f of this.statusListeners) f(s);
+  }
+
+  /** 进入房间；carry = 带进房间的标注（新建房间时把当前地图的标注带进去） */
+  async joinRoom(key: string, carry: Mark[] = []) {
+    const room = { key, id: await roomId(key) };
+    this.open(`room:${room.id}`, room);
+    if (carry.length) {
+      const p = this.provider!;
+      const put = () => this.doc.transact(() => carry.forEach((m) => this.marks.has(m.id) || this.marks.set(m.id, m)));
+      if (p.synced) put();
+      else p.once("sync", put);
+    }
+  }
+
+  leaveRoom() {
+    this.open("local-default", null);
+  }
+
+  /** 文档切换（进出房间）后回调，用来重新挂在线状态等 */
+  onDocChange(fn: () => void) {
+    this.docListeners.push(fn);
+  }
+
+  onStatus(fn: (s: SyncStatus) => void) {
+    this.statusListeners.push(fn);
   }
 
   forMap(slug: string): Mark[] {
@@ -85,9 +176,9 @@ export class Store {
     this.remove(this.forMap(slug).map((m) => m.id));
   }
 
-  /** 每次变化回调一次（含远端同步和撤销） */
+  /** 每次变化回调一次（含远端同步、撤销，以及进出房间） */
   onChange(fn: () => void) {
-    this.marks.observe(fn);
+    this.listeners.push(fn);
   }
 
   exportJSON(): string {

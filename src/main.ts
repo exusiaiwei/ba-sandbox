@@ -5,6 +5,7 @@ import { Scenery } from "./scenery";
 import { Backdrop } from "./backdrop";
 import { UnitUI } from "./unitui";
 import { Minis } from "./minis";
+import { parseRoomKey, Room } from "./room";
 import { iconMode, initIcons, setIconMode, type IconMode } from "./icons";
 import { formatDist, Overlay } from "./overlay";
 import { COLORS, Store, type MarkColor } from "./store";
@@ -25,6 +26,7 @@ interface Prefs {
   miniScale?: number;
   icons?: IconMode;
   air?: { low: number; high: number };
+  peer?: { name: string; color: string };
 }
 function loadPrefs(): Prefs {
   try {
@@ -51,7 +53,7 @@ const backdrop = new Backdrop(view.scene);
 const minis = new Minis(view);
 view.onBeforeRender(() => scenery.update(view.camera.position, view.mode, view.metersPerPixel()));
 const store = new Store();
-minis.marks = store.marks;
+minis.marks = { get: (id) => store.marks.get(id) }; // 进出房间会换文档，每次现取
 overlay.unitTop = (m) => minis.topOf(m);
 let maps: MapEntry[] = [];
 let slug = "";
@@ -61,12 +63,25 @@ let loadSeq = 0;
 const tools = new Tools(view, overlay, store, {
   map: () => slug,
   author: () => "我",
-  hover: showStatus,
+  hover: (p) => {
+    showStatus(p);
+    room.cursor(p);
+  },
   askLabel,
   pendingUnit: () => unitUI.pendingUnit(),
   placed: (id) => unitUI.placed(id),
 });
 const unitUI = new UnitUI(view, overlay, store, tools, () => slug);
+// 多人房间：在线成员、光标和正在画的线
+const room = new Room(store, () => slug, prefs.peer ?? {}, (peer) => savePrefs({ peer }));
+room.onPeers = (peers) => overlay.setRemote(peers);
+overlay.onDraft = (m) => room.draft(m);
+room.onRoomChange = () => {
+  unitUI.select(null);
+  tools.clearMeasure();
+  writeHash();
+  redrawMarks();
+};
 /** 步兵吸附进楼：和楼的轮廓相距 SNAP_R 米以内就吸到楼的中心（兵模站楼顶、视野按楼高算） */
 const SNAP_R = 25;
 unitUI.onAirChange = (a) => savePrefs({ air: { ...a } });
@@ -112,8 +127,6 @@ function redrawMarks() {
   $<HTMLButtonElement>("redoBtn").disabled = !store.undo.canRedo();
 }
 store.onChange(redrawMarks);
-store.undo.on("stack-item-added", redrawMarks);
-store.undo.on("stack-item-popped", redrawMarks);
 
 async function openMap(s: string) {
   const entry = maps.find((m) => m.slug === s) ?? maps[0];
@@ -130,6 +143,7 @@ async function openMap(s: string) {
     backdrop.build(hf, data.info, view.exag);
     minis.setMap(hf);
     overlay.setMap(hf, data.info);
+    room.mapChanged();
     $("loading").textContent = `加载 ${entry.nameZh} 的建筑和树木…`;
     await scenery.load(data.info, hf, mapBase(entry.slug), view.exag);
     if (seq !== loadSeq) return;
@@ -159,13 +173,16 @@ function setMode(m: ViewMode) {
   writeHash();
 }
 
+/** 网址：#地图[/3d][;room=密钥]。密钥在 # 后面，不会发给服务器 */
 function writeHash() {
-  history.replaceState(null, "", `#${slug}${view.mode === "3d" ? "/3d" : ""}`);
+  const r = store.room ? `;room=${store.room.key}` : "";
+  history.replaceState(null, "", `#${slug}${view.mode === "3d" ? "/3d" : ""}${r}`);
 }
 
-function readHash(): { map?: string; view?: ViewMode } {
-  const [m, v] = location.hash.slice(1).split("/");
-  return { map: m || undefined, view: v === "3d" ? "3d" : m ? "2d" : undefined };
+function readHash(): { map?: string; view?: ViewMode; room?: string | null } {
+  const [path, ...rest] = location.hash.slice(1).split(";");
+  const [m, v] = path.split("/");
+  return { map: m || undefined, view: v === "3d" ? "3d" : m ? "2d" : undefined, room: parseRoomKey(rest.join(";")) };
 }
 
 // ---------- 文字输入框 ----------
@@ -331,7 +348,7 @@ addEventListener("keydown", (e) => {
 });
 
 // 开发模式下暴露给控制台和测试脚本
-if (import.meta.env.DEV) Object.assign(window, { sb: { view, store, tools, overlay, scenery, unitUI, setMode, openMap } });
+if (import.meta.env.DEV) Object.assign(window, { sb: { view, store, tools, overlay, scenery, unitUI, room, setMode, openMap } });
 
 // ---------- 启动 ----------
 async function start() {
@@ -377,6 +394,7 @@ async function start() {
     sel.appendChild(o);
   }
   const h = readHash();
+  if (h.room) await room.join(h.room);
   await openMap(h.map ?? prefs.map ?? "black-coast");
   applyLayers();
   if (prefs.exag && prefs.exag !== 1) {
@@ -392,6 +410,7 @@ async function start() {
 
 addEventListener("hashchange", () => {
   const h = readHash();
+  if (h.room && h.room !== store.room?.key) room.join(h.room);
   if (h.map && h.map !== slug) openMap(h.map);
   if (h.view && h.view !== view.mode) setMode(h.view);
 });

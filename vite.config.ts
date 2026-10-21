@@ -4,5 +4,6 @@ import { defineConfig } from "vite";
 export default defineConfig({
   base: "./",
   build: { target: "es2022", chunkSizeWarningLimit: 1500 },
-  server: { port: 5180 },
+  // 开发时 /ws 转给本机的同步服务（cd server && npm start）
+  server: { port: 5180, proxy: { "/ws": { target: "ws://127.0.0.1:1234", ws: true } } },
 });

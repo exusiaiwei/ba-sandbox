@@ -62,9 +62,11 @@ export class Overlay {
   private info: MapInfo | null = null;
   private groups = {
     objectives: new THREE.Group(), marks: new THREE.Group(), draft: new THREE.Group(), measure: new THREE.Group(), selection: new THREE.Group(),
-    aa: new THREE.Group(),
+    aa: new THREE.Group(), remote: new THREE.Group(),
   };
-  private labels: Record<keyof Overlay["groups"], Label[]> = { objectives: [], marks: [], draft: [], measure: [], selection: [], aa: [] };
+  private labels: Record<keyof Overlay["groups"], Label[]> = { objectives: [], marks: [], draft: [], measure: [], selection: [], aa: [], remote: [] };
+  /** 本地草稿变化时回调（房间里用来广播"正在画的线"） */
+  onDraft: ((m: Mark | null) => void) | null = null;
   /** 视线扫描结果缓存（位置、半径、高度不变就不重算） */
   private vsCache = new Map<string, ReturnType<HeightField["viewshed"]>>();
   /** 每个防空单位两层的覆盖比例（0–1，按面积），单位卡片显示 */
@@ -516,7 +518,22 @@ export class Overlay {
     this.view.requestRender();
   }
 
+  /** 队友的光标（带名字）和正在画的线 */
+  setRemote(peers: { name: string; color: string; cursor: [number, number] | null; draft: Mark | null }[]) {
+    this.clear("remote");
+    if (!this.hf) return;
+    for (const p of peers) {
+      if (p.draft) this.drawMark("remote", p.draft);
+      if (p.cursor) {
+        const svg = `<svg width="16" height="16" viewBox="0 0 16 16"><path d="M1 1 L1 13 L4.5 9.5 L7 15 L9 14 L6.6 8.6 L11.5 8.6 Z" fill="${p.color}" stroke="#111" stroke-width="1"/></svg>`;
+        this.label("remote", p.cursor[0], p.cursor[1], `${svg}<span>${escapeHtml(p.name)}</span>`, "rcur", p.color);
+      }
+    }
+    this.view.requestRender();
+  }
+
   setDraft(m: Mark | null) {
+    this.onDraft?.(m);
     this.clear("draft");
     if (m && this.hf) this.drawMark("draft", m);
     this.view.requestRender();
