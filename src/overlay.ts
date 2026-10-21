@@ -401,8 +401,12 @@ export class Overlay {
 
   // ---------- 防空警戒区（圆锥模型） ----------
 
-  /** 对空计算参数：两层目标的离地高度（米）、林地是否遮挡对空视线；全局生效 */
-  air = { low: AIR_LAYERS.low.alt as number, high: AIR_LAYERS.high.alt as number, forest: true };
+  /**
+   * 对空计算参数：两层目标的离地高度（米）、林地是否遮挡对空视线；全局生效。
+   * 林地默认不遮挡：社区经验是防空/单兵防空在树林里照样能对空开火，树林只影响被发现的距离（减半），
+   * 没有资料说它挡对空视线。地形和建筑照算（直升机贴地飞可以躲在地形后面）。
+   */
+  air = { low: AIR_LAYERS.low.alt as number, high: AIR_LAYERS.high.alt as number, forest: false };
 
   setAir(p: Partial<Overlay["air"]>) {
     Object.assign(this.air, p);
