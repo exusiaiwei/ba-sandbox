@@ -76,11 +76,37 @@ const unitUI = new UnitUI(view, overlay, store, tools, () => slug);
 const room = new Room(store, () => slug, prefs.peer ?? {}, (peer) => savePrefs({ peer }));
 room.onPeers = (peers) => overlay.setRemote(peers);
 overlay.onDraft = (m) => room.draft(m);
+room.mapName = (s) => maps.find((m) => m.slug === s)?.nameZh ?? s;
+room.onFollow = (p) => goToPeer(p.id);
+view.onFrame(() => store.room && room.camera(view.getCam()));
+view.onUserMove(() => room.stopFollow());
+let followLoading: string | null = null;
+/** 跳到某人的地图和镜头（跟随 / 召集时"过去看看"） */
+async function goToPeer(id: number) {
+  let v = room.peer(id)?.view;
+  if (!v) return;
+  let instant = false;
+  if (v.map !== slug) {
+    if (followLoading === v.map) return;
+    followLoading = v.map;
+    await openMap(v.map, true);
+    followLoading = null;
+    v = room.peer(id)?.view;
+    if (!v || v.map !== slug) return;
+    instant = true;
+  }
+  if (v.mode !== view.mode) {
+    setMode(v.mode, true);
+    instant = true;
+  }
+  view.flyTo(v, instant);
+}
 room.onRoomChange = () => {
   unitUI.select(null);
   tools.clearMeasure();
   writeHash();
   redrawMarks();
+  view.requestRender(); // 渲染一帧，把自己的镜头广播出去，别人才能跟随
 };
 /** 步兵吸附进楼：和楼的轮廓相距 SNAP_R 米以内就吸到楼的中心（兵模站楼顶、视野按楼高算） */
 const SNAP_R = 25;
@@ -128,7 +154,9 @@ function redrawMarks() {
 }
 store.onChange(redrawMarks);
 
-async function openMap(s: string) {
+/** byFollow：跟随别人时自动切图（不退出跟随） */
+async function openMap(s: string, byFollow = false) {
+  if (!byFollow) room.stopFollow();
   const entry = maps.find((m) => m.slug === s) ?? maps[0];
   if (!entry) return;
   const seq = ++loadSeq;
@@ -163,7 +191,8 @@ async function openMap(s: string) {
   $("loading").hidden = true;
 }
 
-function setMode(m: ViewMode) {
+function setMode(m: ViewMode, byFollow = false) {
+  if (!byFollow) room.stopFollow();
   view.setMode(m);
   for (const b of $("viewSeg").querySelectorAll<HTMLButtonElement>("button")) b.classList.toggle("on", b.dataset.v === m);
   $("northBtn").hidden = m !== "3d";
@@ -252,7 +281,10 @@ $<HTMLSelectElement>("ringSel").onchange = (e) => {
 $<HTMLSelectElement>("mapSel").onchange = (e) => openMap((e.target as HTMLSelectElement).value);
 for (const b of $("viewSeg").querySelectorAll<HTMLButtonElement>("button")) b.onclick = () => setMode(b.dataset.v as ViewMode);
 $("northBtn").onclick = () => view.resetNorth();
-$("fitBtn").onclick = () => view.fit();
+$("fitBtn").onclick = () => {
+  room.stopFollow();
+  view.fit();
+};
 
 function applyLayers() {
   const buildings = $<HTMLInputElement>("lyBuildings").checked;
@@ -343,8 +375,14 @@ addEventListener("keydown", (e) => {
   const colors = Object.keys(COLORS) as MarkColor[];
   if (k >= "1" && k <= String(colors.length)) return setColor(colors[Number(k) - 1]);
   if (k === "t") return setMode(view.mode === "2d" ? "3d" : "2d");
-  if (k === "f") return view.fit();
-  if (k === "escape") tools.clearMeasure();
+  if (k === "f") {
+    room.stopFollow();
+    return view.fit();
+  }
+  if (k === "escape") {
+    if (room.following !== null) return room.stopFollow();
+    tools.clearMeasure();
+  }
 });
 
 // 开发模式下暴露给控制台和测试脚本

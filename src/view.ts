@@ -7,6 +7,14 @@ import type { HeightField } from "./heightfield";
 import type { MapData } from "./maps";
 
 export type ViewMode = "2d" | "3d";
+
+/** 镜头状态（房间里跟随别人用）：画面中心、2D 下可见高度（米）、3D 下相机相对中心的偏移 */
+export interface CamState {
+  mode: ViewMode;
+  t: [number, number];
+  h?: number;
+  o?: [number, number, number];
+}
 export interface Layers {
   base: "terrain" | "tactical";
   contours: boolean;
@@ -143,6 +151,8 @@ export class View {
   envMap: THREE.Texture | null = null;
   private resizeHooks: ((w: number, h: number) => void)[] = [];
   private panLeft = true;
+  private camGoal: CamState | null = null;
+  private userMoveHooks: (() => void)[] = [];
 
   constructor(readonly el: HTMLElement) {
     this.renderer = new THREE.WebGLRenderer({ antialias: true });
@@ -166,8 +176,13 @@ export class View {
     this.makeControls();
     new ResizeObserver(() => this.resize()).observe(el);
     this.resize();
+    let lastT = performance.now();
     const loop = () => {
       requestAnimationFrame(loop);
+      const now = performance.now(), dt = Math.min(now - lastT, 1000);
+      lastT = now;
+      // 按时间插值：约 0.3 秒到位，帧率低时也不会拖很久
+      if (this.camGoal) this.stepCam(1 - Math.exp(-dt / 100));
       if (!this.dirty) return;
       this.dirty = false;
       this.updateClipping();
@@ -223,6 +238,11 @@ export class View {
     }
     if (target) c.target.copy(target);
     c.addEventListener("change", () => this.requestRender());
+    // 用户自己拖动 / 缩放 / 旋转（不含代码里改镜头）
+    c.addEventListener("start", () => {
+      this.camGoal = null;
+      for (const f of this.userMoveHooks) f();
+    });
     this.controls = c;
     this.setLeftPan(this.panLeft);
   }
@@ -425,6 +445,57 @@ export class View {
       this.persp.position.y += dy;
       this.controls.update();
     }
+    this.requestRender();
+  }
+
+  /** 用户自己动了镜头时回调（用来退出跟随） */
+  onUserMove(f: () => void) {
+    this.userMoveHooks.push(f);
+  }
+
+  getCam(): CamState {
+    const t = this.controls.target;
+    if (this.mode === "2d") return { mode: "2d", t: [t.x, t.z], h: (this.ortho.top - this.ortho.bottom) / this.ortho.zoom };
+    const o = this.persp.position.clone().sub(t);
+    return { mode: "3d", t: [t.x, t.z], o: [o.x, o.y, o.z] };
+  }
+
+  /** 平滑移到给定镜头；模式不同时由调用方先切好（setMode），这里只处理同模式 */
+  flyTo(s: CamState, instant = false) {
+    this.camGoal = s;
+    if (instant) this.stepCam(1);
+    this.requestRender();
+  }
+
+  private stepCam(k: number) {
+    const s = this.camGoal, hf = this.hf;
+    if (!s || !hf || s.mode !== this.mode) {
+      this.camGoal = null;
+      return;
+    }
+    const c = this.controls, t = c.target;
+    let err = Math.hypot(s.t[0] - t.x, s.t[1] - t.z);
+    if (this.mode === "2d") {
+      const goal = THREE.MathUtils.clamp((this.ortho.top - this.ortho.bottom) / (s.h ?? 1), 0.8, 400);
+      this.ortho.zoom *= Math.pow(goal / this.ortho.zoom, k);
+      err += Math.abs(Math.log(goal / this.ortho.zoom)) * 100;
+      t.x += (s.t[0] - t.x) * k;
+      t.z += (s.t[1] - t.z) * k;
+      t.y = 0;
+      this.ortho.position.set(t.x, 50000, t.z);
+      this.ortho.updateProjectionMatrix();
+    } else {
+      const off = this.persp.position.clone().sub(t);
+      const go = new THREE.Vector3(...(s.o ?? [0, 1000, 1000]));
+      err += off.distanceTo(go) * 0.1;
+      off.lerp(go, k);
+      t.x += (s.t[0] - t.x) * k;
+      t.z += (s.t[1] - t.z) * k;
+      t.y += (hf.ground(t.x, t.z) * this.exag - t.y) * k;
+      this.persp.position.copy(t).add(off);
+    }
+    c.update();
+    if (err < 0.5) this.camGoal = null;
     this.requestRender();
   }
 

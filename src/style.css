@@ -239,7 +239,27 @@ button:disabled { opacity: 0.4; cursor: default; }
 #roomMembers { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; max-height: 160px; overflow-y: auto; }
 #roomMembers li { display: flex; align-items: center; gap: 6px; }
 #roomMembers li i { width: 9px; height: 9px; border-radius: 50%; }
-#roomMembers li small { color: var(--muted); }
+#roomMembers li small { color: var(--muted); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#roomMembers li button { height: 22px; padding: 0 8px; font-size: 11px; }
+#roomMembers li button.on { background: var(--accent); color: #111; border-color: var(--accent); }
+#followBar, #summonToast {
+  position: absolute; left: 50%; transform: translateX(-50%); z-index: 20;
+  display: flex; align-items: center; gap: 8px; padding: 6px 8px 6px 12px; border-radius: 8px;
+  background: var(--panel); border: 1px solid var(--c, var(--line)); box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45); white-space: nowrap;
+}
+#followBar { top: 10px; }
+#summonToast { top: 56px; }
+#followBar i, #summonToast i { width: 9px; height: 9px; border-radius: 50%; background: var(--c); }
+#followBar small { color: var(--muted); font-size: 11px; }
+#followBar button, #summonToast button { height: 24px; padding: 0 10px; font-size: 12px; }
+#summonToast .primary { background: var(--accent); color: #111; border-color: var(--accent); font-weight: 600; }
+#summonToast.plain button, #summonToast.plain i { display: none; }
+#summonToast.plain { padding: 6px 12px; }
+/* 跟随时画面加一圈对方颜色的边 */
+#stage:has(#followBar:not([hidden]))::after {
+  content: ""; position: absolute; inset: 0; pointer-events: none; z-index: 15;
+  box-shadow: inset 0 0 0 3px var(--follow, #f5c518);
+}
 .lbl.rcur { pointer-events: none; }
 .lbl.rcur svg { display: block; filter: drop-shadow(0 1px 1px rgba(0, 0, 0, 0.7)); }
 .lbl.rcur span {

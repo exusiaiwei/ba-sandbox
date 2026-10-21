@@ -84,6 +84,7 @@
         <div class="rpj"><input id="roomLink" readonly /><button id="roomCopy">复制</button></div>
         <div class="rpm">在线 <span id="roomCount">1</span> 人</div>
         <ul id="roomMembers"></ul>
+        <button id="roomSummon" title="其他人会收到提示，可以一键过来或跟随你的画面">召集大家到我这里</button>
         <button id="roomLeave" class="danger">离开房间</button>
       </div>
     </div>
@@ -91,6 +92,8 @@
     <main id="stage">
       <div id="labels"></div>
       <div id="loading" hidden>加载地图…</div>
+      <div id="followBar" hidden><i></i><span></span><small>拖动画面或按 Esc 退出</small><button>退出跟随</button></div>
+      <div id="summonToast" hidden><i></i><span></span><button data-a="go" class="primary">过去看看</button><button data-a="follow">跟随</button><button data-a="x">忽略</button></div>
       <div id="labelInput" hidden><input type="text" maxlength="60" placeholder="文字（回车确定，Esc 取消）" /></div>
       <div id="hint">滚轮缩放 · 中键/右键拖动平移 · 3D 下右键旋转 · Shift+左键临时平移 · 双击标注改文字 · 选中单位按 Z/X 转向</div>
     </main>
