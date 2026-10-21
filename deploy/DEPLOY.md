@@ -66,7 +66,11 @@ curl -sI http://127.0.0.1:8080/ | head -1                 # HTTP/1.1 200 OK
 curl -s  http://127.0.0.1:8080/ws/health                  # {"ok":true,"activeRooms":0,...}
 curl -s  http://127.0.0.1:8080/maps/index.json | head -c 80
 curl -sI http://127.0.0.1:8080/models/index.json | grep -i content-type   # application/json
+ls site/game/labels | wc -l                                              # 游戏兵牌：约 670 个文件
+curl -s -o /dev/null -w "%{http_code} %{content_type}\n" http://127.0.0.1:8080/game/labels/index.json   # 200 application/json
 ```
+
+**网页一定要用发布包里的 `site/`，不要在 VPS 上从 git 仓库构建。** 游戏兵牌（`site/game/labels/`）是在开发机上从游戏里提取的，不进 git；从仓库构建出来的站点没有兵牌。
 
 `/ws/health` 能返回 JSON，说明 nginx → sync 的转发通了。
 
@@ -197,4 +201,6 @@ docker compose up -d --build
 | `web` 起不来，日志 `host not found in upstream "sync"` | `sync` 没起来（看 `docker compose logs sync`），或者只单独启动了 `web` |
 | 地图 / 模型加载失败，`.glb` 被当成下载 | 别在 `nginx.conf` 里加全局 `types {}` 块；`.json`、`.png` 的 `Content-Type` 应是正常的 |
 | 新建房间提示失败 / 403 | 403 = 密钥和 roomId 对不上（链接被截断）；503 = 触发了限额，看 `sync` 日志 |
+| 单位图标是空白的 | `site/game/labels/` 不全：`index.json` 在但图片缺失或 404。用发布包里的 `site/` 整个覆盖（`rsync -a --delete`） |
+| 单位图标是北约军标而不是游戏兵牌 | 没有 `site/game/labels/`，多半是从 git 仓库构建的站点；改用发布包 |
 | 网页一片空白 | 浏览器不支持 WebGL 2 或被禁用；换浏览器或开硬件加速 |
