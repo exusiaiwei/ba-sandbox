@@ -499,6 +499,30 @@ export class View {
     this.requestRender();
   }
 
+  /** 平滑把镜头中心移到 (x, y)，保持当前缩放比例与 3D 观察角不变（用于回放单位跟随） */
+  centerOn(x: number, y: number, alpha = 0.22) {
+    if (!this.hf) return;
+    this.camGoal = null;
+    const c = this.controls;
+    if (this.mode === "2d") {
+      const nx = c.target.x + (x - c.target.x) * alpha;
+      const nz = c.target.z + (y - c.target.z) * alpha;
+      c.target.set(nx, 0, nz);
+      this.ortho.position.set(nx, 50000, nz);
+      this.ortho.lookAt(nx, 0, nz);
+    } else {
+      const off = this.persp.position.clone().sub(c.target);
+      const gy = this.hf.ground(x, y) * this.exag;
+      const nx = c.target.x + (x - c.target.x) * alpha;
+      const ny = c.target.y + (gy - c.target.y) * alpha;
+      const nz = c.target.z + (y - c.target.z) * alpha;
+      c.target.set(nx, ny, nz);
+      this.persp.position.set(nx + off.x, ny + off.y, nz + off.z);
+    }
+    c.update();
+    this.requestRender();
+  }
+
   /** 整张图居中 */
   fit() {
     if (!this.hf) return;

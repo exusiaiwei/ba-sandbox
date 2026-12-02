@@ -3,7 +3,7 @@ import * as Y from "yjs";
 import { IndexeddbPersistence } from "y-indexeddb";
 import { WebsocketProvider } from "y-websocket";
 
-export type MarkType = "pen" | "arrow" | "area" | "ring" | "mark" | "unit";
+export type MarkType = "pen" | "arrow" | "area" | "ring" | "mark" | "unit" | "smoke" | "supply" | "rubble";
 export type MarkColor = "own" | "enemy" | "warn" | "route" | "neutral";
 
 export interface Mark {
@@ -13,7 +13,7 @@ export interface Mark {
   color: MarkColor;
   /** 米，原点地图左上，y 向南 */
   pts: [number, number][];
-  /** area / ring 的半径（米） */
+  /** area / ring / smoke 的半径（米） */
   r?: number;
   label?: string;
   /** type = unit 时的单位 id（对应 public/units.json） */
@@ -26,6 +26,8 @@ export interface Mark {
   garrison?: boolean;
   /** 步兵吸附进楼时记录的楼顶离地高度（米）；没在楼里则没有 */
   roof?: number;
+  /** type = rubble 时的建筑实例序号（对应 buildings.bin） */
+  bldIdx?: number;
   by?: string;
   at: number;
 }
@@ -63,6 +65,8 @@ export function newRoomKey(): string {
 export class Store {
   doc!: Y.Doc;
   marks!: Y.Map<Mark>;
+  /** 房间共享回放状态（fileId / playing / baseTMs / speed / updatedAt / by） */
+  replayState!: Y.Map<unknown>;
   undo!: Y.UndoManager;
   ready: Promise<void> = Promise.resolve();
   room: RoomInfo | null = null;
@@ -89,6 +93,7 @@ export class Store {
     this.doc?.destroy();
     this.doc = new Y.Doc();
     this.marks = this.doc.getMap<Mark>("marks");
+    this.replayState = this.doc.getMap<unknown>("replay");
     // 只追踪本地改动：远端同步来的更新不会进撤销栈
     this.undo = new Y.UndoManager(this.marks, { captureTimeout: 300 });
     this.marks.observe(this.fire);

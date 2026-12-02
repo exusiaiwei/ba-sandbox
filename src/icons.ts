@@ -35,14 +35,15 @@ export function setIconMode(m: IconMode) {
   iconMode = m === "game" && labels?.size ? "game" : "nato";
 }
 
-/** 单位图标 HTML：游戏标牌（白色剪影按阵营色染色）或军标 SVG；没有对应标牌的单位退回军标 */
-export function unitIcon(u: UnitDef, color: MarkColor, size = 22): string {
+/** 单位图标 HTML：游戏标牌（白色剪影按阵营/玩家色染色）或军标 SVG；没有对应标牌的单位退回军标 */
+export function unitIcon(u: UnitDef, color: MarkColor, size = 22, customHex?: string): string {
   if (iconMode === "game" && labels) {
     const k = labelKey(u.label);
     if (labels.has(k)) {
       const w = Math.round(size * 2.4), h = Math.round(size * 1.25);
-      return `<span class="gl" style="--img:url('${base}${k}.png');--gc:${COLORS[color]?.hex ?? "#fff"};width:${w}px;height:${h}px"></span>`;
+      const hex = customHex ?? COLORS[color]?.hex ?? "#fff";
+      return `<span class="gl" style="--img:url('${base}${k}.png');--gc:${hex};width:${w}px;height:${h}px"></span>`;
     }
   }
-  return symbolSVG(u, color, size);
+  return symbolSVG(u, color, size, customHex);
 }

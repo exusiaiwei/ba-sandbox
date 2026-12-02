@@ -1,0 +1,1592 @@
+// 回放播放器视图层：60fps 3D 单位/弹道/烟幕/补给渲染、同队玩家分色、对象池军标、房间同步回放与战报/击杀/审计抽屉。
+import * as THREE from "three";
+import type * as Y from "yjs";
+import { SMOKE_HEIGHT, type SmokePuff } from "./heightfield";
+import { unitIcon } from "./icons";
+import type { MapEntry } from "./maps";
+import { DEFAULT_SUPPLY_R, formatDist, VIEWSHED_PRESETS, type Overlay, type ViewshedPreset } from "./overlay";
+import {
+  computeLiveKD,
+  matchReplayMap,
+  parseReplayStream,
+  peekReplayZip,
+  playerColor,
+  samplePlayerEcon,
+  sampleReplayFrame,
+  sampleUnitAt,
+  scanReplayAnomalies,
+  type ParsedReplay,
+  type ReplayAnomaly,
+  type ReplayFrame,
+  type SampledUnit,
+} from "./replay";
+import type { Scenery } from "./scenery";
+import { smokeCloudTexture, smokeRingTexture } from "./smoke-tex";
+import type { Store } from "./store";
+import { UI_ICONS } from "./ui-icons";
+import { CAT_ZH, NATION_ZH, unitDef } from "./units";
+import type { View } from "./view";
+
+const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
+
+function esc(s: string) {
+  return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
+}
+
+export function fmtTime(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+}
+
+function fmtPts(v: number): string {
+  if (v >= 1000) return `${(v / 1000).toFixed(v >= 10000 ? 0 : 1)}k`;
+  return String(Math.round(v));
+}
+
+function phaseLabel(tMs: number): string {
+  const s = tMs / 1000;
+  if (s < 60) return "部署阶段";
+  if (s <= 960) return "Phase 1";
+  if (s <= 1860) return "Phase 2";
+  return "Phase 3";
+}
+
+function fmtKdRatio(killPts: number, lossPts: number): { text: string; short: string; cls: "good" | "mid" | "bad" | "zero" } {
+  if (killPts <= 0 && lossPts <= 0) return { text: "KD —", short: "—", cls: "zero" };
+  if (lossPts <= 0) return { text: "KD ∞", short: "∞", cls: "good" };
+  const v = killPts / lossPts;
+  const cls = v >= 1.15 ? "good" : v <= 0.85 ? "bad" : "mid";
+  return { text: `KD ${v.toFixed(2)}`, short: v.toFixed(2), cls };
+}
+
+const TEAM_COLOR_KEY = ["own", "enemy"] as const;
+const MAX_UNITS = 512;
+const MAX_SMOKES = 256;
+const MAX_SUPPLIES = 128;
+const MAX_KILLS = 64;
+const MAX_LINES = 1024;
+const SUPPLY_ICON_SVG = `<svg class="ico" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8l8-4 8 4v8l-8 4-8-4V8z"/><path d="M4 8l8 4 8-4"/><path d="M12 12v8"/></svg>`;
+
+export interface ReplayHost {
+  maps(): MapEntry[];
+  currentSlug(): string;
+  author(): string;
+  openMap(slug: string): Promise<void>;
+  onModeChange(active: boolean): void;
+  onSmokesChanged(): void;
+  onRubbleChanged(): void;
+  setLoading(text: string | null): void;
+}
+
+const SPEEDS = [1, 2, 4, 8, 16] as const;
+
+export class ReplayPlayer {
+  private group = new THREE.Group();
+  private unitMesh: THREE.InstancedMesh;
+  private smokeCloudMesh: THREE.InstancedMesh;
+  private smokeRingMesh: THREE.InstancedMesh;
+  private smokeCanopyMesh: THREE.InstancedMesh;
+  private supplyRingMesh: THREE.InstancedMesh;
+  private supplyFillMesh: THREE.InstancedMesh;
+  private killMesh: THREE.InstancedMesh;
+  private lineGeo: THREE.BufferGeometry;
+  private linePos = new Float32Array(MAX_LINES * 6);
+  private lineCol = new Float32Array(MAX_LINES * 6);
+  private lineObj: THREE.LineSegments;
+  private labelPool = new Map<number, HTMLElement>();
+  private supplyPool = new Map<number, HTMLElement>();
+  private labelRoot: HTMLElement;
+
+  private replay: ParsedReplay | null = null;
+  private frame: ReplayFrame | null = null;
+  private anomalies: ReplayAnomaly[] | null = null;
+  private resolvedBuildings: { t: number; idx: number }[] = [];
+  private lastRubbleCount = -1;
+  private tMs = 0;
+  private playing = false;
+  private speed = 4;
+  private showTracers = true;
+  private showSmokes = true;
+  private showSupplies = true;
+  private showUnitNames = true;
+  private catFilter: "all" | "ground" | "heli" | "plane" = "all";
+  private drawerOpen = true;
+  private activeTab: "overview" | "kills" | "audit" = "overview";
+  private kdScope: "live" | "full" = "live";
+  private killHighOnly = false;
+  private killFollowPlayer = true;
+  private filterPlayerId: number | null = null;
+  private selectedNetId: number | null = null;
+  private followSelected = false;
+  private inspectOpts: { rings: boolean; viewshed: boolean; preset: ViewshedPreset } = {
+    rings: true,
+    viewshed: true,
+    preset: "dual",
+  };
+  private rafId = 0;
+  private lastPerf = 0;
+  private lastUiSync = 0;
+  private lastKdSync = 0;
+  private lastSelSync = 0;
+  private lastSmokeSig = "";
+
+  // 房间共享回放状态
+  private loadedFileId = "";
+  private loadedFileName = "";
+  private loadingFileId = "";
+  private observedMap: Y.Map<unknown> | null = null;
+  private lastRoomPub = 0;
+
+  constructor(
+    private view: View,
+    private overlay: Overlay,
+    private scenery: Scenery,
+    private store: Store,
+    private host: ReplayHost,
+  ) {
+    this.group.visible = false;
+    view.scene.add(this.group);
+
+    // 1. 单位地面圆盘标记（按玩家分色）
+    const uGeo = new THREE.RingGeometry(4, 11, 20).rotateX(-Math.PI / 2);
+    const uMat = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, transparent: true, opacity: 0.9, depthWrite: false });
+    this.unitMesh = new THREE.InstancedMesh(uGeo, uMat, MAX_UNITS);
+    this.unitMesh.count = 0;
+    this.unitMesh.frustumCulled = false;
+    this.unitMesh.renderOrder = 6;
+    this.group.add(this.unitMesh);
+
+    // 2. 统一战术烟幕（柔和羽化云团 + 清晰虚线遮蔽环 + 3D 上层烟冠，取代生硬圆柱块）
+    const sPlane = new THREE.PlaneGeometry(2, 2).rotateX(-Math.PI / 2);
+    const sCloudMat = new THREE.MeshBasicMaterial({
+      map: smokeCloudTexture(),
+      color: 0xffffff,
+      transparent: true,
+      opacity: 0.78,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    this.smokeCloudMesh = new THREE.InstancedMesh(sPlane, sCloudMat, MAX_SMOKES);
+    this.smokeCloudMesh.count = 0;
+    this.smokeCloudMesh.frustumCulled = false;
+    this.smokeCloudMesh.renderOrder = 6;
+    this.group.add(this.smokeCloudMesh);
+
+    const sRingMat = new THREE.MeshBasicMaterial({
+      map: smokeRingTexture(),
+      color: 0xffffff,
+      transparent: true,
+      opacity: 0.72,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    this.smokeRingMesh = new THREE.InstancedMesh(sPlane.clone(), sRingMat, MAX_SMOKES);
+    this.smokeRingMesh.count = 0;
+    this.smokeRingMesh.frustumCulled = false;
+    this.smokeRingMesh.renderOrder = 7;
+    this.group.add(this.smokeRingMesh);
+
+    const sCanopyMat = new THREE.MeshBasicMaterial({
+      map: smokeCloudTexture(),
+      color: 0xffffff,
+      transparent: true,
+      opacity: 0.42,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    this.smokeCanopyMesh = new THREE.InstancedMesh(sPlane.clone(), sCanopyMat, MAX_SMOKES);
+    this.smokeCanopyMesh.count = 0;
+    this.smokeCanopyMesh.frustumCulled = false;
+    this.smokeCanopyMesh.renderOrder = 7;
+    this.group.add(this.smokeCanopyMesh);
+
+    // 3. 活跃补给堆（50 引擎米 = 100 m 界面补给半径圈 + 半透明底盘）
+    const srGeo = new THREE.RingGeometry(DEFAULT_SUPPLY_R - 2.2, DEFAULT_SUPPLY_R, 36).rotateX(-Math.PI / 2);
+    const srMat = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, transparent: true, opacity: 0.72, depthWrite: false });
+    this.supplyRingMesh = new THREE.InstancedMesh(srGeo, srMat, MAX_SUPPLIES);
+    this.supplyRingMesh.count = 0;
+    this.supplyRingMesh.frustumCulled = false;
+    this.supplyRingMesh.renderOrder = 5;
+    this.group.add(this.supplyRingMesh);
+
+    const sfGeo = new THREE.CircleGeometry(DEFAULT_SUPPLY_R, 32).rotateX(-Math.PI / 2);
+    const sfMat = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, transparent: true, opacity: 0.1, depthWrite: false });
+    this.supplyFillMesh = new THREE.InstancedMesh(sfGeo, sfMat, MAX_SUPPLIES);
+    this.supplyFillMesh.count = 0;
+    this.supplyFillMesh.frustumCulled = false;
+    this.supplyFillMesh.renderOrder = 4;
+    this.group.add(this.supplyFillMesh);
+
+    // 4. 击杀闪环
+    const kGeo = new THREE.RingGeometry(0.72, 1.0, 28).rotateX(-Math.PI / 2);
+    const kMat = new THREE.MeshBasicMaterial({
+      color: 0xffc857,
+      transparent: true,
+      opacity: 0.85,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    this.killMesh = new THREE.InstancedMesh(kGeo, kMat, MAX_KILLS);
+    this.killMesh.count = 0;
+    this.killMesh.frustumCulled = false;
+    this.killMesh.renderOrder = 8;
+    this.group.add(this.killMesh);
+
+    // 5. 弹道 / 导弹尾迹 / 空中单位高度垂线
+    this.lineGeo = new THREE.BufferGeometry();
+    this.lineGeo.setAttribute("position", new THREE.BufferAttribute(this.linePos, 3));
+    this.lineGeo.setAttribute("color", new THREE.BufferAttribute(this.lineCol, 3));
+    this.lineGeo.setDrawRange(0, 0);
+    this.lineObj = new THREE.LineSegments(
+      this.lineGeo,
+      new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.9, depthWrite: false }),
+    );
+    this.lineObj.frustumCulled = false;
+    this.lineObj.renderOrder = 9;
+    this.group.add(this.lineObj);
+
+    this.labelRoot = $("replayLabels");
+    this.bindUI();
+    this.attachRoomSync();
+    store.onDocChange(() => this.attachRoomSync());
+    view.onFrame(() => this.placeLabels());
+  }
+
+  get active(): boolean {
+    return this.replay !== null;
+  }
+
+  /** 当前帧活跃的回放烟幕列表（供主程序与手动烟幕合并写入 HeightField） */
+  activeSmokes(): SmokePuff[] {
+    if (!this.replay || !this.frame || !this.showSmokes) return [];
+    return this.frame.smokes.map((s) => ({ x: s.x, y: s.y, r: s.r }));
+  }
+
+  /** 当前时刻前已摧毁的回放建筑索引（供主程序同步坍塌 3D 建筑与 HeightField 视野） */
+  activeDestroyedBuildings(): number[] {
+    if (!this.replay || this.resolvedBuildings.length === 0) return [];
+    const out: number[] = [];
+    for (const b of this.resolvedBuildings) {
+      if (b.t > this.tMs) break;
+      out.push(b.idx);
+    }
+    return out;
+  }
+
+  /** 用户手动拖动地图时自动解除回放单位视角跟随 */
+  stopFollow() {
+    if (!this.followSelected) return;
+    this.followSelected = false;
+    const btn = $("replayCard").querySelector<HTMLButtonElement>('[data-act="follow"]');
+    if (btn) {
+      btn.classList.remove("on");
+      btn.textContent = "跟随视角";
+    }
+  }
+
+  /** 快捷键快退/快进（毫秒增量） */
+  nudge(deltaMs: number) {
+    if (!this.replay) return;
+    this.seek(this.tMs + deltaMs, true, false, true);
+  }
+
+  /** 快捷键升降倍速（-1 降速 / +1 加速） */
+  stepSpeed(dir: -1 | 1) {
+    if (!this.replay) return;
+    const idx = SPEEDS.indexOf(this.speed as (typeof SPEEDS)[number]);
+    const next = SPEEDS[Math.max(0, Math.min(SPEEDS.length - 1, (idx < 0 ? 2 : idx) + dir))];
+    if (next !== this.speed) this.setSpeed(next);
+  }
+
+  private matchesCat(unitId: number): boolean {
+    if (this.catFilter === "all") return true;
+    const def = unitDef(unitId);
+    if (this.catFilter === "plane") return def?.type === "Plane";
+    if (this.catFilter === "heli") return def?.type === "Helicopter";
+    return def?.type !== "Plane" && def?.type !== "Helicopter";
+  }
+
+  /** 收起/展开左侧战报抽屉（例如打开单位库时临时让位） */
+  setDrawerOpen(open: boolean) {
+    this.drawerOpen = open;
+    if (this.replay) $("replayDrawer").hidden = !open;
+    $("rpDrawerBtn").classList.toggle("on", open);
+  }
+
+  /** 刷新图标样式（如用户切换了游戏标牌 / 北约军标） */
+  refreshIcons() {
+    if (!this.replay) return;
+    for (const el of this.labelPool.values()) el.remove();
+    this.labelPool.clear();
+    if (this.frame) this.placeLabels();
+    if (this.selectedNetId !== null) this.renderUnitCard();
+  }
+
+  /** 地形高差夸张或视角变更后刷新回放 3D 对象高度 */
+  refresh3D() {
+    if (!this.replay || !this.frame) return;
+    this.sync3D();
+    this.placeLabels();
+    this.view.requestRender();
+  }
+
+  // ---------- 房间共享回放同步 ----------
+
+  private roomObserver = (e: Y.YMapEvent<unknown>) => {
+    if (e.transaction.origin === "local-replay") return;
+    void this.applyRoomState();
+  };
+
+  private attachRoomSync() {
+    this.observedMap?.unobserve(this.roomObserver);
+    this.observedMap = this.store.replayState;
+    this.observedMap.observe(this.roomObserver);
+    const p = this.store.provider;
+    if (this.store.room && p) {
+      if (p.synced) void this.applyRoomState();
+      else p.once("sync", () => void this.applyRoomState());
+    }
+    this.updateSyncTag();
+  }
+
+  private replayApiUrl(suffix: string): string {
+    const u = new URL(`ws/replays/${suffix}`, location.href);
+    return u.href;
+  }
+
+  private async uploadToRoom(ab: ArrayBuffer): Promise<string> {
+    const room = this.store.room;
+    if (!room) return "";
+    try {
+      const r = await fetch(this.replayApiUrl(room.id), {
+        method: "POST",
+        headers: { "x-room-key": room.key, "content-type": "application/zip" },
+        body: ab,
+      });
+      if (!r.ok) return "";
+      const j = (await r.json()) as { fileId?: string };
+      return j.fileId ?? "";
+    } catch {
+      return "";
+    }
+  }
+
+  private publishRoomState(force = false, exiting = false) {
+    if (!this.store.room) return;
+    const now = Date.now();
+    if (!force && now - this.lastRoomPub < 110) return;
+    this.lastRoomPub = now;
+    const rm = this.store.replayState;
+    this.store.doc.transact(() => {
+      if (exiting || !this.replay) {
+        rm.set("fileId", "");
+        rm.set("playing", false);
+        rm.set("updatedAt", now);
+        rm.set("by", this.host.author());
+        return;
+      }
+      if (this.loadedFileId) rm.set("fileId", this.loadedFileId);
+      rm.set("fileName", this.loadedFileName);
+      rm.set("mapSlug", this.host.currentSlug());
+      rm.set("fightId", this.replay.header.fightId);
+      rm.set("playing", this.playing);
+      rm.set("baseTMs", Math.round(this.tMs));
+      rm.set("speed", this.speed);
+      rm.set("updatedAt", now);
+      rm.set("by", this.host.author());
+    }, "local-replay");
+    this.updateSyncTag();
+  }
+
+  private async applyRoomState() {
+    const room = this.store.room;
+    if (!room) {
+      this.updateSyncTag();
+      return;
+    }
+    const rm = this.store.replayState;
+    const fileId = String(rm.get("fileId") ?? "");
+    if (!fileId) {
+      if (this.replay && this.loadedFileId) {
+        this.exit(false, true);
+      }
+      this.updateSyncTag();
+      return;
+    }
+
+    // 房间里的回放与本地不同：自动拉取共享 .replay.zip
+    if (fileId !== this.loadedFileId) {
+      if (this.loadingFileId === fileId) return;
+      this.loadingFileId = fileId;
+      const fileName = String(rm.get("fileName") || `fight_${rm.get("fightId") || "room"}.replay.zip`);
+      this.host.setLoading(`同步房间回放 ${fileName}…`);
+      try {
+        const res = await fetch(this.replayApiUrl(`${room.id}/${fileId}`), {
+          headers: { "x-room-key": room.key },
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const ab = await res.arrayBuffer();
+        if (this.loadingFileId !== fileId) return;
+        await this.loadArrayBuffer(ab, fileName, fileId, true);
+      } catch (err) {
+        console.warn("拉取房间共享回放失败:", err);
+      } finally {
+        if (this.loadingFileId === fileId) this.loadingFileId = "";
+        this.host.setLoading(null);
+      }
+      // 加载完成后再按房间最新状态对齐进度
+      if (this.loadedFileId === fileId) void this.applyRoomState();
+      return;
+    }
+
+    if (!this.replay) return;
+    const remotePlaying = Boolean(rm.get("playing"));
+    const remoteSpeed = Number(rm.get("speed")) || 4;
+    const remoteBase = Number(rm.get("baseTMs")) || 0;
+    const remoteAt = Number(rm.get("updatedAt")) || Date.now();
+    const targetT = Math.max(
+      0,
+      Math.min(
+        this.replay.header.durationMs,
+        remotePlaying ? remoteBase + Math.max(0, Date.now() - remoteAt) * remoteSpeed : remoteBase,
+      ),
+    );
+    this.speed = remoteSpeed;
+    this.syncSpeedBtns();
+    const drift = Math.abs(this.tMs - targetT);
+    const stateChanged = this.playing !== remotePlaying;
+    this.playing = remotePlaying;
+    this.syncPlayBtn();
+    if (drift > 350 || !remotePlaying || stateChanged) {
+      this.seek(targetT, !remotePlaying, true);
+    }
+    if (this.playing) this.startLoop();
+    else {
+      this.stopLoop();
+      this.syncSelectionOverlay();
+    }
+    this.updateSyncTag();
+  }
+
+  private updateSyncTag() {
+    const el = document.getElementById("rpSyncTag");
+    if (!el) return;
+    if (!this.store.room || !this.replay) {
+      el.hidden = true;
+      return;
+    }
+    const by = String(this.store.replayState.get("by") ?? "");
+    const synced = Boolean(this.loadedFileId);
+    el.hidden = false;
+    el.classList.toggle("ok", synced);
+    el.textContent = synced
+      ? by
+        ? `房间同步 · ${by}${this.playing ? " 播放" : " 暂停"}`
+        : "房间同步"
+      : "仅本机（上传失败）";
+  }
+
+  // ---------- 加载回放 ----------
+
+  async loadFile(file: File) {
+    this.host.setLoading(`解析回放 ${file.name}…`);
+    try {
+      const ab = await file.arrayBuffer();
+      let fileId = "";
+      if (this.store.room) {
+        this.host.setLoading(`上传并同步回放到房间（${(ab.byteLength / 1048576).toFixed(1)} MB）…`);
+        fileId = await this.uploadToRoom(ab);
+      }
+      await this.loadArrayBuffer(ab, file.name, fileId, false);
+    } catch (err) {
+      alert(`回放加载失败：${(err as Error).message}`);
+    } finally {
+      this.host.setLoading(null);
+    }
+  }
+
+  private async loadArrayBuffer(ab: ArrayBuffer, fileName: string, fileId: string, fromRemote: boolean) {
+    const { zip, header } = await peekReplayZip(ab);
+    const matched = matchReplayMap(header, this.host.maps());
+    if (matched && matched.slug !== this.host.currentSlug()) {
+      this.host.setLoading(`回放地图：${matched.nameZh}，正在加载地形与建筑…`);
+      await this.host.openMap(matched.slug);
+    }
+    const hf = this.view.hf;
+    if (!hf) throw new Error("尚未加载地图");
+    this.host.setLoading(`解码战局时间轴（${Math.round(header.durationMs / 60000)} 分钟）…`);
+    const parsed = await parseReplayStream(zip, header, hf.H, this.overlay.caps);
+    this.enterReplay(parsed, fileId, fileName, fromRemote);
+  }
+
+  private enterReplay(parsed: ParsedReplay, fileId: string, fileName: string, fromRemote: boolean) {
+    this.exit(true, true);
+    this.replay = parsed;
+    this.loadedFileId = fileId;
+    this.loadedFileName = fileName;
+    this.anomalies = null;
+    this.filterPlayerId = null;
+    this.selectedNetId = null;
+    this.followSelected = false;
+    this.catFilter = "all";
+    this.activeTab = "overview";
+    this.kdScope = "live";
+    this.killHighOnly = false;
+    this.killFollowPlayer = true;
+    this.lastKdSync = 0;
+    this.lastSelSync = 0;
+    this.lastRubbleCount = -1;
+    this.drawerOpen = true;
+
+    // 预解析 0x00 0x54 建筑摧毁事件对应的真实 3D 建筑索引（去重避免同次轰炸重复命中同一栋楼）
+    const usedBld = new Set<number>();
+    this.resolvedBuildings = [];
+    for (const ev of parsed.buildingDestroys) {
+      const hit =
+        this.scenery.findBuilding(ev.x, ev.y, 180, { includeNonEnterable: false, includeDestroyed: true, exclude: usedBld }) ??
+        this.scenery.findBuilding(ev.x, ev.y, 180, { includeNonEnterable: true, includeDestroyed: true, exclude: usedBld });
+      if (hit) {
+        usedBld.add(hit.idx);
+        this.resolvedBuildings.push({ t: ev.t, idx: hit.idx });
+      }
+    }
+
+    this.tMs = Math.min(65000, parsed.header.durationMs); // 跳过前 60s 部署读秒直接进入开局行军
+    this.playing = !fromRemote;
+    this.group.visible = true;
+    this.labelRoot.hidden = false;
+    $("replayDock").hidden = false;
+    $("replayDrawer").hidden = false;
+    $("rpDrawerBtn").classList.add("on");
+    document.body.classList.add("replay-mode");
+
+    const scrub = $<HTMLInputElement>("rpScrub");
+    scrub.max = String(Math.max(1000, parsed.header.durationMs));
+    scrub.value = String(this.tMs);
+    $("rpDur").textContent = fmtTime(parsed.header.durationMs);
+    this.renderPhaseTicks();
+    this.syncLifeBar();
+    this.syncCatBtns();
+    this.syncSpeedBtns();
+    this.syncPlayBtn();
+    this.renderDrawer();
+    this.host.onModeChange(true);
+    this.seek(this.tMs, true, true);
+    if (!fromRemote) this.publishRoomState(true);
+    else this.updateSyncTag();
+    if (this.playing) this.startLoop();
+  }
+
+  private renderPhaseTicks() {
+    const box = $("rpPhaseTicks");
+    if (!this.replay) { box.innerHTML = ""; return; }
+    const dur = Math.max(1, this.replay.header.durationMs);
+    const marks: { t: number; label: string }[] = [];
+    if (dur > 120000) marks.push({ t: 60000, label: "P1" });
+    this.replay.phaseEndsMs.forEach((t, i) => {
+      if (t > 60000 && t < dur - 5000) marks.push({ t, label: `P${i + 2}` });
+    });
+    box.innerHTML = marks
+      .map((m) => `<i class="rp-ptick" style="left:${((m.t / dur) * 100).toFixed(2)}%" data-lbl="${m.label}"></i>`)
+      .join("");
+  }
+
+  private syncLifeBar() {
+    const bar = $("rpLifeBar");
+    if (!this.replay || this.selectedNetId === null) {
+      bar.hidden = true;
+      return;
+    }
+    const tr = this.replay.unitByNetId.get(this.selectedNetId);
+    if (!tr) {
+      bar.hidden = true;
+      return;
+    }
+    const dur = Math.max(1, this.replay.header.durationMs);
+    const left = Math.max(0, Math.min(100, (tr.spawnMs / dur) * 100));
+    const right = Math.max(left, Math.min(100, (Math.min(dur, tr.despawnMs) / dur) * 100));
+    bar.hidden = false;
+    bar.style.left = `${left.toFixed(2)}%`;
+    bar.style.width = `${Math.max(0.6, right - left).toFixed(2)}%`;
+    bar.style.setProperty("--lc", playerColor(this.replay, tr.clientId, tr.team));
+  }
+
+  private syncCatBtns() {
+    for (const b of $("rpCatBar").querySelectorAll<HTMLButtonElement>("button[data-cat]")) {
+      b.classList.toggle("on", b.dataset.cat === this.catFilter);
+    }
+  }
+
+  exit(silent = false, fromRemote = false) {
+    const hadSynced = Boolean(this.loadedFileId);
+    this.stopLoop();
+    this.replay = null;
+    this.frame = null;
+    this.anomalies = null;
+    this.resolvedBuildings = [];
+    this.lastRubbleCount = -1;
+    this.selectedNetId = null;
+    this.followSelected = false;
+    this.filterPlayerId = null;
+    this.loadedFileId = "";
+    this.loadedFileName = "";
+    this.playing = false;
+    this.lastSmokeSig = "";
+    this.group.visible = false;
+    this.unitMesh.count = 0;
+    this.smokeCloudMesh.count = 0;
+    this.smokeRingMesh.count = 0;
+    this.smokeCanopyMesh.count = 0;
+    this.supplyRingMesh.count = 0;
+    this.supplyFillMesh.count = 0;
+    this.killMesh.count = 0;
+    this.lineGeo.setDrawRange(0, 0);
+    for (const el of this.labelPool.values()) el.remove();
+    this.labelPool.clear();
+    for (const el of this.supplyPool.values()) el.remove();
+    this.supplyPool.clear();
+    this.labelRoot.hidden = true;
+    $("replayDock").hidden = true;
+    $("replayDrawer").hidden = true;
+    $("replayCard").hidden = true;
+    $("rpLifeBar").hidden = true;
+    document.body.classList.remove("replay-mode");
+    this.overlay.setCapOwners(null);
+    this.overlay.clearSelection();
+    this.overlay.setMeasure(null);
+    if (!silent) {
+      if (!fromRemote && hadSynced) this.publishRoomState(true, true);
+      this.host.onRubbleChanged();
+      this.host.onSmokesChanged();
+      this.host.onModeChange(false);
+    }
+    this.view.requestRender();
+  }
+
+  togglePlay(fromRemote = false) {
+    if (!this.replay) return;
+    this.playing = !this.playing;
+    if (this.playing && this.tMs >= this.replay.header.durationMs - 100) this.tMs = 0;
+    this.syncPlayBtn();
+    if (!fromRemote) this.publishRoomState(true);
+    if (this.playing) this.startLoop();
+    else {
+      this.stopLoop();
+      this.syncSelectionOverlay();
+    }
+  }
+
+  setSpeed(v: number, fromRemote = false) {
+    this.speed = v;
+    this.syncSpeedBtns();
+    if (!fromRemote) this.publishRoomState(true);
+  }
+
+  seek(tMs: number, updateOverlay = false, fromRemote = false, forcePub = false) {
+    if (!this.replay) return;
+    this.tMs = Math.max(0, Math.min(this.replay.header.durationMs, tMs));
+    this.frame = sampleReplayFrame(this.replay, this.tMs);
+    this.sync3D();
+    this.syncTimelineUI(true, true);
+    if (updateOverlay || !this.playing) {
+      this.syncSelectionOverlay(false);
+      this.updateSelectedCardLive();
+    }
+    if (!fromRemote) this.publishRoomState(forcePub);
+    this.view.requestRender();
+  }
+
+  /** 清除回放中选中的单位（Esc 回调） */
+  clearInspect(): boolean {
+    if (this.selectedNetId !== null) {
+      this.selectUnit(null);
+      return true;
+    }
+    return false;
+  }
+
+  private startLoop() {
+    if (this.rafId) return;
+    this.lastPerf = performance.now();
+    const tick = (now: number) => {
+      if (!this.playing || !this.replay) {
+        this.rafId = 0;
+        return;
+      }
+      const dt = Math.min(100, now - this.lastPerf);
+      this.lastPerf = now;
+      this.tMs += dt * this.speed;
+      if (this.tMs >= this.replay.header.durationMs) {
+        this.tMs = this.replay.header.durationMs;
+        this.playing = false;
+        this.syncPlayBtn();
+        this.publishRoomState(true);
+      }
+      this.frame = sampleReplayFrame(this.replay, this.tMs);
+      this.sync3D();
+      this.syncTimelineUI(now - this.lastUiSync > 120);
+      if (now - this.lastUiSync > 120) this.lastUiSync = now;
+      // 播放期间实时追踪选中单位：视角跟随 + 节流刷新射程圈/视野/信息卡
+      if (this.selectedNetId !== null) {
+        const track = this.replay.unitByNetId.get(this.selectedNetId);
+        if (track && this.followSelected) {
+          const s = sampleUnitAt(track, this.tMs);
+          if (s && !s.inTransport) this.view.centerOn(s.x, s.y, 0.22);
+        }
+        if (now - this.lastSelSync > 260) {
+          this.lastSelSync = now;
+          this.syncSelectionOverlay(true);
+          this.updateSelectedCardLive();
+        }
+      }
+      this.view.requestRender();
+      if (this.playing) this.rafId = requestAnimationFrame(tick);
+      else {
+        this.rafId = 0;
+        this.syncSelectionOverlay(false);
+        this.updateSelectedCardLive();
+      }
+    };
+    this.rafId = requestAnimationFrame(tick);
+  }
+
+  private stopLoop() {
+    if (this.rafId) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = 0;
+    }
+  }
+
+  // ---------- 3D 渲染与标签更新 ----------
+
+  private sync3D() {
+    const f = this.frame;
+    const r = this.replay;
+    const hf = this.view.hf;
+    if (!f || !r || !hf) return;
+    const e = this.view.exag;
+    const dummy = new THREE.Object3D();
+    const col = new THREE.Color();
+
+    // 0. 同步占领点实时归属颜色（中立黄 / Alpha 蓝 / Bravo 红）与实时拆楼坍塌状态
+    this.overlay.setCapOwners(f.capOwners);
+    let bCount = 0;
+    for (const b of this.resolvedBuildings) {
+      if (b.t > f.tMs) break;
+      bCount++;
+    }
+    if (bCount !== this.lastRubbleCount) {
+      this.lastRubbleCount = bCount;
+      this.host.onRubbleChanged();
+    }
+
+    // 1. 活跃烟幕同步到 3D（统一柔和羽化云团 + 清晰虚线边界环）与 HeightField
+    const smList = this.showSmokes ? f.smokes : [];
+    const sCount = Math.min(MAX_SMOKES, smList.length);
+    const is3d = this.view.mode === "3d";
+    for (let i = 0; i < sCount; i++) {
+      const sm = smList[i];
+      const g = hf.meshHeight(sm.x, sm.y) * e;
+      const age = f.tMs - sm.t;
+      const rem = sm.endT - f.tMs;
+      // 平滑展开（1.5s）与消散（最后 3s），让烟幕自然舒展而非突兀闪现
+      const grow = Math.min(1, 0.45 + 0.55 * (age / 1500));
+      const fade = Math.min(1, 0.45 + 0.55 * (rem / 3000));
+      const sc = sm.r * Math.min(grow, fade);
+      const rot = ((sm.unitNetId * 1.73 + sm.t * 0.0013) % (Math.PI * 2));
+      col.set(sm.source === "arty" ? 0xdbeafe : 0xe2e8f0);
+
+      dummy.position.set(sm.x, g + 2.6, sm.y);
+      dummy.rotation.set(0, rot, 0);
+      dummy.scale.set(sc * 1.04, 1, sc * 1.04);
+      dummy.updateMatrix();
+      this.smokeCloudMesh.setMatrixAt(i, dummy.matrix);
+      this.smokeCloudMesh.setColorAt(i, col);
+
+      dummy.position.set(sm.x, g + 3.0, sm.y);
+      dummy.rotation.set(0, 0, 0);
+      dummy.scale.set(sc, 1, sc);
+      dummy.updateMatrix();
+      this.smokeRingMesh.setMatrixAt(i, dummy.matrix);
+      this.smokeRingMesh.setColorAt(i, col);
+
+      if (is3d) {
+        dummy.position.set(sm.x, g + SMOKE_HEIGHT * 0.55, sm.y);
+        dummy.rotation.set(0, -rot * 0.7, 0);
+        dummy.scale.set(sc * 0.82, 1, sc * 0.82);
+        dummy.updateMatrix();
+        this.smokeCanopyMesh.setMatrixAt(i, dummy.matrix);
+        this.smokeCanopyMesh.setColorAt(i, col);
+      }
+    }
+    this.smokeCloudMesh.count = sCount;
+    this.smokeRingMesh.count = sCount;
+    this.smokeCanopyMesh.count = is3d ? sCount : 0;
+    this.smokeCloudMesh.instanceMatrix.needsUpdate = true;
+    this.smokeRingMesh.instanceMatrix.needsUpdate = true;
+    this.smokeCanopyMesh.instanceMatrix.needsUpdate = true;
+    if (this.smokeCloudMesh.instanceColor) this.smokeCloudMesh.instanceColor.needsUpdate = true;
+    if (this.smokeRingMesh.instanceColor) this.smokeRingMesh.instanceColor.needsUpdate = true;
+    if (this.smokeCanopyMesh.instanceColor) this.smokeCanopyMesh.instanceColor.needsUpdate = true;
+    const smSig = smList.map((s) => `${s.unitNetId}:${s.t}`).join(",");
+    if (smSig !== this.lastSmokeSig) {
+      this.lastSmokeSig = smSig;
+      this.host.onSmokesChanged();
+    }
+
+    // 2. 活跃补给堆（50 m 补给半径圈 + 半透明底盘，按玩家分色）
+    let supIdx = 0;
+    if (this.showSupplies) {
+      for (const sp of f.supplies) {
+        if (supIdx >= MAX_SUPPLIES) break;
+        const s = sp.supply;
+        if (this.filterPlayerId !== null && s.clientId !== this.filterPlayerId) continue;
+        if (!hf.inside(s.x, s.y)) continue;
+        const g = hf.meshHeight(s.x, s.y) * e;
+        dummy.position.set(s.x, g + 1.8, s.y);
+        dummy.rotation.set(0, 0, 0);
+        dummy.scale.set(1, 1, 1);
+        dummy.updateMatrix();
+        col.set(playerColor(r, s.clientId, s.team));
+        this.supplyRingMesh.setMatrixAt(supIdx, dummy.matrix);
+        this.supplyRingMesh.setColorAt(supIdx, col);
+        this.supplyFillMesh.setMatrixAt(supIdx, dummy.matrix);
+        this.supplyFillMesh.setColorAt(supIdx, col);
+        supIdx++;
+      }
+    }
+    this.supplyRingMesh.count = supIdx;
+    this.supplyFillMesh.count = supIdx;
+    this.supplyRingMesh.instanceMatrix.needsUpdate = true;
+    this.supplyFillMesh.instanceMatrix.needsUpdate = true;
+    if (this.supplyRingMesh.instanceColor) this.supplyRingMesh.instanceColor.needsUpdate = true;
+    if (this.supplyFillMesh.instanceColor) this.supplyFillMesh.instanceColor.needsUpdate = true;
+
+    // 3. 单位地面光圈（按玩家分色）+ 空中单位垂线
+    let uIdx = 0;
+    let lIdx = 0;
+    const pushLine = (
+      ax: number, ay: number, az: number,
+      bx: number, by: number, bz: number,
+      r1: number, g1: number, b1: number,
+      r2: number, g2: number, b2: number,
+    ) => {
+      if (lIdx >= MAX_LINES) return;
+      const o = lIdx * 6;
+      this.linePos[o] = ax; this.linePos[o + 1] = ay; this.linePos[o + 2] = az;
+      this.linePos[o + 3] = bx; this.linePos[o + 4] = by; this.linePos[o + 5] = bz;
+      this.lineCol[o] = r1; this.lineCol[o + 1] = g1; this.lineCol[o + 2] = b1;
+      this.lineCol[o + 3] = r2; this.lineCol[o + 4] = g2; this.lineCol[o + 5] = b2;
+      lIdx++;
+    };
+
+    for (const u of f.units) {
+      if (u.inTransport) continue;
+      if (!this.matchesCat(u.track.unitId)) continue;
+      if (this.filterPlayerId !== null && u.track.clientId !== this.filterPlayerId) continue;
+      if (!hf.inside(u.x, u.y)) continue;
+      const pHex = playerColor(r, u.track.clientId, u.track.team);
+      const g = hf.meshHeight(u.x, u.y) * e;
+      const alt = Math.max(0, u.elev - hf.ground(u.x, u.y));
+      const y3 = g + (alt > 8 ? alt : 2.2);
+      if (uIdx < MAX_UNITS) {
+        dummy.position.set(u.x, g + 2.2, u.y);
+        dummy.rotation.set(0, 0, 0);
+        const sc = u.track.netId === this.selectedNetId ? 2.1 : u.firing ? 1.55 : 1.05;
+        dummy.scale.set(sc, 1, sc);
+        dummy.updateMatrix();
+        this.unitMesh.setMatrixAt(uIdx, dummy.matrix);
+        col.set(u.track.netId === this.selectedNetId ? "#eab308" : u.firing ? "#fde047" : pHex);
+        this.unitMesh.setColorAt(uIdx, col);
+        uIdx++;
+      }
+      if (alt > 12) {
+        const c = col.set(pHex);
+        pushLine(u.x, g + 1, u.y, u.x, y3, u.y, c.r * 0.4, c.g * 0.4, c.b * 0.4, c.r, c.g, c.b);
+      }
+    }
+    this.unitMesh.count = uIdx;
+    this.unitMesh.instanceMatrix.needsUpdate = true;
+    if (this.unitMesh.instanceColor) this.unitMesh.instanceColor.needsUpdate = true;
+
+    // 4. 火力弹道（按射手玩家色过渡到弹头亮黄）与导弹尾迹
+    if (this.showTracers) {
+      for (const sh of f.shots) {
+        if (!hf.inside(sh.ax, sh.ay) || !hf.inside(sh.bx, sh.by)) continue;
+        const shooter = r.unitByNetId.get(sh.shot.shooterNetId);
+        const fade = Math.max(0.2, 1 - sh.ageMs / 1400);
+        const ga = hf.meshHeight(sh.ax, sh.ay) * e + Math.max(3, sh.ae - hf.ground(sh.ax, sh.ay));
+        const gb = hf.meshHeight(sh.bx, sh.by) * e + Math.max(3, sh.be - hf.ground(sh.bx, sh.by));
+        const c = col.set(shooter ? playerColor(r, shooter.clientId, sh.team) : sh.team === 0 ? "#3b82f6" : "#ef4444");
+        pushLine(sh.ax, ga, sh.ay, sh.bx, gb, sh.by, c.r * fade, c.g * fade, c.b * fade, 1.0 * fade, 0.88 * fade, 0.35 * fade);
+      }
+      for (const m of f.missiles) {
+        if (!hf.inside(m.x, m.y)) continue;
+        const gy0 = hf.meshHeight(m.px, m.py) * e + Math.max(4, m.pe - hf.ground(m.px, m.py));
+        const gy1 = hf.meshHeight(m.x, m.y) * e + Math.max(4, m.elev - hf.ground(m.x, m.y));
+        const c = col.set(playerColor(r, m.track.clientId, m.track.team));
+        pushLine(m.px, gy0, m.py, m.x, gy1, m.y, c.r, c.g, c.b, 1.0, 1.0, 1.0);
+      }
+    }
+    (this.lineGeo.getAttribute("position") as THREE.BufferAttribute).needsUpdate = true;
+    (this.lineGeo.getAttribute("color") as THREE.BufferAttribute).needsUpdate = true;
+    this.lineGeo.setDrawRange(0, lIdx * 2);
+
+    // 5. 阵亡闪环
+    let kIdx = 0;
+    for (const k of f.recentKills) {
+      if (kIdx >= MAX_KILLS || !hf.inside(k.x, k.y)) continue;
+      const age = (f.tMs - k.t) / 5000;
+      const rad = 14 + age * 42;
+      dummy.position.set(k.x, hf.meshHeight(k.x, k.y) * e + 3.5, k.y);
+      dummy.rotation.set(0, 0, 0);
+      dummy.scale.set(rad, 1, rad);
+      dummy.updateMatrix();
+      this.killMesh.setMatrixAt(kIdx, dummy.matrix);
+      kIdx++;
+    }
+    this.killMesh.count = kIdx;
+    this.killMesh.instanceMatrix.needsUpdate = true;
+  }
+
+  private placeLabels() {
+    if (!this.replay || !this.frame || !this.view.hf) return;
+    const r = this.replay;
+    const hf = this.view.hf;
+    const w = this.view.canvas.clientWidth;
+    const h = this.view.canvas.clientHeight;
+    const mpp = this.view.metersPerPixel();
+    const compact = mpp > 4.2;
+    const visibleUnits = new Set<number>();
+
+    for (const u of this.frame.units) {
+      if (u.inTransport) continue;
+      if (!this.matchesCat(u.track.unitId)) continue;
+      const nid = u.track.netId;
+      const alt = Math.max(0, u.elev - hf.ground(u.x, u.y));
+      const p = this.view.project(u.x, u.y, alt > 6 ? alt / this.view.exag + 6 : 6);
+      const on = p.visible && p.x > -40 && p.y > -40 && p.x < w + 40 && p.y < h + 40;
+      if (!on) continue;
+
+      visibleUnits.add(nid);
+      let el = this.labelPool.get(nid);
+      if (!el) {
+        const def = unitDef(u.track.unitId);
+        const colKey = TEAM_COLOR_KEY[u.track.team];
+        const pHex = playerColor(r, u.track.clientId, u.track.team);
+        const pl = r.players.get(u.track.clientId);
+        el = document.createElement("div");
+        el.className = "rlbl";
+        el.dataset.nid = String(nid);
+        el.style.setProperty("--c", pHex);
+        el.title = `${def?.name ?? `#${u.track.unitId}`} · ${pl?.name ?? ""}`;
+        el.innerHTML = `<span class="ms">${def ? unitIcon(def, colKey, 18, pHex) : "?"}</span><span class="nm">${esc(def?.name ?? `#${u.track.unitId}`)}</span>`;
+        this.labelRoot.appendChild(el);
+        this.labelPool.set(nid, el);
+      }
+      const dimmed = this.filterPlayerId !== null && u.track.clientId !== this.filterPlayerId;
+      const sel = nid === this.selectedNetId;
+      el.style.display = "";
+      el.style.transform = `translate(${p.x.toFixed(1)}px, ${p.y.toFixed(1)}px)`;
+      el.classList.toggle("sel", sel);
+      el.classList.toggle("fire", u.firing);
+      el.classList.toggle("dim", dimmed);
+      el.classList.toggle("compact", !sel && (!this.showUnitNames || (compact && !u.firing)));
+    }
+
+    for (const [nid, el] of this.labelPool) {
+      if (!visibleUnits.has(nid)) el.style.display = "none";
+    }
+
+    // 活跃补给堆 HTML 徽标（显示实时剩余补给点）
+    const visibleSup = new Set<number>();
+    if (this.showSupplies) {
+      for (const sp of this.frame.supplies) {
+        const s = sp.supply;
+        const p = this.view.project(s.x, s.y, 4);
+        const on = p.visible && p.x > -40 && p.y > -40 && p.x < w + 40 && p.y < h + 40;
+        if (!on) continue;
+        visibleSup.add(s.netId);
+        let el = this.supplyPool.get(s.netId);
+        const pHex = playerColor(r, s.clientId, s.team);
+        const pl = r.players.get(s.clientId);
+        if (!el) {
+          el = document.createElement("div");
+          el.className = "rsup";
+          el.style.setProperty("--c", pHex);
+          el.innerHTML = `${SUPPLY_ICON_SVG}<span class="sv"></span>`;
+          this.labelRoot.appendChild(el);
+          this.supplyPool.set(s.netId, el);
+        }
+        const dimmed = this.filterPlayerId !== null && s.clientId !== this.filterPlayerId;
+        el.style.display = "";
+        el.style.transform = `translate(${p.x.toFixed(1)}px, ${p.y.toFixed(1)}px)`;
+        el.classList.toggle("dim", dimmed);
+        const txt = fmtPts(sp.points);
+        const sv = el.querySelector(".sv");
+        if (sv && sv.textContent !== txt) sv.textContent = txt;
+        el.title = `补给点 · ${pl?.name ?? ""} · 剩余 ${Math.round(sp.points)} / ${Math.round(s.initialPoints)}`;
+      }
+    }
+    for (const [nid, el] of this.supplyPool) {
+      if (!visibleSup.has(nid)) el.style.display = "none";
+    }
+  }
+
+  // ---------- 单位点选与视野检查 ----------
+
+  selectUnit(netId: number | null) {
+    if (this.selectedNetId !== netId) this.followSelected = false;
+    this.selectedNetId = netId;
+    this.syncLifeBar();
+    if (netId === null) {
+      $("replayCard").hidden = true;
+      this.overlay.clearSelection();
+    } else {
+      this.syncSelectionOverlay(false);
+      this.renderUnitCard();
+    }
+    this.sync3D();
+    this.placeLabels();
+  }
+
+  private resolveUnitEye(u: SampledUnit): { eye: number; inBuilding: boolean; bldNote: string } {
+    const hf = this.view.hf;
+    const def = unitDef(u.track.unitId);
+    const base = def?.type === "Helicopter" ? 40 : Math.max(1.8, def?.h ?? 2);
+    if (!hf) return { eye: base, inBuilding: false, bldNote: "" };
+    const alt = Math.max(0, u.elev - hf.ground(u.x, u.y));
+    if (def?.type === "Plane" || def?.type === "Helicopter") {
+      return { eye: Math.max(base, alt), inBuilding: false, bldNote: `实时飞行高度 ${alt.toFixed(0)} m` };
+    }
+    if (u.inBuilding) {
+      const b = this.scenery.garrisonAt(u.x, u.y);
+      if (b) {
+        const curEye = b.canEnterNow ? b.eye : Math.max(base, 1.6);
+        const stateTag = b.destroyed ? "残骸驻守" : "驻守建筑";
+        return { eye: curEye, inBuilding: true, bldNote: `${stateTag} · 眼高 ${curEye.toFixed(1)} m（楼高 ${(b.destroyed ? b.ruinH : b.intactH).toFixed(1)} m）` };
+      }
+      return { eye: Math.max(base, alt), inBuilding: true, bldNote: `驻守建筑内` };
+    }
+    return { eye: base, inBuilding: false, bldNote: "" };
+  }
+
+  private syncSelectionOverlay(fast = false) {
+    if (!this.replay || this.selectedNetId === null) return;
+    const track = this.replay.unitByNetId.get(this.selectedNetId);
+    const def = track && unitDef(track.unitId);
+    const sample = track && sampleUnitAt(track, this.tMs);
+    if (!track || !def || !sample || sample.inTransport) {
+      this.overlay.clearSelection();
+      return;
+    }
+    const su: SampledUnit = { track, ...sample, firing: false };
+    const { eye, inBuilding } = this.resolveUnitEye(su);
+    const pHex = playerColor(this.replay, track.clientId, track.team);
+    this.overlay.showReplayUnit(def, [sample.x, sample.y], eye, inBuilding, pHex, { ...this.inspectOpts, fast });
+  }
+
+  /** 播放/拖帧期间原地刷新右侧选中单位的观察高度与在场状态，不整卡重建 */
+  private updateSelectedCardLive() {
+    if (!this.replay || this.selectedNetId === null) return;
+    const box = document.getElementById("rcEyeBox");
+    if (!box) return;
+    const track = this.replay.unitByNetId.get(this.selectedNetId);
+    if (!track) return;
+    const sample = sampleUnitAt(track, this.tMs);
+    if (!sample) {
+      box.className = "uc-eye ruined";
+      box.innerHTML = `<span class="lbl-k">当前时刻不在场</span><span class="eye-note">点击「定位」跳到该单位出动时刻</span>`;
+      return;
+    }
+    if (sample.inTransport) {
+      box.className = "uc-eye";
+      box.innerHTML = `<span class="lbl-k">当前状态</span><b>载具搭载中</b><span class="eye-note">下车后自动显示实时位置与视野</span>`;
+      return;
+    }
+    const eyeInfo = this.resolveUnitEye({ track, ...sample, firing: false });
+    box.className = "uc-eye";
+    box.innerHTML = `<span class="lbl-k">当前观察</span><b>离地 ${eyeInfo.eye.toFixed(1)} m</b>${eyeInfo.bldNote ? `<span class="eye-note">${esc(eyeInfo.bldNote)}</span>` : ""}`;
+  }
+
+  private renderUnitCard() {
+    const card = $("replayCard");
+    if (!this.replay || this.selectedNetId === null) {
+      card.hidden = true;
+      return;
+    }
+    const track = this.replay.unitByNetId.get(this.selectedNetId);
+    const def = track && unitDef(track.unitId);
+    if (!track || !def) {
+      card.hidden = true;
+      return;
+    }
+    const sample = sampleUnitAt(track, this.tMs);
+    const pl = this.replay.players.get(track.clientId);
+    const pHex = playerColor(this.replay, track.clientId, track.team);
+    const teamTag = track.team === 0 ? "Alpha 蓝方" : "Bravo 红方";
+    const colKey = TEAM_COLOR_KEY[track.team];
+    const km = (v: number) => (v > 0 ? formatDist(v) : "—");
+    const presetOpts = VIEWSHED_PRESETS
+      .map((p) => `<option value="${p.id}"${this.inspectOpts.preset === p.id ? " selected" : ""}>${esc(p.label)}</option>`)
+      .join("");
+    const lifeTxt = track.deathReason === 2
+      ? `阵亡 @ ${fmtTime(track.despawnMs)}`
+      : track.deathReason === 1
+        ? `撤离/退还 @ ${fmtTime(track.despawnMs)}`
+        : "存活至终局";
+
+    card.hidden = false;
+    card.innerHTML = `<div class="uc-head">
+        <span class="ms">${unitIcon(def, colKey, 28, pHex)}</span>
+        <div class="uc-title">
+          <h3>${esc(def.name)}</h3>
+          <div class="sub"><i class="pdot" style="background:${pHex}"></i>${teamTag} · <span style="color:${pHex}">${esc(pl?.name ?? "未知玩家")}</span> · ${track.cost || def.cost} 点</div>
+          <div class="sub">${NATION_ZH[def.nation] ?? ""} · ${CAT_ZH[def.cat] ?? def.cat} · 出动 ${fmtTime(track.spawnMs)} · ${lifeTxt}</div>
+        </div>
+        <button type="button" class="icon uc-close" data-act="close" aria-label="关闭">${UI_ICONS.close}</button>
+      </div>
+      <div class="uc-stats">
+        <div class="uc-stat"><span>基础隐蔽</span><b>${def.stealth}</b><small>林/楼 ×2</small></div>
+        <div class="uc-stat"><span>对地视野</span><b>${km(def.vision[0])}</b><small>低 ${km(def.vision[1])}</small></div>
+        <div class="uc-stat"><span>生命值</span><b>${track.maxHp ? Math.round(track.maxHp) : "—"}</b><small>Net #${track.netId}</small></div>
+      </div>
+      <div class="uc-eye" id="rcEyeBox"></div>
+      <div class="opts">
+        <label class="chk"><input type="checkbox" data-opt="rings" ${this.inspectOpts.rings ? "checked" : ""}/>射程圈</label>
+        <label class="chk"><input type="checkbox" data-opt="viewshed" ${this.inspectOpts.viewshed ? "checked" : ""}/>真实视野（含烟幕）</label>
+      </div>
+      ${this.inspectOpts.viewshed ? `<div class="vsrow"><span>视野目标</span><select data-opt="preset">${presetOpts}</select></div>` : ""}
+      <div class="btns">
+        <button type="button" data-act="focus">定位</button>
+        <button type="button" data-act="follow" class="${this.followSelected ? "on" : ""}">${this.followSelected ? "跟随中" : "跟随视角"}</button>
+        <button type="button" data-act="filter">${this.filterPlayerId === track.clientId ? "全员" : "仅看此人"}</button>
+      </div>`;
+
+    this.updateSelectedCardLive();
+
+    card.querySelector('[data-act="close"]')?.addEventListener("click", () => this.selectUnit(null));
+    card.querySelectorAll<HTMLInputElement>("input[data-opt]").forEach((el) => {
+      el.addEventListener("change", () => {
+        this.inspectOpts[el.dataset.opt as "rings" | "viewshed"] = el.checked;
+        this.syncSelectionOverlay(false);
+        this.renderUnitCard();
+      });
+    });
+    card.querySelector<HTMLSelectElement>('select[data-opt="preset"]')?.addEventListener("change", (e) => {
+      this.inspectOpts.preset = (e.target as HTMLSelectElement).value as ViewshedPreset;
+      this.syncSelectionOverlay(false);
+    });
+    card.querySelector('[data-act="focus"]')?.addEventListener("click", () => {
+      const s = sampleUnitAt(track, this.tMs) ?? { x: track.x[0], y: track.y[0] };
+      if (!sample) this.seek(track.spawnMs + 500, true, false, true);
+      this.flyToPoint(s.x, s.y, 1200);
+    });
+    card.querySelector('[data-act="follow"]')?.addEventListener("click", () => {
+      this.followSelected = !this.followSelected;
+      if (this.followSelected) {
+        const s = sampleUnitAt(track, this.tMs);
+        if (!s) this.seek(track.spawnMs + 500, true, false, true);
+        else if (!s.inTransport) this.view.centerOn(s.x, s.y, 0.55);
+      }
+      const btn = card.querySelector<HTMLButtonElement>('[data-act="follow"]');
+      if (btn) {
+        btn.classList.toggle("on", this.followSelected);
+        btn.textContent = this.followSelected ? "跟随中" : "跟随视角";
+      }
+    });
+    card.querySelector('[data-act="filter"]')?.addEventListener("click", () => {
+      this.filterPlayerId = this.filterPlayerId === track.clientId ? null : track.clientId;
+      this.sync3D();
+      this.placeLabels();
+      this.renderUnitCard();
+      this.renderDrawer();
+    });
+  }
+
+  private flyToPoint(x: number, y: number, h2d = 1400) {
+    this.view.flyTo({ mode: this.view.mode, t: [x, y], h: h2d, o: [0, 750, 750] });
+  }
+
+  // ---------- 底部时间轴 & 左侧战报/击杀/审计抽屉 ----------
+
+  private syncPlayBtn() {
+    const b = $("rpPlay");
+    b.innerHTML = this.playing
+      ? `<svg class="ico" width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>`
+      : `<svg class="ico" width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>`;
+    b.title = this.playing ? "暂停（Space，房间内全员同步）" : "播放（Space，房间内全员同步）";
+  }
+
+  private syncSpeedBtns() {
+    for (const b of $("rpSpeed").querySelectorAll<HTMLButtonElement>("button")) {
+      b.classList.toggle("on", Number(b.dataset.s) === this.speed);
+    }
+  }
+
+  private syncTimelineUI(full: boolean, forceKd = false) {
+    if (!full || !this.frame) return;
+    $("rpTime").textContent = fmtTime(this.tMs);
+    $<HTMLInputElement>("rpScrub").value = String(Math.round(this.tMs));
+    const vp = this.frame.vp;
+    const pt = this.frame.phaseTick;
+    const diff = pt.alpha - pt.bravo;
+    const ptHtml = diff > 0
+      ? `<small class="pt t0" title="当前阶段 Alpha 占点领先值">+${diff}</small>`
+      : diff < 0
+        ? `<small class="pt t1" title="当前阶段 Bravo 占点领先值">+${-diff}</small>`
+        : "";
+    $("rpScore").innerHTML = `<span class="vp-k">VP</span><span class="t0">${vp.alpha}</span><em>:</em><span class="t1">${vp.bravo}</span>${ptHtml}`;
+    if (this.activeTab === "overview") this.updateLiveStatsUI(forceKd);
+  }
+
+  private updateLiveStatsUI(force = false) {
+    if (!this.replay || this.activeTab !== "overview") return;
+    const now = performance.now();
+    if (!force && now - this.lastKdSync < 240) return;
+    this.lastKdSync = now;
+    const r = this.replay;
+    const isLive = this.kdScope === "live";
+    const queryT = isLive ? this.tMs : r.header.durationMs + 1000;
+    const kd = computeLiveKD(r, queryT);
+    const tot = kd.alphaKillPts + kd.bravoKillPts;
+    const aPct = tot > 0 ? Math.round((kd.alphaKillPts / tot) * 100) : 50;
+    const bPct = 100 - aPct;
+    const aKd = fmtKdRatio(kd.alphaKillPts, kd.bravoKillPts);
+    const bKd = fmtKdRatio(kd.bravoKillPts, kd.alphaKillPts);
+
+    const metaEl = document.getElementById("rpKdMeta");
+    if (metaEl) metaEl.textContent = isLive ? `${phaseLabel(this.tMs)} · 截至 ${fmtTime(this.tMs)}` : `全场总计 · ${fmtTime(r.header.durationMs)}`;
+    const aPctEl = document.getElementById("rpKdAPct");
+    const bPctEl = document.getElementById("rpKdBPct");
+    if (aPctEl) aPctEl.textContent = tot > 0 ? `${aPct}%` : "50%";
+    if (bPctEl) bPctEl.textContent = tot > 0 ? `${bPct}%` : "50%";
+    const trackEl = document.getElementById("rpKdTrack");
+    if (trackEl) trackEl.classList.toggle("empty", tot === 0);
+    const barA = document.getElementById("rpKdBarA");
+    if (barA) barA.style.width = `${aPct}%`;
+    const aRatEl = document.getElementById("rpKdARat");
+    const bRatEl = document.getElementById("rpKdBRat");
+    if (aRatEl) aRatEl.textContent = aKd.short;
+    if (bRatEl) bRatEl.textContent = bKd.short;
+    const aPtsEl = document.getElementById("rpKdAPts");
+    const bPtsEl = document.getElementById("rpKdBPts");
+    if (aPtsEl) aPtsEl.textContent = `${fmtPts(kd.alphaKillPts)}点 · ${kd.alphaKills}杀`;
+    if (bPtsEl) bPtsEl.textContent = `${fmtPts(kd.bravoKillPts)}点 · ${kd.bravoKills}杀`;
+
+    const capEl = document.getElementById("rpCapStrip");
+    if (capEl && r.capCount > 0) {
+      let owners: (-1 | 0 | 1)[];
+      if (isLive && this.frame) {
+        owners = this.frame.capOwners;
+      } else {
+        owners = new Array(r.capCount).fill(-1);
+        for (const ce of r.capEvents) owners[ce.capIdx] = ce.owner;
+      }
+      let c0 = 0, c1 = 0, cn = 0;
+      for (const o of owners) {
+        if (o === 0) c0++;
+        else if (o === 1) c1++;
+        else cn++;
+      }
+      capEl.innerHTML = `<span class="ck">占点控制</span><span class="cv"><i class="cd c0"></i>蓝 <b>${c0}</b><i class="cd cn"></i>中立 <b>${cn}</b><i class="cd c1"></i>红 <b>${c1}</b></span>`;
+    }
+
+    const body = $("rpBody");
+    for (const [pid, st] of kd.byPlayer) {
+      const pKd = fmtKdRatio(st.killPts, st.lossPts);
+      const pill = body.querySelector<HTMLElement>(`[data-kd-pill="${pid}"]`);
+      if (pill) {
+        pill.textContent = pKd.text;
+        pill.className = `kd-pill ${pKd.cls}`;
+      }
+      const cnt = body.querySelector<HTMLElement>(`[data-kd-cnt="${pid}"]`);
+      if (cnt) cnt.textContent = `杀 ${st.kills} / 损 ${st.losses}`;
+      const pts = body.querySelector<HTMLElement>(`[data-kd-pts="${pid}"]`);
+      if (pts) pts.textContent = `+${fmtPts(st.killPts)} / -${fmtPts(st.lossPts)}`;
+      const ec = samplePlayerEcon(r, pid, this.tMs);
+      if (ec) {
+        const ep = body.querySelector<HTMLElement>(`[data-econ-pts="${pid}"]`);
+        const ei = body.querySelector<HTMLElement>(`[data-econ-inc="${pid}"]`);
+        if (ep) ep.textContent = `点数 ${Math.round(ec.pts)}`;
+        if (ei) ei.textContent = `收入 +${ec.inc.toFixed(1)}/s`;
+      }
+    }
+  }
+
+  private renderDrawer() {
+    const body = $("rpBody");
+    if (!this.replay) return;
+    for (const b of $("rpTabs").querySelectorAll<HTMLButtonElement>("button")) {
+      b.classList.toggle("on", b.dataset.tab === this.activeTab);
+    }
+    const r = this.replay;
+
+    if (this.activeTab === "overview") {
+      const alphas = [...r.players.values()].filter((p) => p.team === 0).sort((a, b) => a.slotIdx - b.slotIdx);
+      const bravos = [...r.players.values()].filter((p) => p.team === 1).sort((a, b) => a.slotIdx - b.slotIdx);
+      const scopeHint = this.kdScope === "live" ? "实时点数 K/D" : "全场点数 K/D";
+      const renderTeam = (title: string, cls: string, list: typeof alphas) => `
+        <div class="rp-sec-h ${cls}"><b>${title}</b><span>${scopeHint}</span></div>
+        <div class="rp-plist">${list.map((p) => {
+          const specTxt = p.specs.length ? p.specs.join("·") : p.country;
+          const hasEcon = r.econ.has(p.id);
+          return `
+          <button type="button" class="rp-prow${this.filterPlayerId === p.id ? " on" : ""}" data-pid="${p.id}">
+            <div class="rp-ptop">
+              <span class="pn"><i class="pdot" style="background:${p.color}"></i><span class="pname">${esc(p.name)}</span></span>
+              ${p.elo ? `<span class="pelo" title="对局初始 Elo">${p.elo}</span>` : ""}
+              <span class="kd-pill zero" data-kd-pill="${p.id}">KD —</span>
+            </div>
+            <div class="rp-pbot">
+              <span class="pnat">${esc(specTxt)}</span>
+              <span class="pcnt" data-kd-cnt="${p.id}">杀 0 / 损 0</span>
+              <span class="ppts" data-kd-pts="${p.id}">+0 / -0</span>
+            </div>
+            ${hasEcon ? `<div class="rp-pecon"><span data-econ-pts="${p.id}">点数 —</span><span data-econ-inc="${p.id}">收入 —</span></div>` : ""}
+          </button>`;
+        }).join("")}
+        </div>`;
+      const smTip = r.stats.artySmokes > 0 ? `含炮击烟幕弹 ${r.stats.artySmokes} 发 + 载具/步兵自烟 ${r.smokes.length - r.stats.artySmokes} 次` : "";
+      body.innerHTML = `
+        <div class="rp-meta">
+          <div><b>#${r.header.fightId}</b> · ${esc(r.header.lobbyType || "对局")}${r.header.eloLow ? ` · Elo ${r.header.eloLow}–${r.header.eloHigh}` : ""}</div>
+          <div class="sub" title="${esc(smTip)}">单位${r.units.length} · 击杀${r.kills.length} · 补给${r.supplies.length} · 烟幕${r.smokes.length} · 拆楼${r.stats.buildingDestroys}</div>
+        </div>
+        <div class="rp-kd-card">
+          <div class="rp-kd-head">
+            <div class="rp-kd-title">
+              <b>战损 K/D 占比</b>
+              <span id="rpKdMeta">—</span>
+            </div>
+            <div class="rp-kd-seg" role="group" aria-label="统计区间">
+              <button type="button" class="${this.kdScope === "live" ? "on" : ""}" data-scope="live">实时</button>
+              <button type="button" class="${this.kdScope === "full" ? "on" : ""}" data-scope="full">全场</button>
+            </div>
+          </div>
+          <div class="rp-kd-cols">
+            <div class="rp-kd-side a">
+              <div class="ks-top"><span class="t0">Alpha 蓝</span><b class="rp-pct t0" id="rpKdAPct">50%</b></div>
+              <div class="ks-mid">KD <strong id="rpKdARat">—</strong></div>
+              <div class="ks-sub" id="rpKdAPts">0点 · 0杀</div>
+            </div>
+            <div class="rp-kd-side b">
+              <div class="ks-top"><b class="rp-pct t1" id="rpKdBPct">50%</b><span class="t1">Bravo 红</span></div>
+              <div class="ks-mid">KD <strong id="rpKdBRat">—</strong></div>
+              <div class="ks-sub" id="rpKdBPts">0点 · 0杀</div>
+            </div>
+          </div>
+          <div class="rp-kd-track empty" id="rpKdTrack">
+            <div class="rp-kd-a" id="rpKdBarA" style="width:50%"></div>
+            <div class="rp-kd-b"></div>
+            <i class="rp-kd-mid" aria-hidden="true"></i>
+          </div>
+          ${r.capCount > 0 ? `<div class="rp-cap-strip" id="rpCapStrip"></div>` : ""}
+        </div>
+        ${this.filterPlayerId !== null ? `<button type="button" class="rp-clear-filter" id="rpClearFilter">已筛选单人视角 · 点击恢复全员</button>` : ""}
+        ${renderTeam("Alpha 蓝方", "t0", alphas)}
+        ${renderTeam("Bravo 红方", "t1", bravos)}
+        <div class="rp-tip">已排除返航退场（RTB），并同步还原炮击烟幕与实时拆楼。快捷键：Space 播/停 · ←/→ 跳 10s · [/] 变速。</div>`;
+
+      this.updateLiveStatsUI(true);
+
+      body.querySelectorAll<HTMLButtonElement>(".rp-kd-seg button").forEach((b) => {
+        b.onclick = () => {
+          const sc = b.dataset.scope as "live" | "full";
+          if (sc === this.kdScope) return;
+          this.kdScope = sc;
+          this.renderDrawer();
+        };
+      });
+      body.querySelectorAll<HTMLButtonElement>(".rp-prow").forEach((b) => {
+        b.onclick = () => {
+          const pid = Number(b.dataset.pid);
+          this.filterPlayerId = this.filterPlayerId === pid ? null : pid;
+          this.sync3D();
+          this.placeLabels();
+          this.renderDrawer();
+        };
+      });
+      body.querySelector("#rpClearFilter")?.addEventListener("click", () => {
+        this.filterPlayerId = null;
+        this.sync3D();
+        this.placeLabels();
+        this.renderDrawer();
+      });
+      return;
+    }
+
+    if (this.activeTab === "kills") {
+      const fPl = this.filterPlayerId !== null ? r.players.get(this.filterPlayerId) : null;
+      const filtered: { k: ParsedReplay["kills"][number]; idx: number }[] = [];
+      r.kills.forEach((k, idx) => {
+        if (this.killHighOnly && k.victimCost < 200) return;
+        if (this.filterPlayerId !== null && this.killFollowPlayer && k.killerClientId !== this.filterPlayerId && k.victimClientId !== this.filterPlayerId) return;
+        filtered.push({ k, idx });
+      });
+      const rows = filtered.map(({ k, idx }) => {
+        const ku = r.unitByNetId.get(k.killerNetId);
+        const vu = r.unitByNetId.get(k.victimNetId);
+        const kd = ku && unitDef(ku.unitId);
+        const vd = vu && unitDef(vu.unitId);
+        const kp = ku && r.players.get(ku.clientId);
+        const vp = vu && r.players.get(vu.clientId);
+        const kc = ku ? playerColor(r, ku.clientId, ku.team) : "#a3a198";
+        const vc = vu ? playerColor(r, vu.clientId, vu.team) : "#a3a198";
+        const highCls = k.victimCost >= 200 ? " hi" : "";
+        return `<button type="button" class="rp-krow${highCls}" data-kidx="${idx}">
+          <span class="kt">${fmtTime(k.t)}</span>
+          <span class="km">
+            <span class="kline"><b style="color:${kc}">${esc(kd?.name ?? (k.killerNetId ? `#${k.killerNetId}` : "未知"))}</b><em>→</em><b style="color:${vc}">${esc(vd?.name ?? `#${k.victimNetId}`)}</b></span>
+            <span class="ksub"><small>${esc(kp?.name ?? "")}${kp && vp ? " → " : ""}${esc(vp?.name ?? "")}</small>${k.victimCost ? `<span class="kcost${highCls}">${k.victimCost}点</span>` : ""}</span>
+          </span>
+        </button>`;
+      }).join("");
+      body.innerHTML = `
+        <div class="rp-kbar">
+          <button type="button" class="rp-chip${this.killHighOnly ? " on" : ""}" id="rpKillHigh">高价值 ≥200点</button>
+          ${fPl ? `<button type="button" class="rp-chip${this.killFollowPlayer ? " on" : ""}" id="rpKillPl"><i class="pdot" style="background:${fPl.color}"></i>${esc(fPl.name)}</button>` : ""}
+          <span class="rp-kcnt">${filtered.length}/${r.kills.length}</span>
+        </div>
+        <div class="rp-klist">${rows || `<div class="rp-empty">当前筛选条件下无击杀记录</div>`}</div>`;
+      body.querySelector("#rpKillHigh")?.addEventListener("click", () => {
+        this.killHighOnly = !this.killHighOnly;
+        this.renderDrawer();
+      });
+      body.querySelector("#rpKillPl")?.addEventListener("click", () => {
+        this.killFollowPlayer = !this.killFollowPlayer;
+        this.renderDrawer();
+      });
+      body.querySelectorAll<HTMLButtonElement>(".rp-krow").forEach((b) => {
+        b.onclick = () => {
+          const k = r.kills[Number(b.dataset.kidx)];
+          if (!k) return;
+          this.playing = false;
+          this.syncPlayBtn();
+          this.seek(Math.max(0, k.t - 1200), true, false, true);
+          this.flyToPoint(k.x, k.y, 1100);
+          if (k.killerNetId) this.selectUnit(k.killerNetId);
+        };
+      });
+      return;
+    }
+
+    // 审计 tab：穿烟直瞄 / 超深林直瞄异常扫描
+    const listHtml = this.anomalies === null
+      ? `<div class="rp-audit-intro">
+          <p>依据《断箭》<code>IsTargetShootable</code> 规则，筛查「隔完整烟墙」或「深度穿林 (&gt;144 m 界面)」且排除改装观瞄、开火暴露、擦林缘和连射惯性后仍远超视野上限的直瞄射击。</p>
+          <p>提示：正常对局中偶发 0–2 条边缘交火属模型误差；若同一名玩家在多处反复出现，才值得重点复盘。</p>
+          <button type="button" class="primary" id="rpRunAudit">扫描全场异常直瞄（${r.shots.length} 次射击）</button>
+        </div>`
+      : this.anomalies.length === 0
+        ? `<div class="rp-empty">全场 ${r.shots.length} 次射击中未检出高可疑穿烟或超深林直瞄（已排除林缘擦边、烟幕展开与连射惯性）。</div>`
+        : `<div class="rp-audit-head">筛出 <b>${this.anomalies.length}</b> 处待核查直瞄（已排除擦边与连射惯性，点击跳帧复核）</div>
+           <div class="rp-klist">${this.anomalies.map((a, idx) => {
+             const su = r.unitByNetId.get(a.shooterNetId);
+             const tu = r.unitByNetId.get(a.targetNetId);
+             const sd = su && unitDef(su.unitId);
+             const td = tu && unitDef(tu.unitId);
+             const sp = su && r.players.get(su.clientId);
+             const sc = su ? playerColor(r, su.clientId, su.team) : "#a3a198";
+             const badge = a.kind === "smoke" ? `<span class="badge bad">穿烟 ${formatDist(a.smokeMeters)}</span>` : `<span class="badge warn">深林 ${formatDist(a.forestMeters)}</span>`;
+             return `<button type="button" class="rp-arow" data-aidx="${idx}">
+               <div class="ra-top"><span class="kt">${fmtTime(a.t)}</span>${badge}<span class="ra-cnt">×${a.shotCount}</span></div>
+               <div class="ra-main"><b style="color:${sc}">${esc(sp?.name ?? "")} · ${esc(sd?.name ?? `#${a.shooterNetId}`)}</b> → ${esc(td?.name ?? `#${a.targetNetId}`)}</div>
+               <div class="ra-sub">距 ${formatDist(a.dist)} · 需视野 ${formatDist(a.requiredOptics)}（单位视野 ${formatDist(a.shooterOptics)}）</div>
+             </button>`;
+           }).join("")}</div>`;
+    body.innerHTML = listHtml;
+    body.querySelector("#rpRunAudit")?.addEventListener("click", () => {
+      if (!this.replay || !this.view.hf) return;
+      this.anomalies = scanReplayAnomalies(this.replay, this.view.hf, this.scenery);
+      // 恢复当前帧的烟幕状态
+      this.lastSmokeSig = "";
+      this.sync3D();
+      this.renderDrawer();
+    });
+    body.querySelectorAll<HTMLButtonElement>(".rp-arow").forEach((b) => {
+      b.onclick = () => {
+        const a = this.anomalies?.[Number(b.dataset.aidx)];
+        if (!a) return;
+        this.playing = false;
+        this.syncPlayBtn();
+        this.seek(a.t, true, false, true);
+        this.selectUnit(a.shooterNetId);
+        this.overlay.setMeasure({ a: a.shooterPos, b: a.targetPos, los: a.los });
+        this.flyToPoint((a.shooterPos[0] + a.targetPos[0]) / 2, (a.shooterPos[1] + a.targetPos[1]) / 2, Math.max(900, a.dist * 2.2));
+      };
+    });
+  }
+
+  private bindUI() {
+    $("rpPlay").onclick = () => this.togglePlay();
+    $("rpSpeed").addEventListener("click", (e) => {
+      const b = (e.target as HTMLElement).closest<HTMLButtonElement>("button[data-s]");
+      if (b) this.setSpeed(Number(b.dataset.s));
+    });
+    const scrub = $<HTMLInputElement>("rpScrub");
+    scrub.addEventListener("input", () => {
+      this.seek(Number(scrub.value), !this.playing, false, false);
+    });
+    scrub.addEventListener("change", () => {
+      this.seek(Number(scrub.value), true, false, true);
+    });
+    $("rpTracersBtn").onclick = () => {
+      this.showTracers = !this.showTracers;
+      $("rpTracersBtn").classList.toggle("on", this.showTracers);
+      this.sync3D();
+      this.view.requestRender();
+    };
+    $("rpSmokesBtn").onclick = () => {
+      this.showSmokes = !this.showSmokes;
+      $("rpSmokesBtn").classList.toggle("on", this.showSmokes);
+      this.lastSmokeSig = "";
+      this.sync3D();
+      this.syncSelectionOverlay();
+      this.view.requestRender();
+    };
+    $("rpSupplyBtn").onclick = () => {
+      this.showSupplies = !this.showSupplies;
+      $("rpSupplyBtn").classList.toggle("on", this.showSupplies);
+      this.sync3D();
+      this.placeLabels();
+      this.view.requestRender();
+    };
+    $("rpLabelsBtn").onclick = () => {
+      this.showUnitNames = !this.showUnitNames;
+      $("rpLabelsBtn").classList.toggle("on", this.showUnitNames);
+      this.placeLabels();
+    };
+    $("rpDrawerBtn").onclick = () => {
+      this.setDrawerOpen(!this.drawerOpen);
+    };
+    $("rpExitBtn").onclick = () => this.exit();
+    $("rpTabs").addEventListener("click", (e) => {
+      const b = (e.target as HTMLElement).closest<HTMLButtonElement>("button[data-tab]");
+      if (!b) return;
+      this.activeTab = b.dataset.tab as "overview" | "kills" | "audit";
+      this.renderDrawer();
+    });
+    $("rpCatBar").addEventListener("click", (e) => {
+      const b = (e.target as HTMLElement).closest<HTMLButtonElement>("button[data-cat]");
+      if (!b) return;
+      this.catFilter = b.dataset.cat as "all" | "ground" | "heli" | "plane";
+      this.syncCatBtns();
+      this.sync3D();
+      this.placeLabels();
+      this.view.requestRender();
+    });
+
+    // 点选回放中的单位图标（绘图模式下由 passthrough 放行画笔）
+    this.labelRoot.addEventListener("pointerdown", (e) => {
+      const el = (e.target as HTMLElement).closest<HTMLElement>(".rlbl");
+      if (!el || e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const nid = Number(el.dataset.nid);
+      this.selectUnit(this.selectedNetId === nid ? null : nid);
+    });
+  }
+}

@@ -28,9 +28,21 @@ export function parseRoomKey(text: string): string | null {
   return m ? m[1].toLowerCase() : null;
 }
 
+export interface LobbyRoom {
+  id: string;
+  key: string;
+  title: string;
+  builtin: boolean;
+  online: number;
+  replay: { fightId: number | string; mapSlug: string; fileName: string; playing: boolean } | null;
+  updatedAt: number;
+}
+
 export class Room {
   name: string;
   color: string;
+  currentTitle = "";
+  private lobbyRooms: LobbyRoom[] = [];
   private lastCursor = 0;
   private pendingCursor: [number, number] | null = null;
   private cursorTimer: number | null = null;
@@ -210,19 +222,81 @@ export class Room {
 
   async create(carry: boolean) {
     const marks = carry ? this.store.forMap(this.slug()) : [];
+    this.currentTitle = "私密房间";
     await this.store.joinRoom(newRoomKey(), marks);
     this.onRoomChange?.();
   }
 
-  async join(key: string) {
+  async createPublic(title: string, carry: boolean) {
+    const marks = carry ? this.store.forMap(this.slug()) : [];
+    try {
+      const r = await fetch(new URL("ws/lobby", location.href), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ title }),
+      });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const d = (await r.json()) as { key: string; title: string };
+      this.currentTitle = d.title;
+      await this.store.joinRoom(d.key, marks);
+      this.onRoomChange?.();
+    } catch (e) {
+      alert(`创建公开房间失败：未连接同步服务（${(e as Error).message}）`);
+    }
+  }
+
+  async refreshLobby() {
+    const listEl = document.getElementById("roomLobbyList");
+    if (!listEl) return;
+    try {
+      const r = await fetch(new URL("ws/lobby", location.href), { cache: "no-store" });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const d = (await r.json()) as { rooms?: LobbyRoom[] };
+      this.lobbyRooms = d.rooms ?? [];
+      if (this.store.room) {
+        const hit = this.lobbyRooms.find((x) => x.id === this.store.room?.id);
+        if (hit) {
+          this.currentTitle = hit.title;
+          const t = document.getElementById("roomCurTitle");
+          if (t) t.textContent = hit.title;
+        }
+      }
+      if (!this.lobbyRooms.length) {
+        listEl.innerHTML = `<div class="lobby-empty">暂无公开房间，可在下方新建</div>`;
+        return;
+      }
+      listEl.innerHTML = this.lobbyRooms
+        .map((rm) => {
+          const onlineTxt = rm.online > 0 ? `<span class="online">${rm.online} 人在线</span>` : `<span>空闲</span>`;
+          const rpTxt = rm.replay
+            ? ` · 复盘${rm.replay.mapSlug ? ` ${esc(this.mapName(rm.replay.mapSlug))}` : ""}${rm.replay.fightId ? ` #${rm.replay.fightId}` : ""}`
+            : "";
+          return `<div class="lobby-row">
+            <div class="lobby-info">
+              <b>${esc(rm.title)}${rm.builtin ? `<em class="tag">默认</em>` : ""}</b>
+              <small>${onlineTxt}${rpTxt}</small>
+            </div>
+            <button type="button" data-join-key="${rm.key}" data-join-title="${esc(rm.title)}">进入</button>
+          </div>`;
+        })
+        .join("");
+    } catch {
+      listEl.innerHTML = `<div class="lobby-empty">未检测到本地或远端同步服务（运行 <code>cd server &amp;&amp; npm start</code> 即可启用大厅与联机）</div>`;
+    }
+  }
+
+  async join(key: string, title = "") {
     if (this.store.room?.key === key) return;
+    this.currentTitle = title || this.lobbyRooms.find((x) => x.key === key)?.title || "";
     await this.store.joinRoom(key);
     this.onRoomChange?.();
   }
 
   leave() {
+    this.currentTitle = "";
     this.store.leaveRoom();
     this.onRoomChange?.();
+    void this.refreshLobby();
   }
 
   private bindUI() {
@@ -235,8 +309,21 @@ export class Room {
       this.save({ name: this.name, color: this.color });
     };
     $("roomBtn").onclick = () => {
-      $("roomPanel").hidden = !$("roomPanel").hidden;
+      const opening = $("roomPanel").hidden;
+      $("roomPanel").hidden = !opening;
       this.renderPanel();
+      if (opening) void this.refreshLobby();
+    };
+    $("roomRefresh").onclick = () => void this.refreshLobby();
+    $("roomLobbyList").onclick = (e) => {
+      const b = (e.target as HTMLElement).closest<HTMLButtonElement>("button[data-join-key]");
+      if (!b) return;
+      void this.join(b.dataset.joinKey!, b.dataset.joinTitle || "");
+    };
+    $("roomCreatePub").onclick = () => {
+      const input = $<HTMLInputElement>("roomPubTitle");
+      void this.createPublic(input.value, $<HTMLInputElement>("roomCarry").checked);
+      input.value = "";
     };
     $("roomCreate").onclick = () => this.create($<HTMLInputElement>("roomCarry").checked);
     $("roomJoin").onclick = () => {
@@ -292,6 +379,8 @@ export class Room {
     const inRoom = !!this.store.room;
     $("roomLocal").hidden = inRoom;
     $("roomIn").hidden = !inRoom;
+    const ct = document.getElementById("roomCurTitle");
+    if (ct) ct.textContent = this.currentTitle || "多人房间";
     $<HTMLInputElement>("roomLink").value = this.shareLink();
     this.renderStatus();
     this.renderMembers();

@@ -53,13 +53,15 @@ export function sidc(u: UnitDef, color: MarkColor): string {
 
 const cache = new Map<string, string>();
 
-/** 军标 SVG 字符串（同一代码只生成一次） */
-export function symbolSVG(u: UnitDef, color: MarkColor, size = 22): string {
+/** 军标 SVG 字符串（同一代码只生成一次；customHex 可覆盖内部填充色以区分同队不同玩家） */
+export function symbolSVG(u: UnitDef, color: MarkColor, size = 22, customHex?: string): string {
   const code = sidc(u, color);
-  const key = `${code}:${size}`;
+  const key = `${code}:${size}:${customHex ?? ""}`;
   let svg = cache.get(key);
   if (!svg) {
-    svg = new ms.Symbol(code, { size, outlineWidth: 3, outlineColor: "rgba(0,0,0,0.55)" }).asSVG();
+    const opts: Record<string, unknown> = { size, outlineWidth: 3, outlineColor: "rgba(0,0,0,0.55)" };
+    if (customHex) opts.colorMode = { Friend: customHex, Hostile: customHex, Neutral: customHex, Unknown: customHex };
+    svg = new ms.Symbol(code, opts).asSVG();
     cache.set(key, svg);
   }
   return svg;

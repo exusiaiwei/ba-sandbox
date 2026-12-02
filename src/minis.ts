@@ -207,7 +207,8 @@ export class Minis {
       const g = hf.meshHeight(x, y) * e;
       const alt = altitudeOf(u, m);
       let top = g;
-      if (u.type === "Infantry" && (m.garrison ?? true)) top += m.roof ?? 0;
+      const roof = this.effectiveRoof ? this.effectiveRoof(m) : (m.roof ?? 0);
+      if (u.type === "Infantry" && (m.garrison ?? true)) top += roof;
       const yy = alt > 0 ? g + alt : top;
       mini.root.position.set(x, yy, y);
       mini.root.rotation.y = m.yaw ?? 0;
@@ -226,6 +227,8 @@ export class Minis {
 
   /** 由外部提供当前标注（按 id 查），layout 时读取最新位置和朝向 */
   marks: { get(id: string): Mark | undefined } | null = null;
+  /** 有效楼顶高度（如果所在建筑已摧毁则返回 0） */
+  effectiveRoof: ((m: Mark) => number) | null = null;
 
   /** 兵模顶部离地面多高（米，不含垂直夸张），名牌放在上面 */
   topOf(m: Mark): number {
@@ -234,7 +237,8 @@ export class Minis {
     const mini = this.minis.get(m.id);
     const s = (mini?.len ?? 6) * this.scale;
     const [x, y] = m.pts[0];
-    const roof = u.type === "Infantry" && (m.garrison ?? true) ? m.roof ?? 0 : 0;
+    const r = this.effectiveRoof ? this.effectiveRoof(m) : (m.roof ?? 0);
+    const roof = u.type === "Infantry" && (m.garrison ?? true) ? r : 0;
     void x; void y;
     return altitudeOf(u, m) + roof + s * 0.45;
   }

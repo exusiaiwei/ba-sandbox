@@ -25,13 +25,64 @@ const MAX_CONN_PER_ROOM = env("MAX_CONN_PER_ROOM", 20);
 const MAX_CONN_TOTAL = env("MAX_CONN_TOTAL", 300);
 const MAX_MESSAGE_BYTES = env("MAX_MESSAGE_BYTES", 1 << 20);
 const MAX_ROOM_BYTES = env("MAX_ROOM_BYTES", 4 << 20);
+const MAX_REPLAY_BYTES = env("MAX_REPLAY_BYTES", 64 << 20);
+const MAX_PUBLIC_ROOMS = env("MAX_PUBLIC_ROOMS", 50);
 const ROOM_TTL_DAYS = env("ROOM_TTL_DAYS", 30);
+const DEFAULT_ROOM_TITLES = (process.env.DEFAULT_ROOMS ?? "战术复盘室 1,战术复盘室 2,开黑大厅")
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
 
 const MSG_SYNC = 0, MSG_AWARENESS = 1;
 const ROOM_RE = /^\/ws\/([0-9a-f]{32})$/;
+const REPLAY_POST_RE = /^\/ws\/replays\/([0-9a-f]{32})$/;
+const REPLAY_GET_RE = /^\/ws\/replays\/([0-9a-f]{32})\/([0-9a-f]{32})$/;
+const REPLAY_DIR = path.join(DATA_DIR, "replays");
+const LOBBY_FILE = path.join(DATA_DIR, "lobby.json");
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
+fs.mkdirSync(REPLAY_DIR, { recursive: true });
 const log = (...a) => console.log(new Date().toISOString(), ...a);
+
+const sha256Hex = (s) => crypto.createHash("sha256").update(s).digest("hex");
+const verifyRoomKey = (id, key) => /^[0-9a-f]{32,64}$/.test(key) && sha256Hex(key).slice(0, 32) === id;
+
+// 默认常驻房间（重启后密钥稳定，不会被 TTL 清理）
+const BUILTIN_ROOMS = DEFAULT_ROOM_TITLES.map((title) => {
+  const key = sha256Hex(`ba-sandbox:default-room:${title}`).slice(0, 32);
+  const id = sha256Hex(key).slice(0, 32);
+  return { id, key, title, builtin: true };
+});
+const BUILTIN_IDS = new Set(BUILTIN_ROOMS.map((r) => r.id));
+
+/** @type {Map<string, { id: string; key: string; title: string; createdAt: number; updatedAt: number }>} */
+const publicLobby = new Map();
+function loadLobby() {
+  try {
+    if (!fs.existsSync(LOBBY_FILE)) return;
+    const arr = JSON.parse(fs.readFileSync(LOBBY_FILE, "utf8"));
+    if (!Array.isArray(arr)) return;
+    for (const r of arr) {
+      if (r && typeof r.id === "string" && typeof r.key === "string" && typeof r.title === "string" && verifyRoomKey(r.id, r.key) && !BUILTIN_IDS.has(r.id)) {
+        publicLobby.set(r.id, {
+          id: r.id,
+          key: r.key,
+          title: r.title.slice(0, 28),
+          createdAt: Number(r.createdAt) || Date.now(),
+          updatedAt: Number(r.updatedAt) || Date.now(),
+        });
+      }
+    }
+  } catch (e) {
+    log("读取 lobby.json 失败:", e.message);
+  }
+}
+function saveLobby() {
+  const arr = [...publicLobby.values()];
+  fs.writeFileSync(`${LOBBY_FILE}.tmp`, JSON.stringify(arr, null, 2));
+  fs.renameSync(`${LOBBY_FILE}.tmp`, LOBBY_FILE);
+}
+loadLobby();
 
 /** @type {Map<string, Room>} */
 const rooms = new Map();
@@ -163,22 +214,200 @@ function cleanup() {
   for (const f of fs.readdirSync(DATA_DIR)) {
     if (!f.endsWith(".ydoc")) continue;
     const id = f.slice(0, -5);
-    if (rooms.has(id)) continue;
+    if (rooms.has(id) || BUILTIN_IDS.has(id)) continue;
     const p = path.join(DATA_DIR, f);
     if (fs.statSync(p).mtimeMs < cutoff) {
       fs.unlinkSync(p);
+      if (publicLobby.delete(id)) saveLobby();
       n++;
     }
   }
-  if (n) log(`清理了 ${n} 个超过 ${ROOM_TTL_DAYS} 天没用的房间`);
+  let rn = 0;
+  for (const f of fs.readdirSync(REPLAY_DIR)) {
+    if (!f.endsWith(".replay.zip")) continue;
+    const p = path.join(REPLAY_DIR, f);
+    if (fs.statSync(p).mtimeMs < cutoff) {
+      fs.unlinkSync(p);
+      rn++;
+    }
+  }
+  if (n || rn) log(`清理了 ${n} 个过期房间、${rn} 个过期回放`);
 }
 
-const server = http.createServer((req, res) => {
-  if (req.url === "/health" || req.url === "/ws/health") {
-    res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ ok: true, activeRooms: rooms.size, storedRooms: storedRooms(), connections }));
+function sendJson(res, code, body) {
+  res.writeHead(code, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+  res.end(JSON.stringify(body));
+}
+
+function readJsonBody(req, maxBytes = 16384) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on("data", (c) => {
+      total += c.length;
+      if (total > maxBytes) {
+        req.destroy();
+        reject(new Error("Body too large"));
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on("end", () => {
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}"));
+      } catch {
+        reject(new Error("Invalid JSON"));
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+function roomSummary(meta) {
+  const active = rooms.get(meta.id);
+  const online = active ? active.conns.size : 0;
+  let replay = null;
+  if (active) {
+    const rm = active.doc.getMap("replay");
+    const fid = rm.get("fileId");
+    if (typeof fid === "string" && fid) {
+      replay = {
+        fightId: rm.get("fightId") || "",
+        mapSlug: rm.get("mapSlug") || "",
+        fileName: rm.get("fileName") || "",
+        playing: Boolean(rm.get("playing")),
+      };
+    }
+  }
+  let updatedAt = meta.updatedAt || 0;
+  const f = roomFile(meta.id);
+  if (fs.existsSync(f)) {
+    try { updatedAt = Math.max(updatedAt, fs.statSync(f).mtimeMs); } catch { /* ignore */ }
+  }
+  return { id: meta.id, key: meta.key, title: meta.title, builtin: !!meta.builtin, online, replay, updatedAt };
+}
+
+const server = http.createServer(async (req, res) => {
+  const urlPath = (req.url || "").split("?")[0];
+  if (urlPath === "/health" || urlPath === "/ws/health") {
+    return sendJson(res, 200, { ok: true, activeRooms: rooms.size, storedRooms: storedRooms(), connections });
+  }
+
+  // 公开房间大厅列表
+  if (urlPath === "/ws/lobby" && req.method === "GET") {
+    const list = [
+      ...BUILTIN_ROOMS.map((r) => roomSummary(r)),
+      ...[...publicLobby.values()]
+        .map((r) => roomSummary(r))
+        .sort((a, b) => b.online - a.online || b.updatedAt - a.updatedAt),
+    ];
+    return sendJson(res, 200, { rooms: list });
+  }
+
+  // 创建/登记公开房间到大厅
+  if (urlPath === "/ws/lobby" && req.method === "POST") {
+    try {
+      const body = await readJsonBody(req);
+      const title = String(body.title ?? "").trim().slice(0, 28) || `公开房间 ${publicLobby.size + 1}`;
+      let key = typeof body.key === "string" ? body.key.trim().toLowerCase() : "";
+      if (!/^[0-9a-f]{32}$/.test(key)) key = crypto.randomBytes(16).toString("hex");
+      const id = sha256Hex(key).slice(0, 32);
+      if (!BUILTIN_IDS.has(id)) {
+        if (!publicLobby.has(id) && publicLobby.size >= MAX_PUBLIC_ROOMS) {
+          // 淘汰最久不活跃且无人的公开房
+          const victim = [...publicLobby.values()]
+            .filter((r) => !(rooms.get(r.id)?.conns.size))
+            .sort((a, b) => a.updatedAt - b.updatedAt)[0];
+          if (victim) publicLobby.delete(victim.id);
+          else return sendJson(res, 503, { error: "公开房间数量已达上限" });
+        }
+        const now = Date.now();
+        const prev = publicLobby.get(id);
+        publicLobby.set(id, { id, key, title, createdAt: prev?.createdAt ?? now, updatedAt: now });
+        saveLobby();
+      }
+      return sendJson(res, 200, { id, key, title });
+    } catch (e) {
+      return sendJson(res, 400, { error: e.message });
+    }
+  }
+
+  // 上传房间共享回放 .replay.zip（校验 X-Room-Key，按内容哈希去重存盘）
+  const pm = REPLAY_POST_RE.exec(urlPath);
+  if (pm && req.method === "POST") {
+    const id = pm[1];
+    const key = String(req.headers["x-room-key"] || "").trim().toLowerCase();
+    if (!verifyRoomKey(id, key)) return sendJson(res, 403, { error: "Forbidden" });
+    const tmp = path.join(REPLAY_DIR, `upload-${Date.now()}-${crypto.randomBytes(4).toString("hex")}.tmp`);
+    const ws = fs.createWriteStream(tmp);
+    const hash = crypto.createHash("sha256");
+    let size = 0;
+    let first4 = Buffer.alloc(0);
+    let aborted = false;
+    req.on("data", (chunk) => {
+      if (aborted) return;
+      size += chunk.length;
+      if (size > MAX_REPLAY_BYTES) {
+        aborted = true;
+        ws.destroy();
+        try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+        sendJson(res, 413, { error: `回放文件超过上限（${Math.round(MAX_REPLAY_BYTES / 1048576)} MB）` });
+        req.destroy();
+        return;
+      }
+      if (first4.length < 4) first4 = Buffer.concat([first4, chunk]).subarray(0, 4);
+      hash.update(chunk);
+      if (!ws.write(chunk)) req.pause();
+    });
+    ws.on("drain", () => { if (!aborted) req.resume(); });
+    req.on("end", () => {
+      if (aborted) return;
+      ws.end(() => {
+        if (size < 30 || first4[0] !== 0x50 || first4[1] !== 0x4b) {
+          try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+          return sendJson(res, 400, { error: "不是有效的 .replay.zip 压缩文件" });
+        }
+        const fileId = hash.digest("hex").slice(0, 32);
+        const dest = path.join(REPLAY_DIR, `${fileId}.replay.zip`);
+        if (fs.existsSync(dest)) {
+          try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+          try { fs.utimesSync(dest, new Date(), new Date()); } catch { /* ignore */ }
+        } else {
+          fs.renameSync(tmp, dest);
+        }
+        const pub = publicLobby.get(id);
+        if (pub) { pub.updatedAt = Date.now(); saveLobby(); }
+        log(`房间 ${id} 上传回放 ${fileId}（${(size / 1048576).toFixed(1)} MB）`);
+        sendJson(res, 200, { fileId, size });
+      });
+    });
+    req.on("error", () => {
+      aborted = true;
+      ws.destroy();
+      try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+    });
     return;
   }
+
+  // 下载房间共享回放 .replay.zip
+  const gm = REPLAY_GET_RE.exec(urlPath);
+  if (gm && req.method === "GET") {
+    const [, id, fileId] = gm;
+    const key = String(req.headers["x-room-key"] || "").trim().toLowerCase();
+    if (!verifyRoomKey(id, key)) return sendJson(res, 403, { error: "Forbidden" });
+    const fp = path.join(REPLAY_DIR, `${fileId}.replay.zip`);
+    if (!fs.existsSync(fp)) return sendJson(res, 404, { error: "回放文件不存在或已过期" });
+    try { fs.utimesSync(fp, new Date(), new Date()); } catch { /* ignore */ }
+    const st = fs.statSync(fp);
+    res.writeHead(200, {
+      "content-type": "application/zip",
+      "content-length": String(st.size),
+      "cache-control": "private, max-age=86400",
+    });
+    fs.createReadStream(fp).pipe(res);
+    return;
+  }
+
   res.writeHead(404).end();
 });
 
@@ -199,8 +428,10 @@ server.on("upgrade", (req, socket, head) => {
   const id = m[1];
   const protos = String(req.headers["sec-websocket-protocol"] || "").split(",").map((s) => s.trim());
   const key = protos.find((p) => p.startsWith("k"))?.slice(1) || "";
-  if (!/^[0-9a-f]{32,64}$/.test(key) || crypto.createHash("sha256").update(key).digest("hex").slice(0, 32) !== id)
+  if (!verifyRoomKey(id, key))
     return reject(403, "Forbidden");
+  const pub = publicLobby.get(id);
+  if (pub) { pub.updatedAt = Date.now(); saveLobby(); }
   if (connections >= MAX_CONN_TOTAL) return reject(503, "Too Many Connections");
   let room = rooms.get(id);
   if (!room) {

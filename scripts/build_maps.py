@@ -29,7 +29,12 @@ HERE = pathlib.Path(__file__).resolve().parent.parent
 PROJ = HERE.parent
 DATA = PROJ / "data/maps"
 OUT = HERE / "public/maps"
-WATER, BUILDING, WETLAND = 1, 4, 5
+WATER, FOREST, BUILDING, WETLAND = 1, 2, 4, 5
+
+
+def max3x3(a):
+    p = np.pad(a, 1, mode="edge")
+    return np.maximum.reduce([p[dy:dy + a.shape[0], dx:dx + a.shape[1]] for dy in range(3) for dx in range(3)])
 
 
 def block_mean(a, k):
@@ -45,10 +50,12 @@ def resample_nearest(a, shape):
 
 # 建筑按预制体名归类，网页里按类别配色
 BUILDING_CLASSES = [
-    ("church", r"kathedral|church|cathedral|chapel|dom_sovetov|castle|pils|tower_ivangorod|tower_roof"),
+    ("church", r"kathedral|church|cathedral|chapel|dom_sovetov|castle|pils|tower_ivangorod|wall_ivangorod|tower_roof"),
     ("military", r"barrak|bunker|bastion|military|hangar|air_|npp"),
-    ("industrial", r"factory|foundry|ind|oil|elevator|domna|powerplant|cement|storage|warehouse|silo|material|plant|depot|garage"),
-    ("farm", r"farm|barn"),
+    ("silo", r"oilsilo|gazsilo|oil_pipe|bcooltower"),
+    ("container", r"containerblock"),
+    ("industrial", r"factory|foundry|ind|oil|elevator|domna|powerplant|cement|storage|warehouse|silo|material|plant|depot|garage|crane"),
+    ("farm", r"farm|barn|log_block"),
     ("panel", r"panel|apartment|vapp|vbig|khrush|block"),
     ("brick", r"brick|cityb|city"),
     ("commercial", r"comm|mall|shop|office|hub|stadium|market|hotel"),
@@ -83,7 +90,17 @@ def build_instances(src, out, W, H):
     small[:, 6] = tt
     small[:, 7] = 0
     (out / "trees.bin").write_bytes(small.tobytes())
-    types = [{"name": b["name"], "cls": building_class(b["name"]), "boxes": b["boxes"]} for b in meta["bld_types"]]
+    types = [
+        {
+            "name": b["name"],
+            "cls": building_class(b["name"]),
+            "boxes": b["boxes"],
+            **({"enterable": False} if b.get("enterable") is False else {}),
+            **({"shape": b["shape"]} if b.get("shape", "box") != "box" else {}),
+            **{k: b[k] for k in ("eye", "cap", "dur", "ruinH", "ruinEye", "ruinCap", "ruinEnterable") if k in b},
+        }
+        for b in meta["bld_types"]
+    ]
     trees = [{**tt, "fall": "fall" in tt["name"].lower()} for tt in meta["tree_types"]]
     return {"count": int(len(bld)), "types": types}, {"count": int(len(t)), "types": trees}
 
@@ -102,7 +119,15 @@ def build(slug):
         S3 = np.load(src / "surface_3m.npz")["surface"]
         water = (c3 == WATER) | (c3 == WETLAND)
         los = np.where(water, np.maximum(S3, G3), G3)
-        bld = np.where(c3 == BUILDING, np.clip(S3 - G3, 0, 63.75), 0)
+        h, w = G3.shape
+        g3_max = np.maximum.reduce([G[0:2 * h:2, 0:2 * w:2], G[0:2 * h:2, 1:2 * w:2],
+                                    G[1:2 * h:2, 0:2 * w:2], G[1:2 * h:2, 1:2 * w:2]])
+        g3_dil = max3x3(g3_max)
+        dh = np.clip(S3 - G3, 0, 63.75)
+        # 除可进人建筑（c3 == BUILDING）外，油罐、气罐、冷却塔、集装箱、城墙等不可进人的实心构筑物在 landcover 里常标为开阔地，
+        # 但已烘焙在 surface_3m 里；与 3×3 局部最高地面比较以剔除陡坡重采样误差，保留真实障碍高度供视线计算。
+        solid = (c3 == BUILDING) | ((~water) & ((S3 - g3_dil) > 2.0))
+        bld = np.where(solid, dh, 0)
     base = float(np.floor(los.min()))
     cm = np.clip(np.round((los - base) * 100), 0, 65535).astype(np.uint16)
     rgba = np.zeros((*cm.shape, 4), np.uint8)
@@ -151,7 +176,7 @@ def main():
         p = OUT / m["slug"] / "map.json"
         if p.exists():
             d = json.loads(p.read_text())
-            built.append({k: d[k] for k in ("slug", "name", "nameZh", "size")} | {"caps": len(d["caps"])})
+            built.append({k: d[k] for k in ("slug", "name", "nameZh", "size")} | {"scene": m.get("scene", ""), "caps": len(d["caps"])})
     built.sort(key=lambda m: m["nameZh"])
     (OUT / "index.json").write_text(json.dumps(built, ensure_ascii=False, indent=1))
 

@@ -1,10 +1,12 @@
 // 单位库面板、单位卡片、单位图标的拖动与选择。
-import { formatDist, type Overlay } from "./overlay";
-import { COLORS, type MarkColor, type Store } from "./store";
+import { formatDist, VIEWSHED_PRESETS, type Overlay, type ViewshedPreset } from "./overlay";
+import { COLORS, type Mark, type MarkColor, type Store } from "./store";
 import type { Tools } from "./tools";
 import { unitIcon } from "./icons";
 import { CAT_ZH, eyeHeight, loadUnits, NATION_ZH, observer, SPECS, specName, unitDef, type UnitDef } from "./units";
 import { altitudeOf } from "./minis";
+import type { BuildingHit } from "./scenery";
+import { UI_ICONS } from "./ui-icons";
 import type { View } from "./view";
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -16,10 +18,17 @@ function esc(s: string) {
 export class UnitUI {
   private units: UnitDef[] = [];
   private pending: number | null = null;
-  private opts = { rings: true, viewshed: true };
+  private continuous = false;
+  private opts: { rings: boolean; viewshed: boolean; preset: ViewshedPreset } = { rings: true, viewshed: true, preset: "dual" };
   private drag: { id: string; moved: boolean } | null = null;
-  /** 位置吸附（步兵进楼），由主程序提供 */
+  /** 位置吸附（步兵进楼/进残骸），由主程序提供 */
   snap: ((u: UnitDef, p: [number, number]) => { p: [number, number]; roof?: number }) | null = null;
+  /** 单位所在建筑状态（用于显示真实 ShootPosition、容量与塌后视野变化） */
+  garrisonInfo: ((m: Mark) => BuildingHit | null) | null = null;
+  /** 待放单位变化时通知主程序同步输入状态 */
+  onPendingChange: (() => void) | null = null;
+  /** 单次放完单位后退出放置工具（或关闭面板） */
+  onExit: (() => void) | null = null;
 
   constructor(private view: View, private overlay: Overlay, private store: Store, private tools: Tools, private slug: () => string) {}
 
@@ -35,20 +44,26 @@ export class UnitUI {
     this.fillSpecs();
     $("unitNation").addEventListener("input", () => this.fillSpecs());
     for (const id of ["unitSearch", "unitNation", "unitCat", "unitSpec"]) $(id).addEventListener("input", () => this.renderList());
+    $<HTMLInputElement>("unitCont").addEventListener("change", (e) => {
+      this.continuous = (e.target as HTMLInputElement).checked;
+      this.updateHint();
+    });
+    $("unitClose").addEventListener("click", () => {
+      this.clearPending();
+      this.onExit?.();
+    });
     this.renderList();
     $("unitList").addEventListener("click", (e) => {
       const el = (e.target as HTMLElement).closest<HTMLElement>(".uitem");
       if (!el) return;
-      this.pending = Number(el.dataset.id);
-      this.renderList();
-      const u = unitDef(this.pending)!;
-      $("unitHint").textContent = `点地图放置 ${u.name}（当前颜色 = 阵营，可连续放）`;
+      const id = Number(el.dataset.id);
+      this.setPending(this.pending === id ? null : id);
     });
 
     // 单位图标：按下即选中，拖动移位；橡皮工具下点击删除
     $("labels").addEventListener("pointerdown", (e) => {
       const el = (e.target as HTMLElement).closest<HTMLElement>(".lbl.unit");
-      if (!el || e.button !== 0) return;
+      if (!el || e.button !== 0 || el.classList.contains("preview")) return;
       e.preventDefault();
       e.stopPropagation();
       const id = el.dataset.id!;
@@ -62,21 +77,33 @@ export class UnitUI {
       const r = this.view.canvas.getBoundingClientRect();
       const p = this.view.pick(e.clientX - r.left, e.clientY - r.top);
       if (!p) return;
-      this.drag.moved = true;
+      if (!this.drag.moved) {
+        this.drag.moved = true;
+        this.overlay.select(this.drag.id, { ...this.opts, dragging: true });
+      }
       const m = this.store.marks.get(this.drag.id), u = m && unitDef(m.unitId);
       const q = u && this.snap ? this.snap(u, p) : { p };
       // 连续更新会被 UndoManager 按 300 ms 合并成一步
       this.store.update(this.drag.id, { pts: [[Math.round(q.p[0] * 10) / 10, Math.round(q.p[1] * 10) / 10]], roof: q.roof });
     });
-    const end = () => (this.drag = null);
+    const end = () => {
+      const d = this.drag;
+      this.drag = null;
+      if (d?.moved && this.overlay.selectedId === d.id) {
+        this.overlay.select(d.id, { ...this.opts, dragging: false });
+      }
+    };
     addEventListener("pointerup", end);
     addEventListener("pointercancel", end);
 
-    // 平移工具下在空白处单击（没有拖动）取消选择
+    // 平移模式（或单位面板未选待放单位时）在空白处左键单击取消选择
     let down: [number, number] | null = null;
-    this.view.canvas.addEventListener("pointerdown", (e) => (down = [e.clientX, e.clientY]));
+    this.view.canvas.addEventListener("pointerdown", (e) => {
+      const idle = this.tools.tool === "pan" || (this.tools.tool === "unit" && this.pending === null);
+      down = e.button === 0 && !e.defaultPrevented && idle ? [e.clientX, e.clientY] : null;
+    });
     this.view.canvas.addEventListener("pointerup", (e) => {
-      if (down && Math.hypot(e.clientX - down[0], e.clientY - down[1]) < 4 && this.tools.tool === "pan") this.select(null);
+      if (down && e.button === 0 && Math.hypot(e.clientX - down[0], e.clientY - down[1]) < 4) this.select(null);
       down = null;
     });
     this.store.onChange(() => this.renderCard());
@@ -91,6 +118,34 @@ export class UnitUI {
     return true;
   }
 
+  /** 删除当前选中的单位 */
+  deleteSelected() {
+    const id = this.overlay.selectedId;
+    const m = id ? this.store.marks.get(id) : undefined;
+    if (!m || m.type !== "unit") return false;
+    this.store.remove([id!]);
+    this.select(null);
+    return true;
+  }
+
+  /** 复制当前选中的单位到附近 */
+  duplicateSelected(author: string) {
+    const id = this.overlay.selectedId;
+    const m = id ? this.store.marks.get(id) : undefined;
+    const u = m && unitDef(m.unitId);
+    if (!m || m.type !== "unit" || !u) return false;
+    const off = Math.max(15, Math.round(this.view.metersPerPixel() * 24));
+    const raw: [number, number] = [m.pts[0][0] + off, m.pts[0][1] + off];
+    const q = this.snap ? this.snap(u, raw) : { p: raw };
+    const copy = this.store.add({
+      map: m.map, type: "unit", color: m.color,
+      pts: [[Math.round(q.p[0] * 10) / 10, Math.round(q.p[1] * 10) / 10]],
+      unitId: m.unitId, yaw: m.yaw, alt: m.alt, garrison: m.garrison, roof: q.roof, by: author,
+    });
+    this.select(copy.id);
+    return true;
+  }
+
   /** 图标样式切换后重画列表和卡片 */
   refresh() {
     this.renderList();
@@ -101,13 +156,40 @@ export class UnitUI {
     return this.pending;
   }
 
-  placed(id: string) {
-    const m = this.store.marks.get(id), u = m && unitDef(m.unitId);
-    if (m && u && this.snap) {
-      const q = this.snap(u, m.pts[0]);
-      if (q.roof !== undefined) this.store.update(id, { pts: [[Math.round(q.p[0] * 10) / 10, Math.round(q.p[1] * 10) / 10]], roof: q.roof });
+  setPending(id: number | null) {
+    if (this.pending === id) return;
+    this.pending = id;
+    this.renderList();
+    this.updateHint();
+    this.onPendingChange?.();
+  }
+
+  clearPending() {
+    this.setPending(null);
+  }
+
+  private updateHint() {
+    const u = this.pending !== null ? unitDef(this.pending) : undefined;
+    if (u) {
+      $("unitHint").textContent = this.continuous
+        ? `连续放置 ${u.name}（右键或 Esc 结束）`
+        : `点击地图放置 ${u.name}（按住 Alt 可连放，右键/Esc 取消）`;
+    } else {
+      $("unitHint").textContent = "点选一个单位后在地图上放置（放完自动退出）";
     }
+  }
+
+  snapById(uid: number, p: [number, number]): { p: [number, number]; roof?: number } {
+    const u = unitDef(uid);
+    return u && this.snap ? this.snap(u, p) : { p };
+  }
+
+  placed(id: string, keepByKey: boolean) {
     this.select(id);
+    if (!this.continuous && !keepByKey) {
+      this.clearPending();
+      this.onExit?.();
+    }
   }
 
   setPanel(on: boolean) {
@@ -166,30 +248,63 @@ export class UnitUI {
       .join("");
     const canView = eyeHeight(u) !== null;
     const air = altitudeOf(u, m);
-    const obs = this.view.hf ? observer(u, this.view.hf, m.pts[0], m.garrison ?? true, air > 0 ? air : undefined, m.roof) : null;
-    const inB = u.type === "Infantry" && (m.roof ?? 0) > 2;
+    const bld = u.type === "Infantry" ? (this.garrisonInfo?.(m) ?? null) : null;
+    const gEye = bld ? (bld.canEnterNow ? bld.eye : 0) : (m.roof && m.roof > 2 ? m.roof : 0);
+    const demolishedWreck = u.type === "Infantry" && !!bld && bld.destroyed && !bld.canEnterNow;
+    const obs = this.view.hf ? observer(u, this.view.hf, m.pts[0], m.garrison ?? true, air > 0 ? air : undefined, gEye) : null;
+    const inB = u.type === "Infantry" && gEye > 0;
     const curAlt = m.alt ?? (u.type === "Plane" ? "high" : "low");
+    const presetInfo = VIEWSHED_PRESETS.find((p) => p.id === this.opts.preset) ?? VIEWSHED_PRESETS[0];
+    const presetOpts = VIEWSHED_PRESETS
+      .map((p) => `<option value="${p.id}"${this.opts.preset === p.id ? " selected" : ""}>${esc(p.label)}</option>`)
+      .join("");
+    let eyeNote = "";
+    if (obs?.inBuilding && bld) {
+      if (bld.destroyed) {
+        const dropTxt = Math.abs(bld.intactEye - bld.ruinEye) >= 0.5 ? `，原 ${bld.intactEye.toFixed(1)} m` : "";
+        eyeNote = `（残骸内${dropTxt}${bld.cap ? ` · 容量 ${bld.cap}` : ""}）`;
+      } else {
+        eyeNote = `（驻楼，楼高 ${bld.intactH.toFixed(1)} m${bld.cap ? ` · 容量 ${bld.cap}` : ""}）`;
+      }
+    } else if (obs?.inBuilding) {
+      eyeNote = "（驻楼观察）";
+    } else if (demolishedWreck) {
+      eyeNote = "（所在建筑彻底塌毁，已降回地面）";
+    } else if (air) {
+      eyeNote = `（${curAlt === "low" ? "低空" : "高空"}飞行）`;
+    }
+    const airVis = u.vision[1] > 0 || u.vision[2] > 0
+      ? `<small>低 ${km(u.vision[1])} · 高 ${km(u.vision[2])}</small>`
+      : "";
+    const eyeClass = bld?.destroyed ? "uc-eye ruined" : "uc-eye";
     card.hidden = false;
-    card.innerHTML = `<h3><span class="ms">${unitIcon(u, m.color, 26)}</span>${esc(u.name)}</h3>
-      <div class="sub">${NATION_ZH[u.nation] ?? ""} · ${CAT_ZH[u.cat] ?? u.cat} · ${esc(u.role ?? "")} · ${u.cost} 点</div>
-      <div class="sub">专精：${u.specs.map(specName).join("、") || "无"}</div>
-      <dl>
-        <dt>速度</dt><dd>公路 ${u.speed[0]} · 越野 ${u.speed[1]} km/h</dd>
-        <dt>隐蔽</dt><dd>${u.stealth}</dd>
-        <dt>视野</dt><dd>对地 ${km(u.vision[0])} · 低空 ${km(u.vision[1])} · 高空 ${km(u.vision[2])}</dd>
-        ${obs ? `<dt>观察高度</dt><dd>离地 ${obs.eye.toFixed(1)} m${obs.inBuilding ? "（在建筑内，取楼高）" : air ? `（${curAlt === "low" ? "低空" : "高空"}飞行）` : ""}</dd>` : ""}
-      </dl>
+    card.innerHTML = `<div class="uc-head">
+        <span class="ms">${unitIcon(u, m.color, 28)}</span>
+        <div class="uc-title">
+          <h3>${esc(u.name)}</h3>
+          <div class="sub">${NATION_ZH[u.nation] ?? ""} · ${CAT_ZH[u.cat] ?? u.cat} · ${esc(u.role ?? "")} · ${u.cost} 点</div>
+          <div class="sub">专精：${u.specs.map(specName).join("、") || "无"}</div>
+        </div>
+        <button type="button" class="icon uc-close" data-act="close" aria-label="关闭卡片" title="关闭（Esc）">${UI_ICONS.close}</button>
+      </div>
+      <div class="uc-stats">
+        <div class="uc-stat"><span>机动速度</span><b>${u.speed[0]} / ${u.speed[1]}</b><small>公路 / 越野</small></div>
+        <div class="uc-stat"><span>基础隐蔽</span><b>${u.stealth}</b><small>林/楼 ×2</small></div>
+        <div class="uc-stat"><span>对地视野</span><b>${km(u.vision[0])}</b>${airVis}</div>
+      </div>
+      ${obs ? `<div class="${eyeClass}"><span class="lbl-k">观察高度</span><b>离地 ${obs.eye.toFixed(1)} m</b>${eyeNote ? `<span class="eye-note">${esc(eyeNote.replace(/^（|）$/g, ""))}</span>` : ""}</div>` : ""}
       <table>${weapons || `<tr><td class="sub">无武器</td></tr>`}</table>
       <div class="opts">
         <label class="chk"><input type="checkbox" data-opt="rings" ${this.opts.rings ? "checked" : ""}/>射程圈</label>
-        <label class="chk"><input type="checkbox" data-opt="viewshed" ${this.opts.viewshed ? "checked" : ""} ${canView ? "" : "disabled"}/>地形视野</label>
-        ${inB ? `<label class="chk"><input type="checkbox" data-opt="garrison" ${m.garrison ?? true ? "checked" : ""}/>楼顶观察</label>` : ""}
-        ${air ? `<span class="seg"><button data-alt="low" class="${curAlt === "low" ? "on" : ""}">低空</button><button data-alt="high" class="${curAlt === "high" ? "on" : ""}">高空</button></span>` : ""}
-        <span class="seg"><button data-rot="1" title="逆时针转 15°（Z）">⟲</button><button data-rot="-1" title="顺时针转 15°（X）">⟳</button></span>
+        <label class="chk"><input type="checkbox" data-opt="viewshed" ${this.opts.viewshed ? "checked" : ""} ${canView ? "" : "disabled"}/>真实视野</label>
+        ${inB ? `<label class="chk"><input type="checkbox" data-opt="garrison" ${m.garrison ?? true ? "checked" : ""}/>${bld?.destroyed ? "残骸驻守" : "驻楼观察"}</label>` : ""}
+        ${air ? `<span class="seg"><button type="button" data-alt="low" class="${curAlt === "low" ? "on" : ""}">低空</button><button type="button" data-alt="high" class="${curAlt === "high" ? "on" : ""}">高空</button></span>` : ""}
+        <span class="seg"><button type="button" data-rot="1" aria-label="逆时针转向" title="逆时针转 15°（Z）">${UI_ICONS.rotateCcw}</button><button type="button" data-rot="-1" aria-label="顺时针转向" title="顺时针转 15°（X）">${UI_ICONS.rotateCw}</button></span>
       </div>
-      <div class="btns">${colors}<span class="grow"></span><button data-act="del" class="danger">删除</button></div>
-      <div class="note">距离为游戏界面值（数据值 × 2）。地形视野：按对地视野距离，计算地形、林地（15 m）、建筑的遮挡，
-        目标按离地 2 m 算；步兵在建筑里时观察高度取楼高。不含隐蔽值和侦察加成，只看"视线能不能到"。</div>`;
+      ${canView && this.opts.viewshed ? `<div class="vsrow"><span>视野目标</span><select data-opt="preset">${presetOpts}</select></div>` : ""}
+      <div class="btns">${colors}<span class="grow"></span><button type="button" data-act="dup" title="复制（Ctrl+D）">${UI_ICONS.copy}复制</button><button type="button" data-act="del" class="danger" title="删除（Delete）">${UI_ICONS.trash}删除</button></div>
+      <div class="note">${esc(presetInfo.desc)}。林地前 42 m（界面）无额外衰减、之后二次递增；驻楼取游戏实测 ShootPosition/碰撞盒中点，高楼塌成残骸后观察点同步下降。</div>`;
+    card.querySelector<HTMLButtonElement>('[data-act="close"]')?.addEventListener("click", () => this.select(null));
     card.querySelectorAll<HTMLInputElement>("input[data-opt]").forEach((el) =>
       el.addEventListener("change", () => {
         if (el.dataset.opt === "garrison") return this.store.update(id!, { garrison: el.checked });
@@ -197,15 +312,18 @@ export class UnitUI {
         this.overlay.select(id, this.opts);
         this.renderCard();
       }));
+    card.querySelector<HTMLSelectElement>('select[data-opt="preset"]')?.addEventListener("change", (e) => {
+      this.opts.preset = (e.target as HTMLSelectElement).value as ViewshedPreset;
+      this.overlay.select(id, this.opts);
+      this.renderCard();
+    });
     card.querySelectorAll<HTMLButtonElement>("button[data-alt]").forEach((el) =>
       el.addEventListener("click", () => this.store.update(id!, { alt: el.dataset.alt as "low" | "high" })));
     card.querySelectorAll<HTMLButtonElement>("button[data-rot]").forEach((el) =>
       el.addEventListener("click", () => this.rotate(Number(el.dataset.rot))));
     card.querySelectorAll<HTMLButtonElement>("button[data-color]").forEach((el) =>
       el.addEventListener("click", () => this.store.update(id!, { color: el.dataset.color as MarkColor })));
-    card.querySelector<HTMLButtonElement>('[data-act="del"]')!.onclick = () => {
-      this.store.remove([id!]);
-      this.select(null);
-    };
+    card.querySelector<HTMLButtonElement>('[data-act="dup"]')!.onclick = () => this.duplicateSelected(m.by ?? "我");
+    card.querySelector<HTMLButtonElement>('[data-act="del"]')!.onclick = () => this.deleteSelected();
   }
 }

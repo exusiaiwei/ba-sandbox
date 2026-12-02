@@ -109,14 +109,24 @@ export function unitRings(u: UnitDef): Ring[] {
 }
 
 /**
- * 观察者离地高度：步兵（含狙击手）站在建筑上时取楼高——进楼的步兵从高层观察，能越过周围的树和矮房子。
- * 游戏里驻楼是否还有额外的视距加成没有数据，这里只体现高度带来的通视变化。
+ * 观察者离地高度：
+ * - 驻楼步兵直接使用游戏实测的 BuildingSegmentComponent.ShootPosition（高层楼配显式高层观察点，中低楼及残骸退回碰撞盒中点）
+ * - 游戏中无“高楼视野倍率加成”，高楼视野优势纯粹来自 3D 观察高度越过 15 m 树冠与周围低矮建筑
  */
-export function observer(u: UnitDef, _hf: HeightField, _p: [number, number], garrison = true, alt?: number, roof?: number): { eye: number; inBuilding: boolean } | null {
+export function observer(
+  u: UnitDef,
+  _hf: HeightField,
+  _p: [number, number],
+  garrison = true,
+  alt?: number,
+  garrisonEye?: number,
+): { eye: number; inBuilding: boolean } | null {
   const base = alt ?? eyeHeight(u);
   if (base === null) return null;
-  const b = u.type === "Infantry" && garrison ? roof ?? 0 : 0;
-  return b > 2 ? { eye: b + 1.6, inBuilding: true } : { eye: base, inBuilding: false };
+  if (u.type === "Infantry" && garrison && garrisonEye !== undefined && garrisonEye > 0) {
+    return { eye: Math.max(base, garrisonEye), inBuilding: true };
+  }
+  return { eye: base, inBuilding: false };
 }
 
 /** 视野计算用的眼高（米）：直升机按悬停高度算，飞机不算 */

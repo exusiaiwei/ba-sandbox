@@ -6,6 +6,7 @@ export interface MapEntry {
   name: string;
   nameZh: string;
   size: [number, number];
+  scene?: string;
   caps: number;
 }
 
