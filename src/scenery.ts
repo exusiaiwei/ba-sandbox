@@ -3,7 +3,7 @@
 import * as THREE from "three";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import { RUBBLE_HEIGHT, type HeightField, type RubbleFootprint } from "./heightfield";
-import type { MapInfo } from "./maps";
+import { DATA_VER, type MapInfo } from "./maps";
 
 export type BuildingShape = "box" | "cyl" | "sphere";
 
@@ -207,10 +207,11 @@ export class Scenery {
     this.hf = hf;
     this.exag = exag;
     const jobs: Promise<void>[] = [];
+    const q = `?v=${DATA_VER}`;
     if (info.buildings?.count)
-      jobs.push(fetch(`${base}buildings.bin`).then((r) => r.arrayBuffer()).then((b) => this.makeBuildings(new Float32Array(b), info.buildings!.types)));
+      jobs.push(fetch(`${base}buildings.bin${q}`).then((r) => r.arrayBuffer()).then((b) => this.makeBuildings(new Float32Array(b), info.buildings!.types)));
     if (info.trees?.count)
-      jobs.push(fetch(`${base}trees.bin`).then((r) => r.arrayBuffer()).then((b) => this.makeTrees(b, info, info.trees!.types)));
+      jobs.push(fetch(`${base}trees.bin${q}`).then((r) => r.arrayBuffer()).then((b) => this.makeTrees(b, info, info.trees!.types)));
     await Promise.all(jobs);
   }
 

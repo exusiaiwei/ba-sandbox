@@ -50,13 +50,15 @@ export interface MapData {
 export const COVER_NAMES = ["开阔地", "水面", "林地", "道路", "建筑", "湿地/浅水", "硬化地面"];
 
 const base = `${import.meta.env.BASE_URL}maps/`;
+/** 静态地图/建筑数据版本号（数据更新时递增，避免旧版浏览器 24h 强缓存导致旧 index.json / buildings.bin 残留） */
+export const DATA_VER = "20261202";
 
 export function mapBase(slug: string) {
   return `${base}${slug}/`;
 }
 
 export async function loadIndex(): Promise<MapEntry[]> {
-  const r = await fetch(`${base}index.json`);
+  const r = await fetch(`${base}index.json?v=${DATA_VER}`);
   if (!r.ok) throw new Error(`地图清单加载失败：${r.status}`);
   return r.json();
 }
@@ -76,11 +78,12 @@ function pixels(img: ImageBitmap): Uint8ClampedArray {
 }
 
 export async function loadMap(slug: string): Promise<MapData> {
-  const info: MapInfo = await (await fetch(`${base}${slug}/map.json`)).json();
+  const q = `?v=${DATA_VER}`;
+  const info: MapInfo = await (await fetch(`${base}${slug}/map.json${q}`)).json();
   const [hImg, lcImg, tac] = await Promise.all([
-    bitmap(`${base}${slug}/height.png`),
-    bitmap(`${base}${slug}/landcover.png`),
-    info.tactical ? bitmap(`${base}${slug}/tactical.png`) : Promise.resolve(null),
+    bitmap(`${base}${slug}/height.png${q}`),
+    bitmap(`${base}${slug}/landcover.png${q}`),
+    info.tactical ? bitmap(`${base}${slug}/tactical.png${q}`) : Promise.resolve(null),
   ]);
   const hp = pixels(hImg);
   const n = info.height.w * info.height.h;

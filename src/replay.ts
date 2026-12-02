@@ -369,19 +369,67 @@ function quatYaw(qx: number, qy: number, qz: number, qw: number): number {
   return -Math.atan2(siny, cosy);
 }
 
+/** 内置全部 22 张对战地图 Unity 场景名 → slug 兜底表（即使客户端缓存了旧版不含 scene 字段的 maps/index.json 也能 100% 精准匹配） */
+const SCENE_TO_SLUG: Record<string, string> = {
+  ignalinapowerplant: "ignalina-powerplant",
+  klaipeda: "klaipeda-rift",
+  chernyakhovsk: "chernyakhovsky-district",
+  kaliningrad: "kaliningrad",
+  kadagamilitarybase: "kadaga-military-base",
+  jelgava: "jelgavas-pils",
+  airbase: "chkalovsk-airbase",
+  tallinnharbour: "cold-harbor",
+  centralvillage: "dead-center",
+  frontiers: "highway-of-death",
+  baltiisk: "baltiisk-peninsula",
+  coalmountain: "coal-mountain",
+  oilrefinery: "oil-rush",
+  narva: "snow-castle",
+  dam: "the-dam",
+  suwalki: "suwalki-gap",
+  river: "meandering-river",
+  airport: "riga-airport",
+  daugavpils: "daugavpils",
+  parnu: "bay-of-winds",
+  ruda: "ruda-forest",
+  coast: "black-coast",
+};
+
 /** 根据 metadata.json 匹配沙盘里的地图 slug */
 export function matchReplayMap(header: Pick<ReplayHeader, "mapSceneName" | "mapName">, maps: MapEntry[]): MapEntry | null {
   const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
   const qScene = norm(header.mapSceneName || "");
   const qName = norm(header.mapName || "");
-  if (qScene) {
-    const exact = maps.find((m) => norm(m.scene ?? "") === qScene);
+  const queries = [qScene, qName].filter((q, i, arr) => q.length > 0 && arr.indexOf(q) === i);
+
+  // 1. 优先精确匹配 scene 字段或内置场景兜底表
+  for (const q of queries) {
+    const byScene = maps.find((m) => {
+      const sc = norm(m.scene ?? "");
+      return sc.length > 0 && sc === q;
+    });
+    if (byScene) return byScene;
+    const mappedSlug = SCENE_TO_SLUG[q];
+    if (mappedSlug) {
+      const byTable = maps.find((m) => m.slug === mappedSlug);
+      if (byTable) return byTable;
+    }
+  }
+
+  // 2. 精确匹配英文名 / slug
+  for (const q of queries) {
+    const exact = maps.find((m) => norm(m.name) === q || norm(m.slug) === q);
     if (exact) return exact;
   }
-  if (qName) {
-    const byName = maps.find((m) => norm(m.name) === qName || norm(m.slug) === qName || norm(m.scene ?? "") === qName);
-    if (byName) return byName;
-    const partial = maps.find((m) => norm(m.name).includes(qName) || qName.includes(norm(m.scene ?? "___")));
+
+  // 3. 安全子串兜底（禁止空串参与 includes，防止 scene 缺失时误命中 maps[0]）
+  for (const q of queries) {
+    if (q.length < 3) continue;
+    const partial = maps.find((m) => {
+      const nm = norm(m.name);
+      const sc = norm(m.scene ?? "");
+      return nm.includes(q) || (sc.length >= 3 && (sc.includes(q) || q.includes(sc)));
+    });
     if (partial) return partial;
   }
   return null;
