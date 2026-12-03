@@ -18,6 +18,8 @@ export interface Mark {
   label?: string;
   /** type = unit 时的单位 id（对应 public/units.json） */
   unitId?: number;
+  /** 单位武器/装备改装（modId -> optionId，仅存非默认覆盖项，Yjs 房间同步） */
+  mods?: Record<number, number>;
   /** 单位朝向（弧度，0 = 面朝北，顺时针为负——与 three.js 绕 +Y 一致） */
   yaw?: number;
   /** 直升机/飞机的飞行高度档 */

@@ -3,7 +3,7 @@ import { formatDist, VIEWSHED_PRESETS, type Overlay, type ViewshedPreset } from 
 import { COLORS, type Mark, type MarkColor, type Store } from "./store";
 import type { Tools } from "./tools";
 import { unitIcon } from "./icons";
-import { CAT_ZH, eyeHeight, loadUnits, NATION_ZH, observer, SPECS, specName, unitDef, type UnitDef } from "./units";
+import { CAT_ORDER, CAT_ZH, eyeHeight, hasCustomMods, loadUnits, NATION_ZH, observer, resolveUnit, SPECS, specName, unitDef, type UnitDef } from "./units";
 import { altitudeOf } from "./minis";
 import type { BuildingHit } from "./scenery";
 import { UI_ICONS } from "./ui-icons";
@@ -34,8 +34,9 @@ export class UnitUI {
 
   async init() {
     this.units = await loadUnits();
-    const cats = [...new Set(this.units.map((u) => u.cat))];
-    for (const c of cats) {
+    const haveCats = new Set(this.units.map((u) => u.cat));
+    for (const c of CAT_ORDER) {
+      if (!haveCats.has(c)) continue;
       const o = document.createElement("option");
       o.value = c;
       o.textContent = CAT_ZH[c] ?? c;
@@ -140,7 +141,8 @@ export class UnitUI {
     const copy = this.store.add({
       map: m.map, type: "unit", color: m.color,
       pts: [[Math.round(q.p[0] * 10) / 10, Math.round(q.p[1] * 10) / 10]],
-      unitId: m.unitId, yaw: m.yaw, alt: m.alt, garrison: m.garrison, roof: q.roof, by: author,
+      unitId: m.unitId, mods: m.mods ? { ...m.mods } : undefined,
+      yaw: m.yaw, alt: m.alt, garrison: m.garrison, roof: q.roof, by: author,
     });
     this.select(copy.id);
     return true;
@@ -226,15 +228,22 @@ export class UnitUI {
       .join("");
   }
 
+  private lastCardId: string | null = null;
+
   private renderCard() {
     const card = $("unitCard");
     const id = this.overlay.selectedId;
     const m = id ? this.store.marks.get(id) : undefined;
-    const u = m && unitDef(m.unitId);
-    if (!m || !u) {
+    const base = m && unitDef(m.unitId);
+    if (!m || !base) {
       card.hidden = true;
+      this.lastCardId = null;
       return;
     }
+    const prevScroll = this.lastCardId === id ? card.scrollTop : 0;
+    this.lastCardId = id;
+    const u = resolveUnit(base, m.mods);
+    const modded = hasCustomMods(base, m.mods);
     const km = (v: number) => (v > 0 ? formatDist(v) : "—");
     const weapons = u.weapons
       .map((w) => {
@@ -277,12 +286,33 @@ export class UnitUI {
       ? `<small>低 ${km(u.vision[1])} · 高 ${km(u.vision[2])}</small>`
       : "";
     const eyeClass = bld?.destroyed ? "uc-eye ruined" : "uc-eye";
+    const costTxt = u.cost !== base.cost ? `<b class="uc-cost-mod">${u.cost} 点</b>` : `${u.cost} 点`;
+    const armHtml = u.arm || u.ab?.length
+      ? `<div class="uc-armor">${u.arm ? `<span class="arm-v">生命 <b>${u.arm[0]}</b>${u.arm[1] || u.arm[2] ? ` · 正面 动${u.arm[1]} / 破${u.arm[2]}` : ""}</span>` : ""}${u.ab?.length ? `<span class="uc-abs">${u.ab.map((t) => `<i class="uc-ab">${esc(t)}</i>`).join("")}</span>` : ""}</div>`
+      : "";
+    const modsHtml = base.mods?.length
+      ? `<div class="uc-mods">
+          <div class="uc-mod-head">
+            <span>武器与装备改型</span>
+            ${modded ? `<button type="button" class="uc-mod-reset" data-act="resetMods">重置默认</button>` : ""}
+          </div>
+          ${base.mods.map((mod) => {
+            const curOpt = m.mods?.[mod.id] ?? mod.def;
+            const changed = curOpt !== mod.def;
+            const optsHtml = mod.opts
+              .map((o) => `<option value="${o.id}"${o.id === curOpt ? " selected" : ""}>${esc(o.n)}${o.c > 0 ? ` (+${o.c})` : ""}</option>`)
+              .join("");
+            return `<label class="uc-mod-row"><span>${esc(mod.slot)}</span><select data-mod="${mod.id}" class="${changed ? "changed" : ""}">${optsHtml}</select></label>`;
+          }).join("")}
+        </div>`
+      : "";
+
     card.hidden = false;
     card.innerHTML = `<div class="uc-head">
         <span class="ms">${unitIcon(u, m.color, 28)}</span>
         <div class="uc-title">
           <h3>${esc(u.name)}</h3>
-          <div class="sub">${NATION_ZH[u.nation] ?? ""} · ${CAT_ZH[u.cat] ?? u.cat} · ${esc(u.role ?? "")} · ${u.cost} 点</div>
+          <div class="sub">${NATION_ZH[u.nation] ?? ""} · ${CAT_ZH[u.cat] ?? u.cat} · ${esc(u.role ?? "")} · ${costTxt}</div>
           <div class="sub">专精：${u.specs.map(specName).join("、") || "无"}</div>
         </div>
         <button type="button" class="icon uc-close" data-act="close" aria-label="关闭卡片" title="关闭（Esc）">${UI_ICONS.close}</button>
@@ -292,7 +322,9 @@ export class UnitUI {
         <div class="uc-stat"><span>基础隐蔽</span><b>${u.stealth}</b><small>林/楼 ×2</small></div>
         <div class="uc-stat"><span>对地视野</span><b>${km(u.vision[0])}</b>${airVis}</div>
       </div>
+      ${armHtml}
       ${obs ? `<div class="${eyeClass}"><span class="lbl-k">观察高度</span><b>离地 ${obs.eye.toFixed(1)} m</b>${eyeNote ? `<span class="eye-note">${esc(eyeNote.replace(/^（|）$/g, ""))}</span>` : ""}</div>` : ""}
+      ${modsHtml}
       <table>${weapons || `<tr><td class="sub">无武器</td></tr>`}</table>
       <div class="opts">
         <label class="chk"><input type="checkbox" data-opt="rings" ${this.opts.rings ? "checked" : ""}/>射程圈</label>
@@ -305,6 +337,20 @@ export class UnitUI {
       <div class="btns">${colors}<span class="grow"></span><button type="button" data-act="dup" title="复制（Ctrl+D）">${UI_ICONS.copy}复制</button><button type="button" data-act="del" class="danger" title="删除（Delete）">${UI_ICONS.trash}删除</button></div>
       <div class="note">${esc(presetInfo.desc)}。林地前 42 m（界面）无额外衰减、之后二次递增；驻楼取游戏实测 ShootPosition/碰撞盒中点，高楼塌成残骸后观察点同步下降。</div>`;
     card.querySelector<HTMLButtonElement>('[data-act="close"]')?.addEventListener("click", () => this.select(null));
+    card.querySelector<HTMLButtonElement>('[data-act="resetMods"]')?.addEventListener("click", () => {
+      this.store.update(id!, { mods: undefined });
+    });
+    card.querySelectorAll<HTMLSelectElement>("select[data-mod]").forEach((sel) => {
+      sel.addEventListener("change", () => {
+        const modId = Number(sel.dataset.mod);
+        const optId = Number(sel.value);
+        const modDef = base.mods?.find((x) => x.id === modId);
+        const next: Record<number, number> = { ...(m.mods ?? {}) };
+        if (modDef && optId === modDef.def) delete next[modId];
+        else next[modId] = optId;
+        this.store.update(id!, { mods: Object.keys(next).length ? next : undefined });
+      });
+    });
     card.querySelectorAll<HTMLInputElement>("input[data-opt]").forEach((el) =>
       el.addEventListener("change", () => {
         if (el.dataset.opt === "garrison") return this.store.update(id!, { garrison: el.checked });
@@ -325,5 +371,6 @@ export class UnitUI {
       el.addEventListener("click", () => this.store.update(id!, { color: el.dataset.color as MarkColor })));
     card.querySelector<HTMLButtonElement>('[data-act="dup"]')!.onclick = () => this.duplicateSelected(m.by ?? "我");
     card.querySelector<HTMLButtonElement>('[data-act="del"]')!.onclick = () => this.deleteSelected();
+    if (prevScroll > 0) card.scrollTop = prevScroll;
   }
 }

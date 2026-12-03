@@ -618,7 +618,7 @@ addEventListener("drop", (e) => {
 
 // ---------- 快捷键 ----------
 addEventListener("keydown", (e) => {
-  if ((e.target as HTMLElement).closest("input, select, textarea")) return;
+  if ((e.target as HTMLElement | null)?.closest?.("input, select, textarea")) return;
   const k = e.key.toLowerCase();
   // 回放模式快捷键：Space 播放/暂停，←/→ 快退/快进 10 s（Shift 30 s），[/] 降速/加速
   if (replay.active && !e.ctrlKey && !e.metaKey && !e.altKey) {

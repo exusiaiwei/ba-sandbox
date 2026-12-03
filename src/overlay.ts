@@ -6,7 +6,7 @@ import { LineMaterial } from "three/examples/jsm/lines/LineMaterial.js";
 import type { HeightField, LosResult, RubbleFootprint, SmokePuff, ViewshedOptions } from "./heightfield";
 import type { Cap, MapInfo } from "./maps";
 import { COLORS, type Mark } from "./store";
-import { observer, RING_COLORS, unitDef, unitRings } from "./units";
+import { observer, resolveUnit, RING_COLORS, unitDef, unitRings } from "./units";
 import { unitIcon } from "./icons";
 import { altitudeOf } from "./minis";
 import { smokeCloudTexture, smokeRingTexture } from "./smoke-tex";
@@ -576,7 +576,8 @@ export class Overlay {
         this.label(key, p0[0], p0[1], "", key === "preview" ? "pin preview" : "pin", col);
         break;
       case "unit": {
-        const u = unitDef(m.unitId);
+        const base = unitDef(m.unitId);
+        const u = base ? resolveUnit(base, m.mods) : undefined;
         const sel = this.selected?.id === m.id ? " sel" : "";
         const prev = key === "preview" ? " preview" : "";
         const roofTag = key === "preview" && (m.roof ?? 0) > 2 ? `<small class="roof">进楼</small>` : "";
@@ -610,7 +611,8 @@ export class Overlay {
     this.clear("selection");
     const sel = this.selected, hf = this.hf;
     const m = sel && this.lastMarks.find((x) => x.id === sel.id);
-    const u = m && unitDef(m.unitId);
+    const base = m && unitDef(m.unitId);
+    const u = base ? resolveUnit(base, m!.mods) : undefined;
     if (!sel || !m || !u || !hf) return this.view.requestRender();
     const c = m.pts[0];
     if (sel.viewshed) {

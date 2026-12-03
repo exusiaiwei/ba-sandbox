@@ -24,7 +24,7 @@ import type { Scenery } from "./scenery";
 import { smokeCloudTexture, smokeRingTexture } from "./smoke-tex";
 import type { Store } from "./store";
 import { UI_ICONS } from "./ui-icons";
-import { CAT_ZH, NATION_ZH, unitDef } from "./units";
+import { CAT_ZH, NATION_ZH, unitDef, type UnitDef } from "./units";
 import type { View } from "./view";
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -111,7 +111,7 @@ export class ReplayPlayer {
   private showSmokes = true;
   private showSupplies = true;
   private showUnitNames = true;
-  private catFilter: "all" | "ground" | "heli" | "plane" = "all";
+  private catFilter: "all" | UnitDef["cat"] = "all";
   private drawerOpen = true;
   private activeTab: "overview" | "kills" | "audit" = "overview";
   private kdScope: "live" | "full" = "live";
@@ -303,9 +303,7 @@ export class ReplayPlayer {
   private matchesCat(unitId: number): boolean {
     if (this.catFilter === "all") return true;
     const def = unitDef(unitId);
-    if (this.catFilter === "plane") return def?.type === "Plane";
-    if (this.catFilter === "heli") return def?.type === "Helicopter";
-    return def?.type !== "Plane" && def?.type !== "Helicopter";
+    return def?.cat === this.catFilter;
   }
 
   /** 收起/展开左侧战报抽屉（例如打开单位库时临时让位） */
@@ -1572,7 +1570,7 @@ export class ReplayPlayer {
     $("rpCatBar").addEventListener("click", (e) => {
       const b = (e.target as HTMLElement).closest<HTMLButtonElement>("button[data-cat]");
       if (!b) return;
-      this.catFilter = b.dataset.cat as "all" | "ground" | "heli" | "plane";
+      this.catFilter = b.dataset.cat as "all" | UnitDef["cat"];
       this.syncCatBtns();
       this.sync3D();
       this.placeLabels();

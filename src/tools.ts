@@ -8,13 +8,13 @@ export type Tool = "pan" | "pen" | "arrow" | "area" | "ring" | "mark" | "unit" |
 export type ToolGroup = "nav" | "tactical" | "draw";
 
 export const TOOLS: { id: Tool; name: string; hint: string; key: string; group: ToolGroup }[] = [
-  { id: "pan", name: "平移", hint: "拖动地图 · 点选单位查看射程与视野", key: "V", group: "nav" },
+  { id: "pan", name: "平移", hint: "拖动或 WASD 移动地图 · 点选单位查看射程与视野", key: "V", group: "nav" },
   { id: "unit", name: "单位", hint: "点选单位后点击地图放置（步兵自动进楼/进残骸）", key: "U", group: "tactical" },
-  { id: "smoke", name: "烟幕", hint: "点击放单团烟幕 · 拖动拉连续烟墙", key: "S", group: "tactical" },
+  { id: "smoke", name: "烟幕", hint: "点击放单团烟幕 · 拖动拉连续烟墙", key: "K", group: "tactical" },
   { id: "supply", name: "补给", hint: "点击放置显式补给点（含 100 m 界面补给圈，双击改名）", key: "G", group: "tactical" },
   { id: "demolish", name: "拆楼", hint: "点击建筑摧毁成真实残骸或再次点击复原", key: "B", group: "tactical" },
-  { id: "measure", name: "测距与通视", hint: "拖拽两点测算精确距离、穿林衰减与 90 m 隔林可射性", key: "D", group: "tactical" },
-  { id: "arrow", name: "箭头", hint: "拖拽绘制进攻/机动路线箭头", key: "A", group: "draw" },
+  { id: "measure", name: "测距与通视", hint: "拖拽两点测算精确距离、穿林衰减与 90 m 隔林可射性", key: "L", group: "tactical" },
+  { id: "arrow", name: "箭头", hint: "拖拽绘制进攻/机动路线箭头", key: "Q", group: "draw" },
   { id: "pen", name: "画笔", hint: "自由绘制战线与手绘标注", key: "P", group: "draw" },
   { id: "area", name: "区域", hint: "拖拽绘制圆形控制/火力覆盖区", key: "C", group: "draw" },
   { id: "ring", name: "射程圈", hint: "点击放置固定界面半径参考圈", key: "R", group: "draw" },

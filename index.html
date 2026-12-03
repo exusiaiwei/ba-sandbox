@@ -203,10 +203,13 @@
         <button type="button" role="tab" data-tab="audit">直瞄审计</button>
       </div>
       <div class="rp-catbar" id="rpCatBar" role="group" aria-label="兵种筛选">
-        <button type="button" data-cat="all" class="on">全部兵种</button>
-        <button type="button" data-cat="ground">地面</button>
-        <button type="button" data-cat="heli">直升机</button>
-        <button type="button" data-cat="plane">飞机</button>
+        <button type="button" data-cat="all" class="on">全部</button>
+        <button type="button" data-cat="Recon">侦查</button>
+        <button type="button" data-cat="Infantry">步兵</button>
+        <button type="button" data-cat="Combat">装甲</button>
+        <button type="button" data-cat="Support">支援</button>
+        <button type="button" data-cat="Helicopters">直升机</button>
+        <button type="button" data-cat="Air">固定翼</button>
       </div>
       <div id="rpBody"></div>
     </aside>
@@ -333,11 +336,12 @@
         <button type="button" class="icon pop-close" data-close="hintPanel" aria-label="关闭">×</button>
       </div>
       <div class="hint-grid">
+        <kbd>W A S D</kbd><span>移动地图（按住 Shift 加速）</span>
         <kbd>滚轮</kbd><span>缩放镜头</span>
-        <kbd>空格 / 右键</kbd><span>平移（3D 下右键旋转）</span>
+        <kbd>空格 / 右键</kbd><span>拖动平移（3D 下右键旋转）</span>
         <kbd>T / F</kbd><span>切换 2D/3D · 适配全图</span>
-        <kbd>U / S / G / B / D</kbd><span>单位 · 烟幕 · 补给 · 拆楼 · 测距通视</span>
-        <kbd>A / P / C / R / M</kbd><span>箭头 · 画笔 · 区域 · 射程圈 · 标记</span>
+        <kbd>U / K / G / B / L</kbd><span>单位 · 烟幕 · 补给 · 拆楼 · 测距通视</span>
+        <kbd>Q / P / C / R / M / E</kbd><span>箭头 · 画笔 · 区域 · 射程圈 · 标记 · 橡皮</span>
         <kbd>1 – 5</kbd><span>切换红蓝阵营色</span>
         <kbd>Z / X / Del</kbd><span>选中单位转向 / 删除</span>
         <kbd>Esc / 短按右键</kbd><span>取消当前操作</span>

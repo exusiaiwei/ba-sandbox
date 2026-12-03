@@ -3,7 +3,7 @@
 import { FOREST_HEIGHT, MIN_DETECT_DIST, type HeightField, type LosResult, type SmokePuff } from "./heightfield";
 import type { Cap, MapEntry } from "./maps";
 import type { Scenery } from "./scenery";
-import { unitDef, type UnitDef } from "./units";
+import { SPEC_SHORT, unitDef, type UnitDef } from "./units";
 import { ZipReader } from "./zip";
 
 export interface ReplayHeader {
@@ -23,21 +23,8 @@ export interface ReplayHeader {
 export const ALPHA_PALETTE = ["#3b82f6", "#22d3ee", "#818cf8", "#34d399", "#38bdf8", "#a78bfa", "#2dd4bf"] as const;
 export const BRAVO_PALETTE = ["#ef4444", "#fb923c", "#f472b6", "#facc15", "#e879f9", "#fb7185", "#f59e0b"] as const;
 
-/** 游戏内全部可玩专精 ID → 简洁中文简称（来源：database.json Specializations / Unknown11） */
-export const SPEC_ZH: Record<number, string> = {
-  3: "陆战",
-  4: "装甲",
-  5: "空降",
-  6: "斯崔克",
-  7: "VDV",
-  8: "近卫坦",
-  9: "摩步",
-  10: "岸防",
-  12: "防卫军",
-  13: "特战",
-  15: "机步",
-  16: "波罗的海",
-};
+/** 游戏内全部可玩专精 ID → 规范中文简写（统一复用 units.ts 的 SPEC_SHORT） */
+export const SPEC_ZH: Record<number, string> = SPEC_SHORT;
 
 /** 全部间接火力烟幕弹药 ID（迫击炮 / 榴弹炮 / 火箭炮烟幕弹，来源：database.json Ammunitions GenerateSmoke=true） */
 const ARTY_SMOKE_AMMO: Record<number, { r: number; durMs: number; speed: number }> = {

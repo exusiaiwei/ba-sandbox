@@ -153,6 +153,8 @@ export class View {
   private panLeft = true;
   private camGoal: CamState | null = null;
   private userMoveHooks: (() => void)[] = [];
+  private panKeys = new Set<string>();
+  private panShift = false;
 
   constructor(readonly el: HTMLElement) {
     this.renderer = new THREE.WebGLRenderer({ antialias: true });
@@ -174,6 +176,7 @@ export class View {
     this.ortho.up.set(0, 0, -1);
     this.scene.add(this.overlay);
     this.makeControls();
+    this.bindWasdPan();
     new ResizeObserver(() => this.resize()).observe(el);
     this.resize();
     let lastT = performance.now();
@@ -181,6 +184,7 @@ export class View {
       requestAnimationFrame(loop);
       const now = performance.now(), dt = Math.min(now - lastT, 1000);
       lastT = now;
+      if (this.panKeys.size && this.hf) this.stepWasdPan(dt);
       // 按时间插值：约 0.3 秒到位，帧率低时也不会拖很久
       if (this.camGoal) this.stepCam(1 - Math.exp(-dt / 100));
       if (!this.dirty) return;
@@ -598,6 +602,95 @@ export class View {
     if (this.mode === "2d") return (this.ortho.top - this.ortho.bottom) / this.ortho.zoom / h;
     const d = this.persp.position.distanceTo(this.controls.target);
     return (2 * d * Math.tan(THREE.MathUtils.degToRad(this.persp.fov / 2))) / h;
+  }
+
+  /** WASD 平滑移动地图（2D 按正北/东西，3D 按当前画面水平朝向，按住 Shift 加速；输入框与组合键自动放行） */
+  private bindWasdPan() {
+    const WASD = new Set(["KeyW", "KeyA", "KeyS", "KeyD"]);
+    const clear = () => {
+      this.panKeys.clear();
+      this.panShift = false;
+    };
+    addEventListener("keydown", (e) => {
+      if (e.key === "Shift") {
+        this.panShift = true;
+        return;
+      }
+      if (!WASD.has(e.code)) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const tgt = e.target as HTMLElement | null;
+      if (tgt?.closest?.("input, select, textarea, [contenteditable]")) return;
+      e.preventDefault();
+      this.panShift = e.shiftKey;
+      const first = this.panKeys.size === 0;
+      this.panKeys.add(e.code);
+      if (first) {
+        this.camGoal = null;
+        for (const f of this.userMoveHooks) f();
+      }
+    });
+    addEventListener("keyup", (e) => {
+      if (e.key === "Shift") this.panShift = false;
+      this.panKeys.delete(e.code);
+    });
+    addEventListener("blur", clear);
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) clear();
+    });
+    addEventListener("focusin", (e) => {
+      const tgt = e.target as HTMLElement | null;
+      if (tgt?.closest?.("input, select, textarea, [contenteditable]")) clear();
+    });
+  }
+
+  private stepWasdPan(dtMs: number) {
+    const hf = this.hf;
+    if (!hf) return;
+    const rx = (this.panKeys.has("KeyD") ? 1 : 0) - (this.panKeys.has("KeyA") ? 1 : 0);
+    const uy = (this.panKeys.has("KeyW") ? 1 : 0) - (this.panKeys.has("KeyS") ? 1 : 0);
+    if (rx === 0 && uy === 0) return;
+    const len = Math.hypot(rx, uy);
+    const pxPerSec = this.panShift ? 1560 : 720;
+    const distM = pxPerSec * (Math.min(dtMs, 64) / 1000) * this.metersPerPixel();
+    const rightM = (rx / len) * distM;
+    const fwdM = (uy / len) * distM;
+    const t = this.controls.target;
+    const minX = -hf.W * 0.25, maxX = hf.W * 1.25;
+    const minZ = -hf.H * 0.25, maxZ = hf.H * 1.25;
+
+    if (this.mode === "2d") {
+      const nx = THREE.MathUtils.clamp(t.x + rightM, minX, maxX);
+      const nz = THREE.MathUtils.clamp(t.z - fwdM, minZ, maxZ);
+      t.set(nx, 0, nz);
+      this.ortho.position.set(nx, 50000, nz);
+      this.ortho.lookAt(nx, 0, nz);
+    } else {
+      let fx = t.x - this.persp.position.x;
+      let fz = t.z - this.persp.position.z;
+      const fl = Math.hypot(fx, fz);
+      if (fl > 1e-4) {
+        fx /= fl;
+        fz /= fl;
+      } else {
+        fx = 0;
+        fz = -1;
+      }
+      // 水平右向量 = forward × (0, 1, 0) = (-fz, 0, fx)
+      const dx = -fz * rightM + fx * fwdM;
+      const dz = fx * rightM + fz * fwdM;
+      const nx = THREE.MathUtils.clamp(t.x + dx, minX, maxX);
+      const nz = THREE.MathUtils.clamp(t.z + dz, minZ, maxZ);
+      const adx = nx - t.x;
+      const adz = nz - t.z;
+      const gy = hf.ground(THREE.MathUtils.clamp(nx, 0, hf.W), THREE.MathUtils.clamp(nz, 0, hf.H)) * this.exag;
+      const ady = (gy - t.y) * 0.25;
+      t.set(nx, t.y + ady, nz);
+      this.persp.position.x += adx;
+      this.persp.position.y += ady;
+      this.persp.position.z += adz;
+    }
+    this.controls.update();
+    this.requestRender();
   }
 
   /** 3D 下把北向朝上并转回俯视角 */
