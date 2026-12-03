@@ -182,6 +182,38 @@ export function hasCustomMods(u: UnitDef, mods?: Record<number, number>): boolea
   });
 }
 
+/** 将回放里记录的原始 Option.Id 列表（来自 Details.UnitInfos.Options 或 0xd2 cdata）映射成 mods 覆盖表 */
+export function optionIdsToMods(u: UnitDef, optionIds?: readonly number[]): Record<number, number> | undefined {
+  if (!u.mods?.length || !optionIds?.length) return undefined;
+  const set = new Set(optionIds);
+  let out: Record<number, number> | undefined;
+  for (const m of u.mods) {
+    for (const o of m.opts) {
+      if (set.has(o.id)) {
+        if (o.id !== m.def) {
+          if (!out) out = {};
+          out[m.id] = o.id;
+        }
+        break;
+      }
+    }
+  }
+  return out;
+}
+
+/** 提取单位当前已选的非默认改装摘要（用于回放单位卡和出勤明细展示） */
+export function unitModSummary(u: UnitDef, mods?: Record<number, number>): { slot: string; name: string }[] {
+  if (!u.mods?.length || !mods) return [];
+  const res: { slot: string; name: string }[] = [];
+  for (const m of u.mods) {
+    const sel = mods[m.id];
+    if (sel === undefined || sel === m.def) continue;
+    const o = m.opts.find((x) => x.id === sel);
+    if (o) res.push({ slot: m.slot, name: o.n });
+  }
+  return res;
+}
+
 function dedupWeapons(ws: Weapon[]): Weapon[] {
   const out: Weapon[] = [];
   const seen = new Map<string, number>();

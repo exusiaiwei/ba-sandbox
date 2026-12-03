@@ -1,12 +1,14 @@
 // 回放播放器视图层：60fps 3D 单位/弹道/烟幕/补给渲染、同队玩家分色、对象池军标、房间同步回放与战报/击杀/审计抽屉。
 import * as THREE from "three";
 import type * as Y from "yjs";
-import { SMOKE_HEIGHT, type SmokePuff } from "./heightfield";
+import { MIN_DETECT_DIST, SMOKE_HEIGHT, type SmokePuff } from "./heightfield";
 import { unitIcon } from "./icons";
 import type { MapEntry } from "./maps";
 import { DEFAULT_SUPPLY_R, formatDist, VIEWSHED_PRESETS, type Overlay, type ViewshedPreset } from "./overlay";
 import {
   computeLiveKD,
+  computeSorties,
+  computeTeamSpotted,
   matchReplayMap,
   parseReplayStream,
   peekReplayZip,
@@ -15,16 +17,18 @@ import {
   sampleReplayFrame,
   sampleUnitAt,
   scanReplayAnomalies,
+  trackUnitDef,
   type ParsedReplay,
   type ReplayAnomaly,
   type ReplayFrame,
+  type ReplayUnitTrack,
   type SampledUnit,
 } from "./replay";
 import type { Scenery } from "./scenery";
 import { smokeCloudTexture, smokeRingTexture } from "./smoke-tex";
 import type { Store } from "./store";
 import { UI_ICONS } from "./ui-icons";
-import { CAT_ZH, NATION_ZH, unitDef, type UnitDef } from "./units";
+import { CAT_ORDER, CAT_ZH, NATION_ZH, unitDef, unitModSummary, type UnitDef } from "./units";
 import type { View } from "./view";
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -95,6 +99,14 @@ export class ReplayPlayer {
   private linePos = new Float32Array(MAX_LINES * 6);
   private lineCol = new Float32Array(MAX_LINES * 6);
   private lineObj: THREE.LineSegments;
+  private fogMesh: THREE.Mesh | null = null;
+  private fogCanvas: HTMLCanvasElement;
+  private fogCtx: CanvasRenderingContext2D;
+  private fogOuterCanvas: HTMLCanvasElement;
+  private fogOuterCtx: CanvasRenderingContext2D;
+  private fogInnerCanvas: HTMLCanvasElement;
+  private fogInnerCtx: CanvasRenderingContext2D;
+  private fogTex: THREE.CanvasTexture;
   private labelPool = new Map<number, HTMLElement>();
   private supplyPool = new Map<number, HTMLElement>();
   private labelRoot: HTMLElement;
@@ -112,8 +124,15 @@ export class ReplayPlayer {
   private showSupplies = true;
   private showUnitNames = true;
   private catFilter: "all" | UnitDef["cat"] = "all";
+  private killCatRole: "any" | "killer" | "victim" = "any";
+  private teamView: "all" | 0 | 1 = "all";
+  private showTeamFog = true;
+  private hideUnspotted = true;
+  private spottedUnits = new Set<number>();
+  private spottedSupplies = new Set<number>();
+  private lastFogSync = 0;
   private drawerOpen = true;
-  private activeTab: "overview" | "kills" | "audit" = "overview";
+  private activeTab: "overview" | "kills" | "sorties" | "audit" = "overview";
   private kdScope: "live" | "full" = "live";
   private killHighOnly = false;
   private killFollowPlayer = true;
@@ -247,6 +266,26 @@ export class ReplayPlayer {
     this.lineObj.renderOrder = 9;
     this.group.add(this.lineObj);
 
+    // 6. 阵营固定视角战争迷雾离屏画布（512×384，双掩码合成避免多单位叠透伪影）
+    const makeCanvas = () => {
+      const c = document.createElement("canvas");
+      c.width = 512;
+      c.height = 384;
+      return { c, ctx: c.getContext("2d")! };
+    };
+    const f0 = makeCanvas();
+    const f1 = makeCanvas();
+    const f2 = makeCanvas();
+    this.fogCanvas = f0.c;
+    this.fogCtx = f0.ctx;
+    this.fogOuterCanvas = f1.c;
+    this.fogOuterCtx = f1.ctx;
+    this.fogInnerCanvas = f2.c;
+    this.fogInnerCtx = f2.ctx;
+    this.fogTex = new THREE.CanvasTexture(this.fogCanvas);
+    this.fogTex.minFilter = THREE.LinearFilter;
+    this.fogTex.magFilter = THREE.LinearFilter;
+
     this.labelRoot = $("replayLabels");
     this.bindUI();
     this.attachRoomSync();
@@ -300,10 +339,212 @@ export class ReplayPlayer {
     if (next !== this.speed) this.setSpeed(next);
   }
 
-  private matchesCat(unitId: number): boolean {
+  private matchesCat(track: ReplayUnitTrack): boolean {
     if (this.catFilter === "all") return true;
-    const def = unitDef(unitId);
+    const def = trackUnitDef(track);
     return def?.cat === this.catFilter;
+  }
+
+  private enemyVis(netId: number, team: 0 | 1): "show" | "ghost" | "hide" {
+    if (this.teamView === "all" || team === this.teamView) return "show";
+    if (this.spottedUnits.has(netId)) return "show";
+    return this.hideUnspotted ? "hide" : "ghost";
+  }
+
+  private enemySupplyVis(netId: number, team: 0 | 1): "show" | "ghost" | "hide" {
+    if (this.teamView === "all" || team === this.teamView) return "show";
+    if (this.spottedSupplies.has(netId)) return "show";
+    return this.hideUnspotted ? "hide" : "ghost";
+  }
+
+  private buildFogMesh() {
+    if (this.fogMesh) {
+      this.group.remove(this.fogMesh);
+      this.fogMesh.geometry.dispose();
+      (this.fogMesh.material as THREE.Material).dispose();
+      this.fogMesh = null;
+    }
+    const hf = this.view.hf;
+    if (!hf) return;
+    const verts = hf.buildMesh(160);
+    const nw = hf.meshW, nh = hf.meshH;
+    const pos = new Float32Array(nw * nh * 3);
+    const uv = new Float32Array(nw * nh * 2);
+    const sx = hf.W / (nw - 1), sy = hf.H / (nh - 1);
+    for (let j = 0, k = 0; j < nh; j++) {
+      const v = 1 - j / (nh - 1);
+      for (let i = 0; i < nw; i++, k++) {
+        pos[k * 3] = i * sx;
+        pos[k * 3 + 1] = verts[k] + 2.4;
+        pos[k * 3 + 2] = j * sy;
+        uv[k * 2] = i / (nw - 1);
+        uv[k * 2 + 1] = v;
+      }
+    }
+    const idx = new Uint32Array((nw - 1) * (nh - 1) * 6);
+    for (let j = 0, k = 0; j < nh - 1; j++) {
+      for (let i = 0; i < nw - 1; i++) {
+        const a = j * nw + i, b = a + 1, c = a + nw, d = c + 1;
+        idx.set([a, c, b, b, c, d], k);
+        k += 6;
+      }
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+    geo.setAttribute("uv", new THREE.BufferAttribute(uv, 2));
+    geo.setIndex(new THREE.BufferAttribute(idx, 1));
+    const mat = new THREE.MeshBasicMaterial({
+      map: this.fogTex,
+      transparent: true,
+      depthWrite: false,
+      depthTest: this.view.mode === "3d",
+      side: THREE.DoubleSide,
+    });
+    this.fogMesh = new THREE.Mesh(geo, mat);
+    this.fogMesh.scale.y = this.view.exag;
+    this.fogMesh.renderOrder = 3;
+    this.fogMesh.visible = false;
+    this.group.add(this.fogMesh);
+  }
+
+  private syncTeamVision(force = false) {
+    const hf = this.view.hf;
+    if (!this.replay || !this.frame || !hf || this.teamView === "all") {
+      this.spottedUnits.clear();
+      this.spottedSupplies.clear();
+      if (this.fogMesh) this.fogMesh.visible = false;
+      return;
+    }
+    const now = performance.now();
+    if (!force && now - this.lastFogSync < 240) return;
+    this.lastFogSync = now;
+
+    // 1. 精确 3D 判定敌方在场单位与补给是否已被所选阵营发现
+    const sp = computeTeamSpotted(this.frame, this.teamView, hf, this.scenery);
+    this.spottedUnits = sp.spottedUnits;
+    this.spottedSupplies = sp.spottedSupplies;
+
+    // 2. 若开启阵营迷雾，用离屏双画布渲染全队联合 3D 视域（含地形/建筑/林地/烟幕遮挡）
+    if (!this.showTeamFog || !this.fogMesh) {
+      if (this.fogMesh) this.fogMesh.visible = false;
+      return;
+    }
+
+    const cw = this.fogCanvas.width;
+    const ch = this.fogCanvas.height;
+    const sx = cw / hf.W;
+    const sy = ch / hf.H;
+    const oCtx = this.fogOuterCtx;
+    const iCtx = this.fogInnerCtx;
+    oCtx.clearRect(0, 0, cw, ch);
+    iCtx.clearRect(0, 0, cw, ch);
+    oCtx.fillStyle = "#fff";
+    iCtx.fillStyle = "#fff";
+
+    const rays = 96;
+    const dA = (Math.PI * 2) / rays;
+    const halfA = dA * 0.56;
+    const cos0 = new Float32Array(rays);
+    const sin0 = new Float32Array(rays);
+    const cos1 = new Float32Array(rays);
+    const sin1 = new Float32Array(rays);
+    for (let i = 0; i < rays; i++) {
+      const a = i * dA;
+      cos0[i] = Math.cos(a - halfA);
+      sin0[i] = Math.sin(a - halfA);
+      cos1[i] = Math.cos(a + halfA);
+      sin1[i] = Math.sin(a + halfA);
+    }
+
+    oCtx.beginPath();
+    iCtx.beginPath();
+    for (const u of this.frame.units) {
+      if (u.track.team !== this.teamView || u.inTransport) continue;
+      if (!hf.inside(u.x, u.y)) continue;
+      const def = trackUnitDef(u.track);
+      if (!def || def.vision[0] <= 0) continue;
+      const { eye, inBuilding } = this.resolveUnitEye(u);
+      const vs = hf.viewshed([u.x, u.y], eye, def.vision[0], {
+        rays,
+        targetH: 2,
+        inBuilding,
+        outerMul: 1,
+        innerMul: 3,
+        ringStep: 18,
+        sampleStep: 6,
+      });
+      const cx = u.x * sx;
+      const cy = u.y * sy;
+      const baseR = Math.max(MIN_DETECT_DIST, vs.ringStep);
+      oCtx.moveTo(cx + baseR * sx, cy);
+      oCtx.ellipse(cx, cy, baseR * sx, baseR * sy, 0, 0, Math.PI * 2);
+      iCtx.moveTo(cx + baseR * sx, cy);
+      iCtx.ellipse(cx, cy, baseR * sx, baseR * sy, 0, 0, Math.PI * 2);
+
+      const rings = vs.rings;
+      const stride = rings + 1;
+      const step = vs.ringStep;
+      const vis = vs.vis;
+      for (let i = 0; i < rays; i++) {
+        const base = i * stride;
+        const c0 = cos0[i], s0 = sin0[i], c1 = cos1[i], s1 = sin1[i];
+        // 外圈可见段（vis >= 1）
+        let k = 1;
+        while (k <= rings) {
+          if (vis[base + k] < 1) { k++; continue; }
+          const k0 = k;
+          while (k <= rings && vis[base + k] >= 1) k++;
+          const r0 = (k0 - 1) * step;
+          const r1 = (k - 1) * step;
+          oCtx.moveTo(cx + c0 * r0 * sx, cy + s0 * r0 * sy);
+          oCtx.lineTo(cx + c0 * r1 * sx, cy + s0 * r1 * sy);
+          oCtx.lineTo(cx + c1 * r1 * sx, cy + s1 * r1 * sy);
+          oCtx.lineTo(cx + c1 * r0 * sx, cy + s1 * r0 * sy);
+          oCtx.closePath();
+        }
+        // 内圈高确定性可见段（vis === 2）
+        k = 1;
+        while (k <= rings) {
+          if (vis[base + k] < 2) { k++; continue; }
+          const k0 = k;
+          while (k <= rings && vis[base + k] >= 2) k++;
+          const r0 = (k0 - 1) * step;
+          const r1 = (k - 1) * step;
+          iCtx.moveTo(cx + c0 * r0 * sx, cy + s0 * r0 * sy);
+          iCtx.lineTo(cx + c0 * r1 * sx, cy + s0 * r1 * sy);
+          iCtx.lineTo(cx + c1 * r1 * sx, cy + s1 * r1 * sy);
+          iCtx.lineTo(cx + c1 * r0 * sx, cy + s1 * r0 * sy);
+          iCtx.closePath();
+        }
+      }
+    }
+    oCtx.fill();
+    iCtx.fill();
+
+    // 合成最终战争迷雾纹理（未照亮区深暗 0.68，外圈载具视野 74% 清除，内圈高确定性视野 100% 清透）
+    const ctx = this.fogCtx;
+    ctx.globalCompositeOperation = "source-over";
+    ctx.globalAlpha = 1;
+    ctx.clearRect(0, 0, cw, ch);
+    ctx.fillStyle = "rgba(6, 9, 13, 0.68)";
+    ctx.fillRect(0, 0, cw, ch);
+    ctx.globalCompositeOperation = "destination-out";
+    ctx.globalAlpha = 0.74;
+    ctx.drawImage(this.fogOuterCanvas, 0, 0);
+    ctx.globalAlpha = 1;
+    ctx.drawImage(this.fogInnerCanvas, 0, 0);
+    ctx.globalCompositeOperation = "source-over";
+
+    this.fogTex.needsUpdate = true;
+    this.fogMesh.visible = true;
+  }
+
+  private syncPovBtns() {
+    const val = String(this.teamView);
+    for (const b of $("rpPovBar").querySelectorAll<HTMLButtonElement>("button[data-pov]")) {
+      b.classList.toggle("on", b.dataset.pov === val);
+    }
+    $("rpFowBar").hidden = this.teamView === "all";
   }
 
   /** 收起/展开左侧战报抽屉（例如打开单位库时临时让位） */
@@ -325,7 +566,11 @@ export class ReplayPlayer {
   /** 地形高差夸张或视角变更后刷新回放 3D 对象高度 */
   refresh3D() {
     if (!this.replay || !this.frame) return;
-    this.sync3D();
+    if (this.fogMesh) {
+      this.fogMesh.scale.y = this.view.exag;
+      (this.fogMesh.material as THREE.MeshBasicMaterial).depthTest = this.view.mode === "3d";
+    }
+    this.sync3D(true);
     this.placeLabels();
     this.view.requestRender();
   }
@@ -529,6 +774,13 @@ export class ReplayPlayer {
     this.selectedNetId = null;
     this.followSelected = false;
     this.catFilter = "all";
+    this.killCatRole = "any";
+    this.teamView = "all";
+    this.showTeamFog = true;
+    this.hideUnspotted = true;
+    this.spottedUnits.clear();
+    this.spottedSupplies.clear();
+    this.lastFogSync = 0;
     this.activeTab = "overview";
     this.kdScope = "live";
     this.killHighOnly = false;
@@ -537,6 +789,9 @@ export class ReplayPlayer {
     this.lastSelSync = 0;
     this.lastRubbleCount = -1;
     this.drawerOpen = true;
+    $<HTMLInputElement>("rpFowMesh").checked = true;
+    $<HTMLInputElement>("rpFowHide").checked = true;
+    this.buildFogMesh();
 
     // 预解析 0x00 0x54 建筑摧毁事件对应的真实 3D 建筑索引（去重避免同次轰炸重复命中同一栋楼）
     const usedBld = new Set<number>();
@@ -566,6 +821,7 @@ export class ReplayPlayer {
     $("rpDur").textContent = fmtTime(parsed.header.durationMs);
     this.renderPhaseTicks();
     this.syncLifeBar();
+    this.syncPovBtns();
     this.syncCatBtns();
     this.syncSpeedBtns();
     this.syncPlayBtn();
@@ -628,6 +884,11 @@ export class ReplayPlayer {
     this.selectedNetId = null;
     this.followSelected = false;
     this.filterPlayerId = null;
+    this.teamView = "all";
+    this.spottedUnits.clear();
+    this.spottedSupplies.clear();
+    if (this.fogMesh) this.fogMesh.visible = false;
+    $("rpFowBar").hidden = true;
     this.loadedFileId = "";
     this.loadedFileName = "";
     this.playing = false;
@@ -686,7 +947,7 @@ export class ReplayPlayer {
     if (!this.replay) return;
     this.tMs = Math.max(0, Math.min(this.replay.header.durationMs, tMs));
     this.frame = sampleReplayFrame(this.replay, this.tMs);
-    this.sync3D();
+    this.sync3D(true);
     this.syncTimelineUI(true, true);
     if (updateOverlay || !this.playing) {
       this.syncSelectionOverlay(false);
@@ -759,7 +1020,7 @@ export class ReplayPlayer {
 
   // ---------- 3D 渲染与标签更新 ----------
 
-  private sync3D() {
+  private sync3D(forceFog = false) {
     const f = this.frame;
     const r = this.replay;
     const hf = this.view.hf;
@@ -775,9 +1036,11 @@ export class ReplayPlayer {
       if (b.t > f.tMs) break;
       bCount++;
     }
+    let envChanged = false;
     if (bCount !== this.lastRubbleCount) {
       this.lastRubbleCount = bCount;
       this.host.onRubbleChanged();
+      envChanged = true;
     }
 
     // 1. 活跃烟幕同步到 3D（统一柔和羽化云团 + 清晰虚线边界环）与 HeightField
@@ -832,7 +1095,11 @@ export class ReplayPlayer {
     if (smSig !== this.lastSmokeSig) {
       this.lastSmokeSig = smSig;
       this.host.onSmokesChanged();
+      envChanged = true;
     }
+
+    // 1.5 固定阵营视角：在最新烟幕与拆楼同步到 HeightField 后更新全队联合 3D 视野与敌军发现状态
+    this.syncTeamVision(forceFog || envChanged);
 
     // 2. 活跃补给堆（50 m 补给半径圈 + 半透明底盘，按玩家分色）
     let supIdx = 0;
@@ -840,6 +1107,7 @@ export class ReplayPlayer {
       for (const sp of f.supplies) {
         if (supIdx >= MAX_SUPPLIES) break;
         const s = sp.supply;
+        if (this.enemySupplyVis(s.netId, s.team) === "hide") continue;
         if (this.filterPlayerId !== null && s.clientId !== this.filterPlayerId) continue;
         if (!hf.inside(s.x, s.y)) continue;
         const g = hf.meshHeight(s.x, s.y) * e;
@@ -882,7 +1150,8 @@ export class ReplayPlayer {
 
     for (const u of f.units) {
       if (u.inTransport) continue;
-      if (!this.matchesCat(u.track.unitId)) continue;
+      if (!this.matchesCat(u.track)) continue;
+      if (this.enemyVis(u.track.netId, u.track.team) === "hide") continue;
       if (this.filterPlayerId !== null && u.track.clientId !== this.filterPlayerId) continue;
       if (!hf.inside(u.x, u.y)) continue;
       const pHex = playerColor(r, u.track.clientId, u.track.team);
@@ -913,6 +1182,7 @@ export class ReplayPlayer {
     if (this.showTracers) {
       for (const sh of f.shots) {
         if (!hf.inside(sh.ax, sh.ay) || !hf.inside(sh.bx, sh.by)) continue;
+        if (this.enemyVis(sh.shot.shooterNetId, sh.team) === "hide") continue;
         const shooter = r.unitByNetId.get(sh.shot.shooterNetId);
         const fade = Math.max(0.2, 1 - sh.ageMs / 1400);
         const ga = hf.meshHeight(sh.ax, sh.ay) * e + Math.max(3, sh.ae - hf.ground(sh.ax, sh.ay));
@@ -961,7 +1231,9 @@ export class ReplayPlayer {
 
     for (const u of this.frame.units) {
       if (u.inTransport) continue;
-      if (!this.matchesCat(u.track.unitId)) continue;
+      if (!this.matchesCat(u.track)) continue;
+      const visState = this.enemyVis(u.track.netId, u.track.team);
+      if (visState === "hide") continue;
       const nid = u.track.netId;
       const alt = Math.max(0, u.elev - hf.ground(u.x, u.y));
       const p = this.view.project(u.x, u.y, alt > 6 ? alt / this.view.exag + 6 : 6);
@@ -971,7 +1243,7 @@ export class ReplayPlayer {
       visibleUnits.add(nid);
       let el = this.labelPool.get(nid);
       if (!el) {
-        const def = unitDef(u.track.unitId);
+        const def = trackUnitDef(u.track);
         const colKey = TEAM_COLOR_KEY[u.track.team];
         const pHex = playerColor(r, u.track.clientId, u.track.team);
         const pl = r.players.get(u.track.clientId);
@@ -991,6 +1263,7 @@ export class ReplayPlayer {
       el.classList.toggle("sel", sel);
       el.classList.toggle("fire", u.firing);
       el.classList.toggle("dim", dimmed);
+      el.classList.toggle("unspotted", visState === "ghost");
       el.classList.toggle("compact", !sel && (!this.showUnitNames || (compact && !u.firing)));
     }
 
@@ -1003,6 +1276,8 @@ export class ReplayPlayer {
     if (this.showSupplies) {
       for (const sp of this.frame.supplies) {
         const s = sp.supply;
+        const supVis = this.enemySupplyVis(s.netId, s.team);
+        if (supVis === "hide") continue;
         const p = this.view.project(s.x, s.y, 4);
         const on = p.visible && p.x > -40 && p.y > -40 && p.x < w + 40 && p.y < h + 40;
         if (!on) continue;
@@ -1022,6 +1297,7 @@ export class ReplayPlayer {
         el.style.display = "";
         el.style.transform = `translate(${p.x.toFixed(1)}px, ${p.y.toFixed(1)}px)`;
         el.classList.toggle("dim", dimmed);
+        el.classList.toggle("unspotted", supVis === "ghost");
         const txt = fmtPts(sp.points);
         const sv = el.querySelector(".sv");
         if (sv && sv.textContent !== txt) sv.textContent = txt;
@@ -1052,7 +1328,7 @@ export class ReplayPlayer {
 
   private resolveUnitEye(u: SampledUnit): { eye: number; inBuilding: boolean; bldNote: string } {
     const hf = this.view.hf;
-    const def = unitDef(u.track.unitId);
+    const def = trackUnitDef(u.track);
     const base = def?.type === "Helicopter" ? 40 : Math.max(1.8, def?.h ?? 2);
     if (!hf) return { eye: base, inBuilding: false, bldNote: "" };
     const alt = Math.max(0, u.elev - hf.ground(u.x, u.y));
@@ -1074,9 +1350,9 @@ export class ReplayPlayer {
   private syncSelectionOverlay(fast = false) {
     if (!this.replay || this.selectedNetId === null) return;
     const track = this.replay.unitByNetId.get(this.selectedNetId);
-    const def = track && unitDef(track.unitId);
+    const def = trackUnitDef(track);
     const sample = track && sampleUnitAt(track, this.tMs);
-    if (!track || !def || !sample || sample.inTransport) {
+    if (!track || !def || !sample || sample.inTransport || this.enemyVis(track.netId, track.team) === "hide") {
       this.overlay.clearSelection();
       return;
     }
@@ -1116,8 +1392,9 @@ export class ReplayPlayer {
       return;
     }
     const track = this.replay.unitByNetId.get(this.selectedNetId);
-    const def = track && unitDef(track.unitId);
-    if (!track || !def) {
+    const baseDef = track && unitDef(track.unitId);
+    const def = trackUnitDef(track);
+    if (!track || !def || !baseDef) {
       card.hidden = true;
       return;
     }
@@ -1135,6 +1412,22 @@ export class ReplayPlayer {
       : track.deathReason === 1
         ? `撤离/退还 @ ${fmtTime(track.despawnMs)}`
         : "存活至终局";
+    const modSum = unitModSummary(baseDef, track.mods);
+    const modsHtml = modSum.length
+      ? `<div class="rc-mods"><div class="rc-mods-h">实际改装配置</div><div class="rc-mods-list">${modSum.map((x) => `<span class="rc-mod-chip"><small>${esc(x.slot)}</small>${esc(x.name)}</span>`).join("")}</div></div>`
+      : "";
+    const hpVal = track.maxHp ? Math.round(track.maxHp) : def.arm?.[0];
+    const hasArmor = Boolean(def.arm && (def.arm[1] > 0 || def.arm[2] > 0));
+    const armHtml = hasArmor || def.ab?.length
+      ? `<div class="uc-armor">${hasArmor ? `<span class="arm-v">正面 动<b>${def.arm![1]}</b> / 破<b>${def.arm![2]}</b></span>` : ""}${def.ab?.length ? `<span class="uc-abs">${def.ab.map((t) => `<i class="uc-ab">${esc(t)}</i>`).join("")}</span>` : ""}</div>`
+      : "";
+    const weaponsHtml = def.weapons.length
+      ? `<table>${def.weapons.map((w) => {
+          const air = Math.max(w.r[1], w.r[2]);
+          return `<tr><td>${esc(w.n)}<br><span class="sub">${esc(w.a ?? "")}${w.g ? " · 制导" : ""}${w.at ? " · 攻顶" : ""}${w.pen ? ` · 穿深 ${w.pen}` : ""}</span></td>
+            <td class="r">${w.r[0] ? `对地 ${km(w.r[0])}` : ""}${air ? `<br>对空 ${km(air)}` : ""}${w.min ? `<br>最小 ${km(w.min)}` : ""}</td></tr>`;
+        }).join("")}</table>`
+      : "";
 
     card.hidden = false;
     card.innerHTML = `<div class="uc-head">
@@ -1149,9 +1442,12 @@ export class ReplayPlayer {
       <div class="uc-stats">
         <div class="uc-stat"><span>基础隐蔽</span><b>${def.stealth}</b><small>林/楼 ×2</small></div>
         <div class="uc-stat"><span>对地视野</span><b>${km(def.vision[0])}</b><small>低 ${km(def.vision[1])}</small></div>
-        <div class="uc-stat"><span>生命值</span><b>${track.maxHp ? Math.round(track.maxHp) : "—"}</b><small>Net #${track.netId}</small></div>
+        <div class="uc-stat"><span>生命值</span><b>${hpVal ?? "—"}</b><small>Net #${track.netId}</small></div>
       </div>
+      ${armHtml}
       <div class="uc-eye" id="rcEyeBox"></div>
+      ${modsHtml}
+      ${weaponsHtml}
       <div class="opts">
         <label class="chk"><input type="checkbox" data-opt="rings" ${this.inspectOpts.rings ? "checked" : ""}/>射程圈</label>
         <label class="chk"><input type="checkbox" data-opt="viewshed" ${this.inspectOpts.viewshed ? "checked" : ""}/>真实视野（含烟幕）</label>
@@ -1238,6 +1534,10 @@ export class ReplayPlayer {
         : "";
     $("rpScore").innerHTML = `<span class="vp-k">VP</span><span class="t0">${vp.alpha}</span><em>:</em><span class="t1">${vp.bravo}</span>${ptHtml}`;
     if (this.activeTab === "overview") this.updateLiveStatsUI(forceKd);
+    else if (this.activeTab === "sorties" && this.kdScope === "live" && (forceKd || performance.now() - this.lastKdSync > 700)) {
+      this.lastKdSync = performance.now();
+      this.renderDrawer();
+    }
   }
 
   private updateLiveStatsUI(force = false) {
@@ -1301,7 +1601,7 @@ export class ReplayPlayer {
         pill.className = `kd-pill ${pKd.cls}`;
       }
       const cnt = body.querySelector<HTMLElement>(`[data-kd-cnt="${pid}"]`);
-      if (cnt) cnt.textContent = `杀 ${st.kills} / 损 ${st.losses}`;
+      if (cnt) cnt.textContent = `出 ${st.spawned} · 杀 ${st.kills} / 损 ${st.losses}`;
       const pts = body.querySelector<HTMLElement>(`[data-kd-pts="${pid}"]`);
       if (pts) pts.textContent = `+${fmtPts(st.killPts)} / -${fmtPts(st.lossPts)}`;
       const ec = samplePlayerEcon(r, pid, this.tMs);
@@ -1384,9 +1684,10 @@ export class ReplayPlayer {
           ${r.capCount > 0 ? `<div class="rp-cap-strip" id="rpCapStrip"></div>` : ""}
         </div>
         ${this.filterPlayerId !== null ? `<button type="button" class="rp-clear-filter" id="rpClearFilter">已筛选单人视角 · 点击恢复全员</button>` : ""}
-        ${renderTeam("Alpha 蓝方", "t0", alphas)}
-        ${renderTeam("Bravo 红方", "t1", bravos)}
-        <div class="rp-tip">已排除返航退场（RTB），并同步还原炮击烟幕与实时拆楼。快捷键：Space 播/停 · ←/→ 跳 10s · [/] 变速。</div>`;
+        ${this.teamView === 1
+          ? `${renderTeam("Bravo 红方", "t1", bravos)}${renderTeam("Alpha 蓝方", "t0", alphas)}`
+          : `${renderTeam("Alpha 蓝方", "t0", alphas)}${renderTeam("Bravo 红方", "t1", bravos)}`}
+        <div class="rp-tip">已排除返航退场（RTB），并同步还原单位武器改型、炮击烟幕与实时拆楼。快捷键：Space 播/停 · ←/→ 跳 10s · [/] 变速。</div>`;
 
       this.updateLiveStatsUI(true);
 
@@ -1422,13 +1723,23 @@ export class ReplayPlayer {
       r.kills.forEach((k, idx) => {
         if (this.killHighOnly && k.victimCost < 200) return;
         if (this.filterPlayerId !== null && this.killFollowPlayer && k.killerClientId !== this.filterPlayerId && k.victimClientId !== this.filterPlayerId) return;
+        if (this.catFilter !== "all") {
+          const ku = r.unitByNetId.get(k.killerNetId);
+          const vu = r.unitByNetId.get(k.victimNetId);
+          const kMatch = trackUnitDef(ku)?.cat === this.catFilter;
+          const vMatch = trackUnitDef(vu)?.cat === this.catFilter;
+          if (this.killCatRole === "killer" && !kMatch) return;
+          if (this.killCatRole === "victim" && !vMatch) return;
+          if (this.killCatRole === "any" && !kMatch && !vMatch) return;
+        }
         filtered.push({ k, idx });
       });
+      const roleTxt = this.killCatRole === "any" ? "全部相关" : this.killCatRole === "killer" ? "作为击杀方" : "作为阵亡方";
       const rows = filtered.map(({ k, idx }) => {
         const ku = r.unitByNetId.get(k.killerNetId);
         const vu = r.unitByNetId.get(k.victimNetId);
-        const kd = ku && unitDef(ku.unitId);
-        const vd = vu && unitDef(vu.unitId);
+        const kd = trackUnitDef(ku);
+        const vd = trackUnitDef(vu);
         const kp = ku && r.players.get(ku.clientId);
         const vp = vu && r.players.get(vu.clientId);
         const kc = ku ? playerColor(r, ku.clientId, ku.team) : "#a3a198";
@@ -1445,12 +1756,17 @@ export class ReplayPlayer {
       body.innerHTML = `
         <div class="rp-kbar">
           <button type="button" class="rp-chip${this.killHighOnly ? " on" : ""}" id="rpKillHigh">高价值 ≥200点</button>
+          ${this.catFilter !== "all" ? `<button type="button" class="rp-chip on" id="rpKillCatRole" title="点击切换：全部相关 → 作为击杀方 → 作为阵亡方">${CAT_ZH[this.catFilter]}·${roleTxt}</button>` : ""}
           ${fPl ? `<button type="button" class="rp-chip${this.killFollowPlayer ? " on" : ""}" id="rpKillPl"><i class="pdot" style="background:${fPl.color}"></i>${esc(fPl.name)}</button>` : ""}
           <span class="rp-kcnt">${filtered.length}/${r.kills.length}</span>
         </div>
         <div class="rp-klist">${rows || `<div class="rp-empty">当前筛选条件下无击杀记录</div>`}</div>`;
       body.querySelector("#rpKillHigh")?.addEventListener("click", () => {
         this.killHighOnly = !this.killHighOnly;
+        this.renderDrawer();
+      });
+      body.querySelector("#rpKillCatRole")?.addEventListener("click", () => {
+        this.killCatRole = this.killCatRole === "any" ? "killer" : this.killCatRole === "killer" ? "victim" : "any";
         this.renderDrawer();
       });
       body.querySelector("#rpKillPl")?.addEventListener("click", () => {
@@ -1471,6 +1787,108 @@ export class ReplayPlayer {
       return;
     }
 
+    if (this.activeTab === "sorties") {
+      const isLive = this.kdScope === "live";
+      const scopeMs = isLive ? this.tMs : r.header.durationMs + 1000;
+      const sum = computeSorties(r, scopeMs, this.tMs, {
+        cat: this.catFilter,
+        playerId: this.filterPlayerId,
+        team: this.teamView,
+      });
+      const fPl = this.filterPlayerId !== null ? r.players.get(this.filterPlayerId) : null;
+      const totHtml = this.teamView === 0
+        ? `Alpha 蓝出勤 <b class="t0">${sum.totalAlpha}</b>`
+        : this.teamView === 1
+          ? `Bravo 红出勤 <b class="t1">${sum.totalBravo}</b>`
+          : `蓝 <b class="t0">${sum.totalAlpha}</b> / 红 <b class="t1">${sum.totalBravo}</b>`;
+      const catCells = CAT_ORDER.map((c) => {
+        const st = sum.byCat[c];
+        const val = this.teamView === 0
+          ? `<span class="t0">${st.alpha}</span>`
+          : this.teamView === 1
+            ? `<span class="t1">${st.bravo}</span>`
+            : `<span class="t0">${st.alpha}</span><em>/</em><span class="t1">${st.bravo}</span>`;
+        return `<button type="button" class="rp-catcell${this.catFilter === c ? " on" : ""}" data-sc="${c}">
+          <span>${CAT_ZH[c]}</span><b>${val}</b>
+        </button>`;
+      }).join("");
+      const rowsHtml = sum.rows.map((row, idx) => {
+        const base = unitDef(row.unitId);
+        const def = base ? trackUnitDef(r.unitByNetId.get(row.netIds[0])) ?? base : undefined;
+        const colKey = TEAM_COLOR_KEY[row.team];
+        const hex = row.team === 0 ? "#60a5fa" : "#f87171";
+        const kd = fmtKdRatio(row.killPts, row.lossPts);
+        return `<button type="button" class="rp-srow" data-sidx="${idx}">
+          <span class="ms">${def ? unitIcon(def, colKey, 16, hex) : "?"}</span>
+          <span class="sm">
+            <span class="stop">
+              <span class="snm" title="${esc(row.name)}">${esc(row.name)}</span>
+              <span class="scnt">×${row.count}</span>
+            </span>
+            <span class="sbot">
+              <span>${row.cost}点</span>
+              ${row.alive > 0 ? `<span class="salive">在场${row.alive}</span>` : ""}
+              <span>杀${row.kills}/损${row.losses}</span>
+              <span class="skd ${kd.cls}">${kd.text}</span>
+            </span>
+          </span>
+        </button>`;
+      }).join("");
+      body.innerHTML = `
+        <div class="rp-sbar">
+          <span class="rp-stot">${totHtml}${fPl ? ` · ${esc(fPl.name)}` : ""}</span>
+          <div class="rp-kd-seg" role="group" aria-label="统计区间">
+            <button type="button" class="${isLive ? "on" : ""}" data-scope="live">实时</button>
+            <button type="button" class="${!isLive ? "on" : ""}" data-scope="full">全场</button>
+          </div>
+        </div>
+        <div class="rp-catgrid">${catCells}</div>
+        <div class="rp-slist">${rowsHtml || `<div class="rp-empty">当前筛选条件下暂无出勤记录</div>`}</div>`;
+      body.querySelectorAll<HTMLButtonElement>(".rp-kd-seg button").forEach((b) => {
+        b.onclick = () => {
+          const sc = b.dataset.scope as "live" | "full";
+          if (sc === this.kdScope) return;
+          this.kdScope = sc;
+          this.renderDrawer();
+        };
+      });
+      body.querySelectorAll<HTMLButtonElement>(".rp-catcell").forEach((b) => {
+        b.onclick = () => {
+          const c = b.dataset.sc as UnitDef["cat"];
+          this.catFilter = this.catFilter === c ? "all" : c;
+          this.syncCatBtns();
+          this.sync3D();
+          this.placeLabels();
+          this.renderDrawer();
+          this.view.requestRender();
+        };
+      });
+      body.querySelectorAll<HTMLButtonElement>(".rp-srow").forEach((b) => {
+        b.onclick = () => {
+          const row = sum.rows[Number(b.dataset.sidx)];
+          if (!row || !row.netIds.length) return;
+          // 优先定位当前仍在场的实例，否则定位最近出动的实例
+          let pick = row.netIds[row.netIds.length - 1];
+          for (const nid of row.netIds) {
+            const tr = r.unitByNetId.get(nid);
+            if (tr && tr.spawnMs <= this.tMs && this.tMs <= tr.despawnMs) { pick = nid; break; }
+          }
+          const tr = r.unitByNetId.get(pick);
+          if (!tr) return;
+          const s = sampleUnitAt(tr, this.tMs);
+          if (!s) {
+            this.playing = false;
+            this.syncPlayBtn();
+            this.seek(tr.spawnMs + 500, true, false, true);
+          }
+          const pos = sampleUnitAt(tr, this.tMs) ?? { x: tr.x[0], y: tr.y[0] };
+          this.selectUnit(pick);
+          this.flyToPoint(pos.x, pos.y, 1200);
+        };
+      });
+      return;
+    }
+
     // 审计 tab：穿烟直瞄 / 超深林直瞄异常扫描
     const listHtml = this.anomalies === null
       ? `<div class="rp-audit-intro">
@@ -1484,8 +1902,8 @@ export class ReplayPlayer {
            <div class="rp-klist">${this.anomalies.map((a, idx) => {
              const su = r.unitByNetId.get(a.shooterNetId);
              const tu = r.unitByNetId.get(a.targetNetId);
-             const sd = su && unitDef(su.unitId);
-             const td = tu && unitDef(tu.unitId);
+             const sd = trackUnitDef(su);
+             const td = trackUnitDef(tu);
              const sp = su && r.players.get(su.clientId);
              const sc = su ? playerColor(r, su.clientId, su.team) : "#a3a198";
              const badge = a.kind === "smoke" ? `<span class="badge bad">穿烟 ${formatDist(a.smokeMeters)}</span>` : `<span class="badge warn">深林 ${formatDist(a.forestMeters)}</span>`;
@@ -1541,7 +1959,8 @@ export class ReplayPlayer {
       this.showSmokes = !this.showSmokes;
       $("rpSmokesBtn").classList.toggle("on", this.showSmokes);
       this.lastSmokeSig = "";
-      this.sync3D();
+      this.sync3D(true);
+      this.placeLabels();
       this.syncSelectionOverlay();
       this.view.requestRender();
     };
@@ -1561,10 +1980,38 @@ export class ReplayPlayer {
       this.setDrawerOpen(!this.drawerOpen);
     };
     $("rpExitBtn").onclick = () => this.exit();
+    $("rpPovBar").addEventListener("click", (e) => {
+      const b = (e.target as HTMLElement).closest<HTMLButtonElement>("button[data-pov]");
+      if (!b) return;
+      const v = b.dataset.pov === "0" ? 0 : b.dataset.pov === "1" ? 1 : "all";
+      if (v === this.teamView) return;
+      this.teamView = v;
+      // 切到固定阵营视角时，若此前单人筛选属于另一阵营则自动解除，以免挡住本方视角
+      if (this.teamView !== "all" && this.filterPlayerId !== null && this.replay) {
+        const pl = this.replay.players.get(this.filterPlayerId);
+        if (pl && pl.team !== this.teamView) this.filterPlayerId = null;
+      }
+      this.syncPovBtns();
+      this.sync3D(true);
+      this.placeLabels();
+      this.renderDrawer();
+      this.view.requestRender();
+    });
+    $<HTMLInputElement>("rpFowMesh").addEventListener("change", (e) => {
+      this.showTeamFog = (e.target as HTMLInputElement).checked;
+      this.sync3D(true);
+      this.view.requestRender();
+    });
+    $<HTMLInputElement>("rpFowHide").addEventListener("change", (e) => {
+      this.hideUnspotted = (e.target as HTMLInputElement).checked;
+      this.sync3D(true);
+      this.placeLabels();
+      this.view.requestRender();
+    });
     $("rpTabs").addEventListener("click", (e) => {
       const b = (e.target as HTMLElement).closest<HTMLButtonElement>("button[data-tab]");
       if (!b) return;
-      this.activeTab = b.dataset.tab as "overview" | "kills" | "audit";
+      this.activeTab = b.dataset.tab as "overview" | "kills" | "sorties" | "audit";
       this.renderDrawer();
     });
     $("rpCatBar").addEventListener("click", (e) => {
@@ -1574,6 +2021,7 @@ export class ReplayPlayer {
       this.syncCatBtns();
       this.sync3D();
       this.placeLabels();
+      this.renderDrawer();
       this.view.requestRender();
     });
 

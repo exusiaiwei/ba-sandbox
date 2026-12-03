@@ -10,7 +10,7 @@ export const TOOL_ICONS: Record<Tool, string> = {
   smoke: svg(`<path d="M6.5 18h11a4 4 0 0 0 .8-7.9A5.5 5.5 0 0 0 7.6 8.5 3.8 3.8 0 0 0 6.5 18z"/><path d="M4 21h12" opacity=".65"/>`),
   supply: svg(`<path d="M4 8l8-4 8 4v8l-8 4-8-4V8z"/><path d="M4 8l8 4 8-4"/><path d="M12 12v8"/><path d="M8.5 6l7 3.5" opacity=".55"/>`),
   demolish: svg(`<path d="M4 21h16"/><path d="M6 21V9l4-2 2 3 3-4 3 2v13"/><path d="M11 13l2 2-1.5 2"/><path d="M9 4l1.5 2"/><path d="M15 3l-1 2.5"/>`),
-  measure: svg(`<path d="M2 12s3.8-6 10-6 10 6 10 6-3.8 6-10 6-10-6-10-6z"/><circle cx="12" cy="12" r="2.6"/><path d="M3 3l18 18" opacity=".45"/>`),
+  measure: svg(`<path d="M16.2 3.8l4 4L7.8 20.2l-4-4L16.2 3.8z"/><path d="M13 7l2 2"/><path d="M10 10l2 2"/><path d="M7 13l2 2"/>`),
   arrow: svg(`<path d="M5 19L19 5"/><path d="M10 5h9v9"/>`),
   pen: svg(`<path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4L16.5 3.5z"/>`),
   area: svg(`<circle cx="12" cy="12" r="8" stroke-dasharray="3.5 3"/>`),

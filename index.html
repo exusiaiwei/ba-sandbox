@@ -195,12 +195,22 @@
     <!-- 右侧单位详情卡 -->
     <aside id="unitCard" hidden aria-label="选中单位详情"></aside>
 
-    <!-- 回放模式：左侧战报 / 击杀 / 异常直瞄审计抽屉 -->
+    <!-- 回放模式：左侧战报 / 击杀 / 出勤 / 异常直瞄审计抽屉 -->
     <aside id="replayDrawer" hidden aria-label="回放战报与审计">
+      <div class="rp-povbar" id="rpPovBar" role="group" aria-label="阵营观察视角">
+        <button type="button" data-pov="all" class="on" title="上帝视角：双方全单位可见">全局视角</button>
+        <button type="button" data-pov="0" class="t0" title="切换到 Alpha 蓝方固定视角与全队真实视野">Alpha 蓝</button>
+        <button type="button" data-pov="1" class="t1" title="切换到 Bravo 红方固定视角与全队真实视野">Bravo 红</button>
+      </div>
+      <div class="rp-fowbar" id="rpFowBar" hidden>
+        <label class="chk" title="按所选阵营全队真实 3D 视野（含烟幕、林地、建筑与改装观瞄）渲染战争迷雾"><input type="checkbox" id="rpFowMesh" checked />阵营迷雾</label>
+        <label class="chk" title="勾选后隐藏未被发现的敌军与敌方补给；取消则以低透明虚影对比显示"><input type="checkbox" id="rpFowHide" checked />隐匿未发现敌军</label>
+      </div>
       <div class="rp-tabs" id="rpTabs" role="tablist">
         <button type="button" role="tab" data-tab="overview" class="on">战报</button>
         <button type="button" role="tab" data-tab="kills">击杀</button>
-        <button type="button" role="tab" data-tab="audit">直瞄审计</button>
+        <button type="button" role="tab" data-tab="sorties">出勤</button>
+        <button type="button" role="tab" data-tab="audit">审计</button>
       </div>
       <div class="rp-catbar" id="rpCatBar" role="group" aria-label="兵种筛选">
         <button type="button" data-cat="all" class="on">全部</button>

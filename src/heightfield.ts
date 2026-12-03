@@ -60,6 +60,10 @@ export interface ViewshedOptions {
   outerMul?: number;
   /** 内圈目标隐蔽倍率（可选，如 3.0 = 隐蔽 3 侦察/狙击，对应游戏内 ALT 绿线） */
   innerMul?: number;
+  /** 可选径向步长下限（米，全队联合迷雾快速采样用） */
+  ringStep?: number;
+  /** 可选子步采样间距（米，默认与高程像素一致） */
+  sampleStep?: number;
 }
 
 export interface ViewshedResult {
@@ -301,9 +305,10 @@ export class HeightField {
     const innerBudget = innerMul > 0 ? Math.max(MIN_DETECT_DIST, optics / innerMul) : 0;
     const scanR = outerBudget;
 
-    const ringStep = Math.max(this.px * 2, scanR / 180);
+    const ringStep = Math.max(opts.ringStep ?? this.px * 2, scanR / 180);
     const rings = Math.max(1, Math.ceil(scanR / ringStep));
-    const sub = Math.max(1, Math.round(ringStep / this.px));
+    const subStep = Math.max(this.px, opts.sampleStep ?? this.px);
+    const sub = Math.max(1, Math.round(ringStep / subStep));
     const ds = ringStep / sub;
     const vis = new Uint8Array(rays * (rings + 1));
 

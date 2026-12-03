@@ -1,9 +1,9 @@
 // 《断箭》1.3+ .replay.zip 二进制流解析器、时间轴采样引擎与可疑直瞄射击审计。
 // 协议由 GameAssembly.dll / GalaxyCoreCommon + fight_*.replay.zip 实测验证。
-import { FOREST_HEIGHT, MIN_DETECT_DIST, type HeightField, type LosResult, type SmokePuff } from "./heightfield";
+import { FOREST, FOREST_HEIGHT, MIN_DETECT_DIST, type HeightField, type LosResult, type SmokePuff } from "./heightfield";
 import type { Cap, MapEntry } from "./maps";
 import type { Scenery } from "./scenery";
-import { SPEC_SHORT, unitDef, type UnitDef } from "./units";
+import { CAT_ORDER, optionIdsToMods, resolveUnit, SPEC_SHORT, unitDef, type UnitDef } from "./units";
 import { ZipReader } from "./zip";
 
 export interface ReplayHeader {
@@ -72,6 +72,10 @@ export interface GarrisonEvent {
 export interface ReplayUnitTrack {
   netId: number;
   unitId: number;
+  /** 回放原始武器/装备改装选项 ID 列表（来自 replay_model.json Details.UnitInfos.Options 或 0xd2 cdata） */
+  optionIds: number[];
+  /** 已映射成沙盘 units.json 的改装覆盖表（modId -> optionId），供 resolveUnit 还原真实改型名/武器/观瞄/装甲 */
+  mods?: Record<number, number>;
   clientId: number;
   team: 0 | 1;
   cost: number;
@@ -285,6 +289,20 @@ export function playerColor(replay: ParsedReplay, clientId: number, team: 0 | 1)
   return replay.players.get(clientId)?.color ?? (team === 0 ? ALPHA_PALETTE[0] : BRAVO_PALETTE[0]);
 }
 
+const resolvedTrackCache = new WeakMap<ReplayUnitTrack, UnitDef>();
+
+/** 解析回放单位的真实改装后属性（带 WeakMap 缓存，60fps 零额外分配） */
+export function trackUnitDef(track: ReplayUnitTrack | undefined): UnitDef | undefined {
+  if (!track) return undefined;
+  const cached = resolvedTrackCache.get(track);
+  if (cached) return cached;
+  const base = unitDef(track.unitId);
+  if (!base) return undefined;
+  const res = resolveUnit(base, track.mods);
+  resolvedTrackCache.set(track, res);
+  return res;
+}
+
 // ---------- 二进制 & Protobuf 工具 ----------
 
 function readVarint(buf: Uint8Array, pos: number): [number, number] {
@@ -455,7 +473,7 @@ interface RawModel {
     }[];
   };
   Details?: {
-    UnitInfos?: { UnitId: number; Cost: number }[];
+    UnitInfos?: { UnitId: number; Cost: number; Options?: number[] }[];
     Units?: Record<string, { NetId: number; InfoIndex: number; ClientId: number }>;
     UnitDeaths?: { Time: number; KillerNetId: number; VictimNetId: number }[];
   };
@@ -496,6 +514,7 @@ export async function peekReplayZip(buf: ArrayBuffer): Promise<{ zip: ZipReader;
 interface MutableUnit {
   netId: number;
   unitId: number;
+  optionIds: number[];
   clientId: number;
   team: 0 | 1;
   cost: number;
@@ -771,22 +790,28 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
         const det = detailUnits[String(netId)];
         const info = det ? unitInfos[det.InfoIndex] : undefined;
         let unitId = info?.UnitId ?? 0;
+        let cost = info?.Cost ?? 0;
         let maxHp = 0;
         let inTransport = false;
+        const cdataOpts: number[] = [];
         for (const f of cf) {
           if (f.fn === 1 && f.v !== undefined && !unitId) unitId = f.v;
           else if (f.fn === 6 && f.f !== undefined) maxHp = f.f;
+          else if (f.fn === 7 && f.v !== undefined) cdataOpts.push(f.v);
           else if (f.fn === 9 && f.b && f.b.length > 0) inTransport = true;
+          else if (f.fn === 30 && f.v !== undefined && !cost) cost = f.v;
         }
+        const optionIds = info?.Options?.length ? [...info.Options] : cdataOpts;
         const owner = det?.ClientId ?? clientId;
         const team = teamOf(owner);
         const death = deathByVictim.get(netId);
         const u: MutableUnit = {
           netId,
           unitId,
+          optionIds,
           clientId: owner,
           team,
-          cost: info?.Cost ?? 0,
+          cost,
           maxHp,
           spawnMs: tMs,
           d4Ms: -1,
@@ -1168,7 +1193,9 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
   const pendingKills: { u: MutableUnit; track: ReplayUnitTrack; killMs: number; impactMs: number }[] = [];
 
   for (const u of unitsMap.values()) {
-    const def = unitDef(u.unitId);
+    const baseDef = unitDef(u.unitId);
+    const mods = baseDef ? optionIdsToMods(baseDef, u.optionIds) : undefined;
+    const def = baseDef ? resolveUnit(baseDef, mods) : undefined;
     const isAir = def?.type === "Plane" || def?.type === "Helicopter";
     let deathReason = 0;
     let despawnMs = finalDuration + 1000;
@@ -1199,6 +1226,8 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
     const track: ReplayUnitTrack = {
       netId: u.netId,
       unitId: u.unitId,
+      optionIds: u.optionIds,
+      mods,
       clientId: u.clientId,
       team: u.team,
       cost: u.cost || def?.cost || 0,
@@ -1692,8 +1721,8 @@ export function scanReplayAnomalies(replay: ParsedReplay, hf: HeightField, scene
     const target = replay.unitByNetId.get(s.targetNetId);
     if (!shooter || !target || shooter.team === target.team) continue;
 
-    const uS = unitDef(shooter.unitId);
-    const uT = unitDef(target.unitId);
+    const uS = trackUnitDef(shooter);
+    const uT = trackUnitDef(target);
     if (isIndirectRole(uS)) continue;
     if (uT && (uT.type === "Plane" || uT.type === "Helicopter")) continue;
 
@@ -1815,4 +1844,218 @@ export function scanReplayAnomalies(replay: ParsedReplay, hf: HeightField, scene
 
   hf.setSmokes([]);
   return [...grouped.values()].sort((a, b) => a.t - b.t);
+}
+
+// ---------- 出勤统计（按兵种与具体改装单位汇总） ----------
+
+export interface SortieRow {
+  key: string;
+  unitId: number;
+  mods?: Record<number, number>;
+  team: 0 | 1;
+  name: string;
+  cat: UnitDef["cat"];
+  cost: number;
+  count: number;
+  alive: number;
+  kills: number;
+  losses: number;
+  killPts: number;
+  lossPts: number;
+  netIds: number[];
+}
+
+export interface SortieSummary {
+  byCat: Record<UnitDef["cat"], { alpha: number; bravo: number }>;
+  totalAlpha: number;
+  totalBravo: number;
+  rows: SortieRow[];
+}
+
+export function computeSorties(
+  replay: ParsedReplay,
+  scopeMs: number,
+  liveTMs: number,
+  opts: { cat?: "all" | UnitDef["cat"]; playerId?: number | null; team?: "all" | 0 | 1 } = {},
+): SortieSummary {
+  const byCat = {} as Record<UnitDef["cat"], { alpha: number; bravo: number }>;
+  for (const c of CAT_ORDER) byCat[c] = { alpha: 0, bravo: 0 };
+  let totalAlpha = 0;
+  let totalBravo = 0;
+
+  // 预汇总每个单位实例在 scopeMs 内的击杀数与击杀点数
+  const kCountByNet = new Map<number, number>();
+  const kPtsByNet = new Map<number, number>();
+  const deadByNet = new Set<number>();
+  for (const k of replay.kills) {
+    if (k.t > scopeMs) break;
+    deadByNet.add(k.victimNetId);
+    if (k.killerNetId > 0 && k.killerTeam !== k.victimTeam) {
+      kCountByNet.set(k.killerNetId, (kCountByNet.get(k.killerNetId) ?? 0) + 1);
+      kPtsByNet.set(k.killerNetId, (kPtsByNet.get(k.killerNetId) ?? 0) + k.victimCost);
+    }
+  }
+
+  const map = new Map<string, SortieRow>();
+  for (const tr of replay.units) {
+    if (tr.spawnMs > scopeMs) continue;
+    if (opts.playerId !== null && opts.playerId !== undefined && tr.clientId !== opts.playerId) continue;
+    if (opts.team !== undefined && opts.team !== "all" && tr.team !== opts.team) continue;
+    const def = trackUnitDef(tr);
+    if (!def) continue;
+    if (tr.team === 0) {
+      byCat[def.cat].alpha++;
+      totalAlpha++;
+    } else {
+      byCat[def.cat].bravo++;
+      totalBravo++;
+    }
+    if (opts.cat && opts.cat !== "all" && def.cat !== opts.cat) continue;
+    const modsKey = tr.mods
+      ? Object.entries(tr.mods)
+          .sort((a, b) => Number(a[0]) - Number(b[0]))
+          .map(([k, v]) => `${k}:${v}`)
+          .join(",")
+      : "";
+    const key = `${tr.team}|${tr.unitId}|${def.name}|${modsKey}`;
+    let row = map.get(key);
+    if (!row) {
+      row = {
+        key,
+        unitId: tr.unitId,
+        mods: tr.mods,
+        team: tr.team,
+        name: def.name,
+        cat: def.cat,
+        cost: tr.cost || def.cost,
+        count: 0,
+        alive: 0,
+        kills: 0,
+        losses: 0,
+        killPts: 0,
+        lossPts: 0,
+        netIds: [],
+      };
+      map.set(key, row);
+    }
+    row.count++;
+    if (tr.spawnMs <= liveTMs && liveTMs <= tr.despawnMs) row.alive++;
+    row.kills += kCountByNet.get(tr.netId) ?? 0;
+    row.killPts += kPtsByNet.get(tr.netId) ?? 0;
+    if (deadByNet.has(tr.netId)) {
+      row.losses++;
+      row.lossPts += tr.cost || def.cost;
+    }
+    row.netIds.push(tr.netId);
+  }
+
+  const rows = [...map.values()].sort((a, b) => b.count - a.count || b.killPts - a.killPts || b.cost - a.cost);
+  return { byCat, totalAlpha, totalBravo, rows };
+}
+
+// ---------- 固定阵营视角：全队真实 3D 探测判定 ----------
+
+export interface TeamSpottingResult {
+  spottedUnits: Set<number>;
+  spottedSupplies: Set<number>;
+}
+
+/** 计算 team（0=Alpha / 1=Bravo）在当前帧基于真实 3D 地形/建筑/林地/烟幕与改装观瞄发现的敌方单位与补给堆 */
+export function computeTeamSpotted(
+  frame: ReplayFrame,
+  team: 0 | 1,
+  hf: HeightField,
+  scenery: Scenery,
+): TeamSpottingResult {
+  const spottedUnits = new Set<number>();
+  const spottedSupplies = new Set<number>();
+
+  interface Obs {
+    x: number;
+    y: number;
+    eye: number;
+    inBuilding: boolean;
+    vGround: number;
+    vLow: number;
+    vHigh: number;
+  }
+  const observers: Obs[] = [];
+  for (const u of frame.units) {
+    if (u.track.team !== team || u.inTransport) continue;
+    if (!hf.inside(u.x, u.y)) continue;
+    const def = trackUnitDef(u.track);
+    if (!def) continue;
+    const vg = def.vision[0] || 0;
+    const vl = def.vision[1] || 0;
+    const vh = def.vision[2] || 0;
+    if (vg <= 0 && vl <= 0 && vh <= 0) continue;
+    let eye = def.type === "Helicopter" ? 40 : Math.max(1.8, def.h || 2);
+    const alt = Math.max(0, u.elev - hf.ground(u.x, u.y));
+    if (def.type === "Plane" || def.type === "Helicopter") {
+      eye = Math.max(eye, alt);
+    } else if (u.inBuilding) {
+      const b = scenery.garrisonAt(u.x, u.y);
+      if (b) eye = b.canEnterNow ? b.eye : Math.max(eye, 1.6);
+      else eye = Math.max(eye, alt);
+    }
+    observers.push({ x: u.x, y: u.y, eye, inBuilding: u.inBuilding, vGround: vg, vLow: vl, vHigh: vh });
+  }
+  if (observers.length === 0) return { spottedUnits, spottedSupplies };
+
+  for (const e of frame.units) {
+    if (e.track.team === team || e.inTransport) continue;
+    if (!hf.inside(e.x, e.y)) continue;
+    const def = trackUnitDef(e.track);
+    const isPlane = def?.type === "Plane";
+    const isHeli = def?.type === "Helicopter";
+    const isAir = isPlane || isHeli;
+    const alt = Math.max(0, e.elev - hf.ground(e.x, e.y));
+    let eyeE = isHeli ? Math.max(35, alt) : isPlane ? Math.max(60, alt) : Math.max(1.8, def?.h ?? 2);
+    if (!isAir && e.inBuilding) {
+      const b = scenery.garrisonAt(e.x, e.y);
+      if (b) eyeE = b.canEnterNow ? b.eye : Math.max(eyeE, 1.6);
+    }
+    const baseStealth = def?.stealth ?? 1;
+    const cover = isAir ? 1 : e.inBuilding ? 2 : hf.cover(e.x, e.y) === FOREST ? 2 : 1;
+    const reveal = e.firing ? 1.5 : 1;
+    const mult = Math.max(1 / 1.5, (baseStealth * cover) / reveal);
+
+    for (const f of observers) {
+      const optics = isPlane ? (alt > 65 ? f.vHigh || f.vLow : f.vLow || f.vHigh) : isHeli ? f.vLow || f.vGround : f.vGround;
+      if (optics <= 0) continue;
+      const dist = Math.hypot(e.x - f.x, e.y - f.y);
+      const maxR = Math.max(MIN_DETECT_DIST, optics / mult);
+      if (dist > maxR) continue;
+      const los = hf.lineOfSight([f.x, f.y], [e.x, e.y], f.eye, eyeE, {
+        clearA: f.inBuilding ? 30 : 8,
+        clearB: e.inBuilding ? 30 : 8,
+        ignoreForest: isAir,
+      });
+      if (los.physicalVisible && (dist <= MIN_DETECT_DIST || (los.smokeMeters < 0.5 && los.requiredOptics * mult <= optics))) {
+        spottedUnits.add(e.track.netId);
+        break;
+      }
+    }
+  }
+
+  for (const sp of frame.supplies) {
+    const s = sp.supply;
+    if (s.team === team) continue;
+    if (!hf.inside(s.x, s.y)) continue;
+    for (const f of observers) {
+      if (f.vGround <= 0) continue;
+      const dist = Math.hypot(s.x - f.x, s.y - f.y);
+      if (dist > Math.max(MIN_DETECT_DIST, f.vGround)) continue;
+      const los = hf.lineOfSight([f.x, f.y], [s.x, s.y], f.eye, 1.8, {
+        clearA: f.inBuilding ? 30 : 8,
+        clearB: 8,
+      });
+      if (los.physicalVisible && (dist <= MIN_DETECT_DIST || (los.smokeMeters < 0.5 && los.requiredOptics <= f.vGround))) {
+        spottedSupplies.add(s.netId);
+        break;
+      }
+    }
+  }
+
+  return { spottedUnits, spottedSupplies };
 }
