@@ -135,6 +135,7 @@ const garrisonEye = (m: Mark) => {
 };
 minis.effectiveRoof = standHeight;
 overlay.garrisonEye = garrisonEye;
+overlay.garrisonInfo = garrisonInfo;
 unitUI.garrisonInfo = garrisonInfo;
 let manualSmokes: SmokePuff[] = [];
 let manualRubbleIds: number[] = [];

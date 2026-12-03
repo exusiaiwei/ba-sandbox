@@ -52,8 +52,10 @@ export interface RubbleFootprint {
 export interface ViewshedOptions {
   rays?: number;
   targetH?: number;
-  /** 观察者是否驻楼：驻楼时自身 30 m 内忽略本栋建筑，地面载具仅 8 m 容差 */
+  /** 观察者是否驻楼：无精确足迹时退回 30 m 球形豁免，有 ignoreFootprints 时按本栋建筑精确外廓豁免 */
   inBuilding?: boolean;
+  /** 驻楼观察者所在建筑的精确足迹（含多体块/旋转朝向），优先替代固定 30 m 豁免以彻底消除大型/高层建筑自遮挡 */
+  ignoreFootprints?: readonly RubbleFootprint[];
   /** 对空目标时无视林地遮挡（仅地形/建筑/烟幕生效） */
   ignoreForest?: boolean;
   /** 外圈目标隐蔽倍率 M = stealth * cover / reveal（默认 1.0 = 开阔载具） */
@@ -76,6 +78,9 @@ export interface ViewshedResult {
 export interface LosOptions {
   clearA?: number;
   clearB?: number;
+  /** 起点/终点驻楼时的精确自身建筑足迹，避免大跨度/高层建筑屋顶反向遮挡进出视线 */
+  ignoreA?: readonly RubbleFootprint[];
+  ignoreB?: readonly RubbleFootprint[];
   ignoreForest?: boolean;
 }
 
@@ -109,6 +114,41 @@ export function forestTotalCost(m: number): number {
 export function smokeTotalCost(m: number): number {
   if (m <= 0) return 0;
   return m + 1.5 * m * (m + 1);
+}
+
+/** 预计算一组旋转足迹外扩 pad 米后的世界 AABB，用于视野热循环快速剔除 */
+function footprintsBounds(fps: readonly RubbleFootprint[], pad: number): [number, number, number, number] {
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (let i = 0; i < fps.length; i++) {
+    const f = fps[i];
+    const scale = f.shape === "cyl" || f.shape === "sphere" ? 1.03 : 1;
+    const rx = (f.hx + pad) * scale;
+    const rz = (f.hz + pad) * scale;
+    const ex = Math.abs(f.c) * rx + Math.abs(f.s) * rz;
+    const ez = Math.abs(f.s) * rx + Math.abs(f.c) * rz;
+    if (f.wx - ex < minX) minX = f.wx - ex;
+    if (f.wx + ex > maxX) maxX = f.wx + ex;
+    if (f.wz - ez < minY) minY = f.wz - ez;
+    if (f.wz + ez > maxY) maxY = f.wz + ez;
+  }
+  return [minX, maxX, minY, maxY];
+}
+
+/** 判断高程像素中心 (x, y) 是否落在任一建筑足迹（外扩 pad 米覆盖 3 m 烘焙栅格边缘）内 */
+function insideFootprints(x: number, y: number, fps: readonly RubbleFootprint[], pad: number): boolean {
+  for (let i = 0; i < fps.length; i++) {
+    const f = fps[i];
+    const dx = x - f.wx, dz = y - f.wz;
+    const lx = dx * f.c - dz * f.s;
+    const lz = dx * f.s + dz * f.c;
+    const rx = f.hx + pad, rz = f.hz + pad;
+    if (f.shape === "cyl" || f.shape === "sphere") {
+      if ((lx * lx) / Math.max(rx * rx, 1) + (lz * lz) / Math.max(rz * rz, 1) <= 1.05) return true;
+    } else if (Math.abs(lx) <= rx && Math.abs(lz) <= rz) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export class HeightField {
@@ -313,12 +353,17 @@ export class HeightField {
     const vis = new Uint8Array(rays * (rings + 1));
 
     const z0 = this.ground(p[0], p[1]) + eye;
-    const bldClear = inBuilding ? SELF_CLEARANCE : OPEN_CLEARANCE;
+    const ignoreFp = opts.ignoreFootprints && opts.ignoreFootprints.length > 0 ? opts.ignoreFootprints : null;
+    const bldClear = ignoreFp ? OPEN_CLEARANCE : inBuilding ? SELF_CLEARANCE : OPEN_CLEARANCE;
+    const px = this.px;
+    const igPad = Math.max(px * 1.5, 4.5);
+    let igMinX = 0, igMaxX = -1, igMinY = 0, igMaxY = -1;
+    if (ignoreFp) [igMinX, igMaxX, igMinY, igMaxY] = footprintsBounds(ignoreFp, igPad);
     const hasSmokes = this.smokes.length > 0;
     const H = this.data.height;
     const B = this.activeBuilding;
     const LC = this.data.landcover;
-    const w = this.w, h = this.h, invPx = 1 / this.px;
+    const w = this.w, h = this.h, invPx = 1 / px;
     const lcw = this.lcw, lch = this.lch, invLcPx = 1 / this.lcpx;
 
     // 预分配每条射线的林地/烟幕分段缓存，避免循环内 GC
@@ -392,8 +437,18 @@ export class HeightField {
             if (biy < 0) biy = 0; else if (biy >= h) biy = h - 1;
             const bh = B[biy * w + bix];
             if (bh > RUBBLE_HEIGHT) {
-              const stB = (g + bh - z0) / d;
-              if (stB > maxSlope) maxSlope = stB;
+              let skip = false;
+              if (ignoreFp) {
+                const pxX = (bix + 0.5) * px;
+                const pxY = (biy + 0.5) * px;
+                if (pxX >= igMinX && pxX <= igMaxX && pxY >= igMinY && pxY <= igMaxY) {
+                  skip = insideFootprints(pxX, pxY, ignoreFp, igPad);
+                }
+              }
+              if (!skip) {
+                const stB = (g + bh - z0) / d;
+                if (stB > maxSlope) maxSlope = stB;
+              }
             }
           }
 
@@ -453,8 +508,16 @@ export class HeightField {
       };
     }
     const za = this.ground(a[0], a[1]) + eyeA, zb = this.ground(b[0], b[1]) + eyeB;
-    const clearA = opts.clearA ?? OPEN_CLEARANCE;
-    const clearB = opts.clearB ?? OPEN_CLEARANCE;
+    const ignoreA = opts.ignoreA && opts.ignoreA.length > 0 ? opts.ignoreA : null;
+    const ignoreB = opts.ignoreB && opts.ignoreB.length > 0 ? opts.ignoreB : null;
+    const clearA = ignoreA ? OPEN_CLEARANCE : (opts.clearA ?? OPEN_CLEARANCE);
+    const clearB = ignoreB ? OPEN_CLEARANCE : (opts.clearB ?? OPEN_CLEARANCE);
+    const px = this.px;
+    const igPad = Math.max(px * 1.5, 4.5);
+    let aMinX = 0, aMaxX = -1, aMinY = 0, aMaxY = -1;
+    let bMinX = 0, bMaxX = -1, bMinY = 0, bMaxY = -1;
+    if (ignoreA) [aMinX, aMaxX, aMinY, aMaxY] = footprintsBounds(ignoreA, igPad);
+    if (ignoreB) [bMinX, bMaxX, bMinY, bMaxY] = footprintsBounds(ignoreB, igPad);
     const ignoreForest = opts.ignoreForest ?? false;
     const hasSmokes = this.smokes.length > 0;
 
@@ -478,13 +541,27 @@ export class HeightField {
         };
       }
       if (s >= clearA && dist - s >= clearB) {
-        const bh = this.building(x, y);
+        const bix = Math.min(Math.max((x / px) | 0, 0), this.w - 1);
+        const biy = Math.min(Math.max((y / px) | 0, 0), this.h - 1);
+        const bh = this.activeBuilding[biy * this.w + bix];
         if (bh > RUBBLE_HEIGHT && g + bh > ray) {
-          return {
-            physicalVisible: false, visible: false, blockedAt: s, blockedBy: "建筑",
-            forestMeters, forestExtraCost: forestTotalCost(forestCostMeters) - forestCostMeters,
-            smokeMeters, requiredOptics: Infinity, shootableWhenSpotted: false,
-          };
+          let skip = false;
+          if (ignoreA || ignoreB) {
+            const pxX = (bix + 0.5) * px;
+            const pxY = (biy + 0.5) * px;
+            if (ignoreA && pxX >= aMinX && pxX <= aMaxX && pxY >= aMinY && pxY <= aMaxY && insideFootprints(pxX, pxY, ignoreA, igPad)) {
+              skip = true;
+            } else if (ignoreB && pxX >= bMinX && pxX <= bMaxX && pxY >= bMinY && pxY <= bMaxY && insideFootprints(pxX, pxY, ignoreB, igPad)) {
+              skip = true;
+            }
+          }
+          if (!skip) {
+            return {
+              physicalVisible: false, visible: false, blockedAt: s, blockedBy: "建筑",
+              forestMeters, forestExtraCost: forestTotalCost(forestCostMeters) - forestCostMeters,
+              smokeMeters, requiredOptics: Infinity, shootableWhenSpotted: false,
+            };
+          }
         }
       }
       if (hasSmokes && this.smokeAt(x, y) && g + SMOKE_HEIGHT > ray) {

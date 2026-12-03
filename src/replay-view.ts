@@ -1,7 +1,7 @@
 // 回放播放器视图层：60fps 3D 单位/弹道/烟幕/补给渲染、同队玩家分色、对象池军标、房间同步回放与战报/击杀/审计抽屉。
 import * as THREE from "three";
 import type * as Y from "yjs";
-import { MIN_DETECT_DIST, SMOKE_HEIGHT, type SmokePuff } from "./heightfield";
+import { MIN_DETECT_DIST, SMOKE_HEIGHT, type RubbleFootprint, type SmokePuff } from "./heightfield";
 import { unitIcon } from "./icons";
 import type { MapEntry } from "./maps";
 import { DEFAULT_SUPPLY_R, formatDist, VIEWSHED_PRESETS, type Overlay, type ViewshedPreset } from "./overlay";
@@ -463,11 +463,12 @@ export class ReplayPlayer {
       if (!hf.inside(u.x, u.y)) continue;
       const def = trackUnitDef(u.track);
       if (!def || def.vision[0] <= 0) continue;
-      const { eye, inBuilding } = this.resolveUnitEye(u);
+      const { eye, inBuilding, footprints } = this.resolveUnitEye(u);
       const vs = hf.viewshed([u.x, u.y], eye, def.vision[0], {
         rays,
         targetH: 2,
         inBuilding,
+        ignoreFootprints: footprints,
         outerMul: 1,
         innerMul: 3,
         ringStep: 18,
@@ -1326,7 +1327,12 @@ export class ReplayPlayer {
     this.placeLabels();
   }
 
-  private resolveUnitEye(u: SampledUnit): { eye: number; inBuilding: boolean; bldNote: string } {
+  private resolveUnitEye(u: SampledUnit): {
+    eye: number;
+    inBuilding: boolean;
+    bldNote: string;
+    footprints?: readonly RubbleFootprint[];
+  } {
     const hf = this.view.hf;
     const def = trackUnitDef(u.track);
     const base = def?.type === "Helicopter" ? 40 : Math.max(1.8, def?.h ?? 2);
@@ -1340,7 +1346,12 @@ export class ReplayPlayer {
       if (b) {
         const curEye = b.canEnterNow ? b.eye : Math.max(base, 1.6);
         const stateTag = b.destroyed ? "残骸驻守" : "驻守建筑";
-        return { eye: curEye, inBuilding: true, bldNote: `${stateTag} · 眼高 ${curEye.toFixed(1)} m（楼高 ${(b.destroyed ? b.ruinH : b.intactH).toFixed(1)} m）` };
+        return {
+          eye: curEye,
+          inBuilding: true,
+          bldNote: `${stateTag} · 眼高 ${curEye.toFixed(1)} m（楼高 ${(b.destroyed ? b.ruinH : b.intactH).toFixed(1)} m）`,
+          footprints: b.footprints,
+        };
       }
       return { eye: Math.max(base, alt), inBuilding: true, bldNote: `驻守建筑内` };
     }
@@ -1357,9 +1368,13 @@ export class ReplayPlayer {
       return;
     }
     const su: SampledUnit = { track, ...sample, firing: false };
-    const { eye, inBuilding } = this.resolveUnitEye(su);
+    const { eye, inBuilding, footprints } = this.resolveUnitEye(su);
     const pHex = playerColor(this.replay, track.clientId, track.team);
-    this.overlay.showReplayUnit(def, [sample.x, sample.y], eye, inBuilding, pHex, { ...this.inspectOpts, fast });
+    this.overlay.showReplayUnit(def, [sample.x, sample.y], eye, inBuilding, pHex, {
+      ...this.inspectOpts,
+      fast,
+      ignoreFootprints: footprints,
+    });
   }
 
   /** 播放/拖帧期间原地刷新右侧选中单位的观察高度与在场状态，不整卡重建 */

@@ -5,6 +5,7 @@ import { LineGeometry } from "three/examples/jsm/lines/LineGeometry.js";
 import { LineMaterial } from "three/examples/jsm/lines/LineMaterial.js";
 import type { HeightField, LosResult, RubbleFootprint, SmokePuff, ViewshedOptions } from "./heightfield";
 import type { Cap, MapInfo } from "./maps";
+import type { BuildingHit } from "./scenery";
 import { COLORS, type Mark } from "./store";
 import { observer, resolveUnit, RING_COLORS, unitDef, unitRings } from "./units";
 import { unitIcon } from "./icons";
@@ -155,6 +156,8 @@ export class Overlay {
   unitTop: ((m: Mark) => number) | null = null;
   /** 驻楼真实观察点高度（ShootPosition / 碰撞盒中点；建筑彻底塌毁或未驻楼返回 0） */
   garrisonEye: ((m: Mark) => number) | null = null;
+  /** 驻楼所在建筑完整信息（用于传递精确足迹，彻底消除大型/高层建筑自身屋顶遮挡） */
+  garrisonInfo: ((m: Mark) => BuildingHit | null) | null = null;
   private lastMarks: Mark[] = [];
   private capOwners: (-1 | 0 | 1)[] | null = null;
   private capOwnerSig = "";
@@ -221,14 +224,20 @@ export class Overlay {
     eye: number,
     inBuilding: boolean,
     colorHex: string,
-    opts: { rings: boolean; viewshed: boolean; preset: ViewshedPreset; fast?: boolean },
+    opts: {
+      rings: boolean;
+      viewshed: boolean;
+      preset: ViewshedPreset;
+      fast?: boolean;
+      ignoreFootprints?: readonly RubbleFootprint[];
+    },
   ) {
     this.selected = null;
     this.clear("selection");
     const hf = this.hf;
     if (!hf) return this.view.requestRender();
     if (opts.viewshed) {
-      const vs = this.viewshedParams(u, opts.preset, inBuilding, opts.fast ?? false);
+      const vs = this.viewshedParams(u, opts.preset, inBuilding, opts.fast ?? false, opts.ignoreFootprints);
       if (vs.optics > 0) this.viewshedMesh(pos, eye, vs.optics, vs.opts, colorHex);
     }
     if (opts.rings) {
@@ -617,9 +626,13 @@ export class Overlay {
     const c = m.pts[0];
     if (sel.viewshed) {
       const air = altitudeOf(u, m);
-      const gEye = this.garrisonEye ? this.garrisonEye(m) : m.roof;
+      const bld = u.type === "Infantry" ? (this.garrisonInfo?.(m) ?? null) : null;
+      const gEye = bld
+        ? (bld.canEnterNow ? bld.eye : 0)
+        : (this.garrisonEye ? this.garrisonEye(m) : m.roof);
       const obs = observer(u, hf, c, m.garrison ?? true, air > 0 ? air : undefined, gEye);
-      const vs = this.viewshedParams(u, sel.preset, obs?.inBuilding ?? false, sel.dragging ?? false);
+      const ignoreFootprints = obs?.inBuilding && bld?.canEnterNow ? bld.footprints : undefined;
+      const vs = this.viewshedParams(u, sel.preset, obs?.inBuilding ?? false, sel.dragging ?? false, ignoreFootprints);
       if (obs && vs.optics > 0) {
         this.viewshedMesh(c, obs.eye, vs.optics, vs.opts, COLORS[m.color]?.hex ?? "#fff");
       }
@@ -642,23 +655,27 @@ export class Overlay {
     preset: ViewshedPreset,
     inBuilding: boolean,
     dragging: boolean,
+    ignoreFootprints?: readonly RubbleFootprint[],
   ): { optics: number; opts: ViewshedOptions } {
     const rays = dragging ? 180 : 360;
+    const base: ViewshedOptions = ignoreFootprints?.length
+      ? { rays, inBuilding, ignoreFootprints }
+      : { rays, inBuilding };
     switch (preset) {
       case "dual":
-        return { optics: u.vision[0], opts: { rays, targetH: 2, inBuilding, outerMul: 1, innerMul: 3 } };
+        return { optics: u.vision[0], opts: { ...base, targetH: 2, outerMul: 1, innerMul: 3 } };
       case "veh_open":
-        return { optics: u.vision[0], opts: { rays, targetH: 2, inBuilding, outerMul: 1 } };
+        return { optics: u.vision[0], opts: { ...base, targetH: 2, outerMul: 1 } };
       case "inf_open":
-        return { optics: u.vision[0], opts: { rays, targetH: 2, inBuilding, outerMul: 1.75 } };
+        return { optics: u.vision[0], opts: { ...base, targetH: 2, outerMul: 1.75 } };
       case "inf_cover":
-        return { optics: u.vision[0], opts: { rays, targetH: 2, inBuilding, outerMul: 3.5 } };
+        return { optics: u.vision[0], opts: { ...base, targetH: 2, outerMul: 3.5 } };
       case "recon_cover":
-        return { optics: u.vision[0], opts: { rays, targetH: 2, inBuilding, outerMul: 6.0 } };
+        return { optics: u.vision[0], opts: { ...base, targetH: 2, outerMul: 6.0 } };
       case "firing":
-        return { optics: u.vision[0], opts: { rays, targetH: 2, inBuilding, outerMul: 1 / 1.5 } };
+        return { optics: u.vision[0], opts: { ...base, targetH: 2, outerMul: 1 / 1.5 } };
       case "heli":
-        return { optics: u.vision[1] || u.vision[0], opts: { rays, targetH: 40, inBuilding, ignoreForest: true, outerMul: 1 } };
+        return { optics: u.vision[1] || u.vision[0], opts: { ...base, targetH: 40, ignoreForest: true, outerMul: 1 } };
     }
   }
 

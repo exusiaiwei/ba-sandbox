@@ -280,12 +280,12 @@ export class Scenery {
   }
 
   /** 计算某栋建筑完整态与塌后残骸态的真实高度、视野眼高与容量参数 */
-  private metricsOf(idx: number) {
+  private metricsOf(idx: number, refX?: number, refY?: number) {
     const { src, types } = this.buildings!;
     const i = idx * 8;
     const t = types[src[i + 7]];
     const px = src[i], pz = src[i + 1], baseWorld = src[i + 2], sy = src[i + 5];
-    const g0 = this.hf ? this.hf.ground(px, pz) : baseWorld;
+    const g0 = this.hf ? this.hf.ground(refX ?? px, refY ?? pz) : baseWorld;
     const baseOff = baseWorld - g0;
     let localTop = 0;
     for (const [, cy, , , hy] of t.boxes) {
@@ -430,7 +430,7 @@ export class Scenery {
         best = { ...best, top, x: src[hit] + c * sx * cx + s * sz * cz, y: src[hit + 1] - s * sx * cx + c * sz * cz };
       }
     }
-    const m = this.metricsOf(best.idx);
+    const m = this.metricsOf(best.idx, best.x, best.y);
     return {
       ...best,
       intactH: m.intactH,

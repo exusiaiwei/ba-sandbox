@@ -1,6 +1,6 @@
 // 《断箭》1.3+ .replay.zip 二进制流解析器、时间轴采样引擎与可疑直瞄射击审计。
 // 协议由 GameAssembly.dll / GalaxyCoreCommon + fight_*.replay.zip 实测验证。
-import { FOREST, FOREST_HEIGHT, MIN_DETECT_DIST, type HeightField, type LosResult, type SmokePuff } from "./heightfield";
+import { FOREST, FOREST_HEIGHT, MIN_DETECT_DIST, type HeightField, type LosResult, type RubbleFootprint, type SmokePuff } from "./heightfield";
 import type { Cap, MapEntry } from "./maps";
 import type { Scenery } from "./scenery";
 import { CAT_ORDER, optionIdsToMods, resolveUnit, SPEC_SHORT, unitDef, type UnitDef } from "./units";
@@ -1752,23 +1752,27 @@ export function scanReplayAnomalies(replay: ParsedReplay, hf: HeightField, scene
     }
     hf.setSmokes(puffs);
 
-    // 估算双方真实眼高（驻楼取真实 ShootPosition）
+    // 估算双方真实眼高（驻楼取真实 ShootPosition，并附带所在建筑精确足迹避免大型建筑自遮挡）
     let eyeS = Math.max(1.8, uS?.h ?? 2.2);
+    let bS = null;
     if (sp.inBuilding) {
-      const b = scenery.garrisonAt(sp.x, sp.y);
-      if (b && b.intactEye > eyeS) eyeS = b.intactEye;
+      bS = scenery.garrisonAt(sp.x, sp.y);
+      if (bS && bS.intactEye > eyeS) eyeS = bS.intactEye;
     } else if (sp.elev - hf.ground(sp.x, sp.y) > FOREST_HEIGHT) {
       eyeS = sp.elev - hf.ground(sp.x, sp.y);
     }
     let eyeT = Math.max(1.8, uT?.h ?? 2.0);
+    let bT = null;
     if (tp.inBuilding) {
-      const b = scenery.garrisonAt(tp.x, tp.y);
-      if (b && b.intactEye > eyeT) eyeT = b.intactEye;
+      bT = scenery.garrisonAt(tp.x, tp.y);
+      if (bT && bT.intactEye > eyeT) eyeT = bT.intactEye;
     }
 
     const losOpts = {
       clearA: sp.inBuilding ? 30 : 10,
       clearB: tp.inBuilding ? 30 : 10,
+      ignoreA: bS?.footprints,
+      ignoreB: bT?.footprints,
     };
     const los = hf.lineOfSight([sp.x, sp.y], [tp.x, tp.y], eyeS, eyeT, losOpts);
 
@@ -1975,6 +1979,7 @@ export function computeTeamSpotted(
     y: number;
     eye: number;
     inBuilding: boolean;
+    footprints?: readonly RubbleFootprint[];
     vGround: number;
     vLow: number;
     vHigh: number;
@@ -1990,15 +1995,20 @@ export function computeTeamSpotted(
     const vh = def.vision[2] || 0;
     if (vg <= 0 && vl <= 0 && vh <= 0) continue;
     let eye = def.type === "Helicopter" ? 40 : Math.max(1.8, def.h || 2);
+    let footprints: readonly RubbleFootprint[] | undefined;
     const alt = Math.max(0, u.elev - hf.ground(u.x, u.y));
     if (def.type === "Plane" || def.type === "Helicopter") {
       eye = Math.max(eye, alt);
     } else if (u.inBuilding) {
       const b = scenery.garrisonAt(u.x, u.y);
-      if (b) eye = b.canEnterNow ? b.eye : Math.max(eye, 1.6);
-      else eye = Math.max(eye, alt);
+      if (b) {
+        eye = b.canEnterNow ? b.eye : Math.max(eye, 1.6);
+        footprints = b.footprints;
+      } else {
+        eye = Math.max(eye, alt);
+      }
     }
-    observers.push({ x: u.x, y: u.y, eye, inBuilding: u.inBuilding, vGround: vg, vLow: vl, vHigh: vh });
+    observers.push({ x: u.x, y: u.y, eye, inBuilding: u.inBuilding, footprints, vGround: vg, vLow: vl, vHigh: vh });
   }
   if (observers.length === 0) return { spottedUnits, spottedSupplies };
 
@@ -2011,9 +2021,13 @@ export function computeTeamSpotted(
     const isAir = isPlane || isHeli;
     const alt = Math.max(0, e.elev - hf.ground(e.x, e.y));
     let eyeE = isHeli ? Math.max(35, alt) : isPlane ? Math.max(60, alt) : Math.max(1.8, def?.h ?? 2);
+    let eFootprints: readonly RubbleFootprint[] | undefined;
     if (!isAir && e.inBuilding) {
       const b = scenery.garrisonAt(e.x, e.y);
-      if (b) eyeE = b.canEnterNow ? b.eye : Math.max(eyeE, 1.6);
+      if (b) {
+        eyeE = b.canEnterNow ? b.eye : Math.max(eyeE, 1.6);
+        eFootprints = b.footprints;
+      }
     }
     const baseStealth = def?.stealth ?? 1;
     const cover = isAir ? 1 : e.inBuilding ? 2 : hf.cover(e.x, e.y) === FOREST ? 2 : 1;
@@ -2029,6 +2043,8 @@ export function computeTeamSpotted(
       const los = hf.lineOfSight([f.x, f.y], [e.x, e.y], f.eye, eyeE, {
         clearA: f.inBuilding ? 30 : 8,
         clearB: e.inBuilding ? 30 : 8,
+        ignoreA: f.footprints,
+        ignoreB: eFootprints,
         ignoreForest: isAir,
       });
       if (los.physicalVisible && (dist <= MIN_DETECT_DIST || (los.smokeMeters < 0.5 && los.requiredOptics * mult <= optics))) {
@@ -2049,6 +2065,7 @@ export function computeTeamSpotted(
       const los = hf.lineOfSight([f.x, f.y], [s.x, s.y], f.eye, 1.8, {
         clearA: f.inBuilding ? 30 : 8,
         clearB: 8,
+        ignoreA: f.footprints,
       });
       if (los.physicalVisible && (dist <= MIN_DETECT_DIST || (los.smokeMeters < 0.5 && los.requiredOptics <= f.vGround))) {
         spottedSupplies.add(s.netId);
