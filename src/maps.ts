@@ -51,7 +51,7 @@ export const COVER_NAMES = ["开阔地", "水面", "林地", "道路", "建筑",
 
 const base = `${import.meta.env.BASE_URL}maps/`;
 /** 静态地图/单位/建筑数据版本号（数据更新时递增，避免旧版浏览器 24h 强缓存导致旧 index.json / units.json / buildings.bin 残留） */
-export const DATA_VER = "20261203";
+export const DATA_VER = "20261206";
 
 export function mapBase(slug: string) {
   return `${base}${slug}/`;

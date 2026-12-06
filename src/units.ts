@@ -51,6 +51,8 @@ export interface UnitMod {
 export interface UnitDef {
   id: number;
   name: string;
+  /** 未叠加默认改型名时的原始底盘 HUDName（仅当默认配置改名时存在） */
+  baseName?: string;
   nation: "ru" | "us";
   cat: "Recon" | "Infantry" | "Combat" | "Support" | "Helicopters" | "Air";
   role: string;
@@ -80,6 +82,10 @@ export interface UnitDef {
   specs: number[];
   /** 游戏标牌名（见 icons.ts） */
   label?: string;
+  /** 未叠加默认标牌覆盖时的原始底盘标牌名 */
+  baseLabel?: string;
+  /** 是否为 ReplaceUnitId 衍生子单位（保留供 ID 反查，不在单位库列表重复展示） */
+  hidden?: boolean;
 }
 
 export interface Spec {
@@ -236,8 +242,8 @@ export function resolveUnit(u: UnitDef, mods?: Record<number, number>): UnitDef 
   const slotList = u.mods!;
   let defOptSum = 0;
   let activeOptSum = 0;
-  let name = u.name;
-  let label = u.label;
+  let name = u.baseName ?? u.name;
+  let label = u.baseLabel ?? u.label;
   let vision: [number, number, number] = [...u.vision];
   let speed: [number, number] = [...u.speed];
   let stealth = u.stealth;
@@ -254,9 +260,8 @@ export function resolveUnit(u: UnitDef, mods?: Record<number, number>): UnitDef 
     activeOptSum += opt.c;
     activeOpts.push(opt);
 
-    const changed = opt.id !== defOpt.id;
     if (opt.rep) repOpt = opt;
-    if (opt.rn && (changed || opt.rep)) name = opt.rn;
+    if (opt.rn) name = opt.rn;
     if (opt.sfx) suffixes.push(opt.sfx);
     if (opt.lbl) label = opt.lbl;
     if (opt.vis) vision = [...opt.vis];

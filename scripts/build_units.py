@@ -91,29 +91,20 @@ SLOT_ZH = {
 OPT_ZH = {
     "Custom_Option_Default": "默认",
     "Custom_Option_Empty": "空挂架",
-    "Custom_Option_Reactive_armor": "反应装甲 (ERA)",
-    "Custom_Option_Designation_pod": "激光照射吊舱",
-    "Custom_Option_Smoke_launchers": "烟幕发射器",
-    "Custom_Option_Closequarters": "近战配置 (CQC)",
-    "Custom_Option_Standoff": "远程配置 (Standoff)",
-    "Custom_Option_Mostly_HE": "高爆弹为主",
-    "Custom_Option_Mostly_smoke": "烟幕弹为主",
-    "Custom_Option_Guided_rounds": "制导炮弹",
-    "Custom_Option_HE_rounds": "高爆弹",
-    "Custom_Option_HE_warheads": "高爆战斗部",
-    "Custom_Option_Cluster_warheads": "集束战斗部",
-    "Custom_Option_Extended_range": "增程弹药",
-    "Custom_Option_Optronic_system": "光电观瞄系统",
-    "Custom_Option_2xFuel": "2× 副油箱",
+    "Custom_Option_None": "无",
 }
 
 
-def clean_opt_name(opt: dict, guide_name: str | None) -> str:
+def clean_opt_name(opt: dict, guide_name: str | None, chi_lo: dict[str, str]) -> str:
     ui = (opt.get("UIName") or "").strip()
     if ui in OPT_ZH:
         return OPT_ZH[ui]
-    if ui and not ui.startswith(("Custom_Option_", "dlc_3_Custom_Option_", "dlc_2_Custom_Option_")):
-        return ui
+    if ui:
+        loc = chi_lo.get(ui.lower())
+        if loc and loc.strip():
+            return loc.strip()
+        if not ui.startswith(("Custom_Option_", "dlc_3_Custom_Option_", "dlc_2_Custom_Option_")):
+            return ui
     if guide_name and not guide_name.startswith(("MainTurret ", "Armor ", "Loadout ", "Weapons ", "Option ")):
         return guide_name
     if ui:
@@ -186,6 +177,7 @@ def main():
             db[t] = db[t] + [r for r in g.get(t, []) if r["Id"] not in have]
         print("专精和可用性：BA-Units 并上本机游戏数据", json.loads((GAME / "manifest.json").read_text()).get("game_version"))
     chi = json.loads((BAU / "localization/chi.json").read_text())
+    chi_lo = {k.lower(): v for k, v in chi.items() if isinstance(v, str)}
     nation_of = {1: "ru", 2: "us"}
     specs = []
     for s in db["Specializations"]:
@@ -388,7 +380,9 @@ def main():
         base_arm = unit_armor_vec(uid, gu.get("armor"))
         base_stealth = gu.get("stealth")
         base_cost = int(du.get("Cost") if du.get("Cost") is not None else (gu.get("cost") or 0))
+        base_hud = (du.get("HUDName") or gu["name"] or "").strip()
         base_label = du.get("ThumbnailFileName")
+        is_mod_child = bool(du.get("IsUnitModification"))
 
         # 建立 guide 中选项显示名索引（按选项内部名映射）
         guide_opt_names: dict[str, str] = {}
@@ -421,13 +415,15 @@ def main():
                 ws = dedup_weapons(tmp)
             ab_tags = format_abilities(uab_by_u.get(uid, []), abilities)
             rec = {
-                "id": uid, "name": gu["name"], "nation": NATION.get(gu.get("nation"), gu.get("nation")),
+                "id": uid, "name": base_hud, "nation": NATION.get(gu.get("nation"), gu.get("nation")),
                 "cat": gu.get("category"), "role": gu.get("role"), "type": gu.get("type"), "cost": base_cost,
                 "stealth": base_stealth, "h": (gu.get("dimensions") or {}).get("height"),
                 "len": (gu.get("dimensions") or {}).get("length"), "wid": (gu.get("dimensions") or {}).get("width"),
                 "vision": base_vision, "speed": base_speed, "weapons": ws,
                 "specs": sorted(set(unit_specs.get(uid, []))), "label": base_label,
             }
+            if is_mod_child:
+                rec["hidden"] = True
             if base_arm:
                 rec["arm"] = base_arm
             if ab_tags:
@@ -490,13 +486,14 @@ def main():
             for o in ol:
                 o_entry: dict = {
                     "id": o["Id"],
-                    "n": clean_opt_name(o, guide_opt_names.get(o.get("Name") or "")),
+                    "n": clean_opt_name(o, guide_opt_names.get(o.get("Name") or ""), chi_lo),
                     "c": int(o.get("Cost") or 0),
                 }
                 if o.get("ConcatenateWithUnitName"):
                     o_entry["sfx"] = o["ConcatenateWithUnitName"]
-                if o.get("ReplaceUnitName"):
-                    o_entry["rn"] = o["ReplaceUnitName"]
+                rn_val = (o.get("ReplaceUnitName") or "").strip()
+                if rn_val:
+                    o_entry["rn"] = rn_val
                 if o.get("ThumbnailOverride"):
                     o_entry["lbl"] = o["ThumbnailOverride"]
 
@@ -505,6 +502,10 @@ def main():
                     ru = db_units[rep_uid]
                     o_entry["rep"] = True
                     o_entry["w"] = unit_default_weapons_raw(rep_uid)
+                    if not o_entry.get("rn"):
+                        ru_hud = (ru.get("HUDName") or "").strip()
+                        if ru_hud and ru_hud != base_hud:
+                            o_entry["rn"] = ru_hud
                     if not o_entry.get("lbl") and ru.get("ThumbnailFileName") and ru.get("ThumbnailFileName") != base_label:
                         o_entry["lbl"] = ru["ThumbnailFileName"]
                     rv = unit_sensor_vec(rep_uid)
@@ -577,8 +578,11 @@ def main():
             })
             mod_slot_count += 1
 
-        # 按默认选项合成默认属性，使单位库与回放开箱即展示精确默认配置
+        # 按默认选项合成默认属性（含真实游戏内默认改型名与默认标牌），使单位库与回放开箱即与游戏 HUD 完全一致
         def_cost = base_cost + sum(o["c"] for o in def_opts_chosen)
+        def_name = base_hud
+        def_label = base_label
+        def_sfxs: list[str] = []
         def_vis = list(base_vision)
         def_spd = list(base_speed)
         def_arm = list(base_arm) if base_arm else None
@@ -595,6 +599,12 @@ def main():
                     acc.extend(o["w"])
             def_ws = dedup_weapons(acc)
         for o in def_opts_chosen:
+            if o.get("rn"):
+                def_name = o["rn"]
+            if o.get("sfx"):
+                def_sfxs.append(o["sfx"])
+            if o.get("lbl"):
+                def_label = o["lbl"]
             if "vis" in o:
                 def_vis = list(o["vis"])
             if "spd" in o:
@@ -607,16 +617,25 @@ def main():
                 for t in o["ab"]:
                     if t not in def_ab:
                         def_ab.append(t)
+        for sfx in def_sfxs:
+            if not def_name.endswith(sfx):
+                def_name += sfx
 
         rec = {
-            "id": uid, "name": gu["name"], "nation": NATION.get(gu.get("nation"), gu.get("nation")),
+            "id": uid, "name": def_name, "nation": NATION.get(gu.get("nation"), gu.get("nation")),
             "cat": gu.get("category"), "role": gu.get("role"), "type": gu.get("type"), "cost": def_cost,
             "stealth": def_stl, "h": (gu.get("dimensions") or {}).get("height"),
             "len": (gu.get("dimensions") or {}).get("length"), "wid": (gu.get("dimensions") or {}).get("width"),
             "vision": def_vis, "speed": def_spd, "weapons": def_ws,
-            "specs": sorted(set(unit_specs.get(uid, []))), "label": base_label,
+            "specs": sorted(set(unit_specs.get(uid, []))), "label": def_label,
             "mods": mods_out,
         }
+        if def_name != base_hud:
+            rec["baseName"] = base_hud
+        if base_label and def_label != base_label:
+            rec["baseLabel"] = base_label
+        if is_mod_child:
+            rec["hidden"] = True
         if fixed_ws:
             rec["baseW"] = fixed_ws
         if fixed_ab:

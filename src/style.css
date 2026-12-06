@@ -1033,6 +1033,7 @@ body.replay-mode #hintBtn { bottom: 19px; }
   border: 1px solid var(--line-strong);
   border-radius: var(--r-lg);
   box-shadow: var(--shadow-pop);
+  user-select: none;
 }
 #rpSyncTag {
   position: absolute;
@@ -1069,7 +1070,8 @@ body.replay-mode #hintBtn { bottom: 19px; }
   font-size: 12px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
-  min-width: 38px;
+  width: 44px;
+  min-width: 44px;
   text-align: center;
   color: var(--text);
   flex: none;
@@ -1126,12 +1128,16 @@ body.replay-mode #hintBtn { bottom: 19px; }
   accent-color: var(--accent);
   cursor: pointer;
   margin: 0;
+  touch-action: none;
 }
 .rp-score {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 4px;
-  padding: 0 6px;
+  width: 116px;
+  min-width: 116px;
+  padding: 0 4px;
   font-size: 12px;
   font-weight: 700;
   font-variant-numeric: tabular-nums;

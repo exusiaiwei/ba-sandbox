@@ -150,6 +150,9 @@ export class ReplayPlayer {
   private lastKdSync = 0;
   private lastSelSync = 0;
   private lastSmokeSig = "";
+  private scrubbing = false;
+  private scrubRaf = 0;
+  private pendingScrubMs: number | null = null;
 
   // 房间共享回放状态
   private loadedFileId = "";
@@ -703,7 +706,7 @@ export class ReplayPlayer {
     const stateChanged = this.playing !== remotePlaying;
     this.playing = remotePlaying;
     this.syncPlayBtn();
-    if (drift > 350 || !remotePlaying || stateChanged) {
+    if (!this.scrubbing && (drift > 350 || !remotePlaying || stateChanged)) {
       this.seek(targetT, !remotePlaying, true);
     }
     if (this.playing) this.startLoop();
@@ -877,6 +880,12 @@ export class ReplayPlayer {
   exit(silent = false, fromRemote = false) {
     const hadSynced = Boolean(this.loadedFileId);
     this.stopLoop();
+    if (this.scrubRaf) {
+      cancelAnimationFrame(this.scrubRaf);
+      this.scrubRaf = 0;
+    }
+    this.scrubbing = false;
+    this.pendingScrubMs = null;
     this.replay = null;
     this.frame = null;
     this.anomalies = null;
@@ -944,18 +953,56 @@ export class ReplayPlayer {
     if (!fromRemote) this.publishRoomState(true);
   }
 
-  seek(tMs: number, updateOverlay = false, fromRemote = false, forcePub = false) {
+  seek(tMs: number, updateOverlay = false, fromRemote = false, forcePub = false, skipScrubInput = false) {
     if (!this.replay) return;
     this.tMs = Math.max(0, Math.min(this.replay.header.durationMs, tMs));
     this.frame = sampleReplayFrame(this.replay, this.tMs);
     this.sync3D(true);
-    this.syncTimelineUI(true, true);
+    this.syncTimelineUI(true, true, skipScrubInput);
     if (updateOverlay || !this.playing) {
       this.syncSelectionOverlay(false);
       this.updateSelectedCardLive();
     }
     if (!fromRemote) this.publishRoomState(forcePub);
     this.view.requestRender();
+  }
+
+  /** 拖动进度条期间的轻量逐帧采样：不重设 slider.value、不阻塞全队战争迷雾与出勤表重建，消除滑块抖动 */
+  private scheduleScrub(targetMs: number) {
+    if (!this.replay) return;
+    this.pendingScrubMs = Math.max(0, Math.min(this.replay.header.durationMs, targetMs));
+    $("rpTime").textContent = fmtTime(this.pendingScrubMs);
+    if (this.scrubRaf) return;
+    this.scrubRaf = requestAnimationFrame(() => {
+      this.scrubRaf = 0;
+      if (!this.replay || this.pendingScrubMs === null) return;
+      const ms = this.pendingScrubMs;
+      this.pendingScrubMs = null;
+      this.tMs = ms;
+      this.frame = sampleReplayFrame(this.replay, this.tMs);
+      this.sync3D(false);
+      this.syncTimelineUI(true, false, true);
+      if (this.selectedNetId !== null) {
+        const now = performance.now();
+        if (now - this.lastSelSync > 100) {
+          this.lastSelSync = now;
+          this.syncSelectionOverlay(true);
+          this.updateSelectedCardLive();
+        }
+      }
+      this.view.requestRender();
+    });
+  }
+
+  private commitScrub(targetMs: number) {
+    if (this.scrubRaf) {
+      cancelAnimationFrame(this.scrubRaf);
+      this.scrubRaf = 0;
+    }
+    this.pendingScrubMs = null;
+    this.scrubbing = false;
+    this.lastPerf = performance.now();
+    this.seek(targetMs, true, false, true, true);
   }
 
   /** 清除回放中选中的单位（Esc 回调） */
@@ -977,6 +1024,11 @@ export class ReplayPlayer {
       }
       const dt = Math.min(100, now - this.lastPerf);
       this.lastPerf = now;
+      if (this.scrubbing) {
+        // 拖动进度条时暂停推进并禁止回写 slider.value，松手后从新位置无缝续播
+        this.rafId = requestAnimationFrame(tick);
+        return;
+      }
       this.tMs += dt * this.speed;
       if (this.tMs >= this.replay.header.durationMs) {
         this.tMs = this.replay.header.durationMs;
@@ -1535,10 +1587,12 @@ export class ReplayPlayer {
     }
   }
 
-  private syncTimelineUI(full: boolean, forceKd = false) {
+  private syncTimelineUI(full: boolean, forceKd = false, skipScrubInput = false) {
     if (!full || !this.frame) return;
     $("rpTime").textContent = fmtTime(this.tMs);
-    $<HTMLInputElement>("rpScrub").value = String(Math.round(this.tMs));
+    if (!skipScrubInput && !this.scrubbing) {
+      $<HTMLInputElement>("rpScrub").value = String(Math.round(this.tMs));
+    }
     const vp = this.frame.vp;
     const pt = this.frame.phaseTick;
     const diff = pt.alpha - pt.bravo;
@@ -1958,11 +2012,27 @@ export class ReplayPlayer {
       if (b) this.setSpeed(Number(b.dataset.s));
     });
     const scrub = $<HTMLInputElement>("rpScrub");
+    const beginScrub = () => {
+      this.scrubbing = true;
+    };
+    const endScrubPointer = () => {
+      if (!this.scrubbing) return;
+      const pending = this.pendingScrubMs;
+      this.scrubbing = false;
+      this.lastPerf = performance.now();
+      if (pending !== null) this.commitScrub(pending);
+    };
+    scrub.addEventListener("pointerdown", beginScrub);
+    scrub.addEventListener("mousedown", beginScrub);
+    addEventListener("pointerup", endScrubPointer);
+    addEventListener("mouseup", endScrubPointer);
+    addEventListener("pointercancel", endScrubPointer);
+    addEventListener("blur", endScrubPointer);
     scrub.addEventListener("input", () => {
-      this.seek(Number(scrub.value), !this.playing, false, false);
+      this.scheduleScrub(Number(scrub.value));
     });
     scrub.addEventListener("change", () => {
-      this.seek(Number(scrub.value), true, false, true);
+      this.commitScrub(Number(scrub.value));
     });
     $("rpTracersBtn").onclick = () => {
       this.showTracers = !this.showTracers;

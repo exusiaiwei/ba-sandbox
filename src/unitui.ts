@@ -217,8 +217,8 @@ export class UnitUI {
     const q = $<HTMLInputElement>("unitSearch").value.trim().toLowerCase();
     const nation = $<HTMLSelectElement>("unitNation").value, cat = $<HTMLSelectElement>("unitCat").value;
     const spec = Number($<HTMLSelectElement>("unitSpec").value) || 0;
-    const rows = this.units.filter((u) => (!nation || u.nation === nation) && (!cat || u.cat === cat) && (!spec || u.specs.includes(spec))
-      && (!q || u.name.toLowerCase().includes(q)));
+    const rows = this.units.filter((u) => !u.hidden && (!nation || u.nation === nation) && (!cat || u.cat === cat) && (!spec || u.specs.includes(spec))
+      && (!q || u.name.toLowerCase().includes(q) || (u.baseName?.toLowerCase().includes(q) ?? false)));
     $("unitList").innerHTML = rows
       .slice(0, 400)
       .map((u) => `<div class="uitem${u.id === this.pending ? " on" : ""}" data-id="${u.id}">
