@@ -28,6 +28,7 @@ services:
       MAX_CONN_TOTAL: ${MAX_CONN_TOTAL:-300}
       MAX_MESSAGE_BYTES: ${MAX_MESSAGE_BYTES:-1048576}
       MAX_ROOM_BYTES: ${MAX_ROOM_BYTES:-4194304}
+      MAX_REPLAY_BYTES: ${MAX_REPLAY_BYTES:-67108864}
       ROOM_TTL_DAYS: ${ROOM_TTL_DAYS:-30}
     volumes:
       # 容器里以 uid 1000（node）运行，./data 要归 1000:1000 所有

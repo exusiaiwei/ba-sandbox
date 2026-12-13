@@ -8,6 +8,7 @@ import type { Cap, MapInfo } from "./maps";
 import type { BuildingHit } from "./scenery";
 import { COLORS, type Mark } from "./store";
 import { observer, resolveUnit, RING_COLORS, unitDef, unitRings } from "./units";
+import { teamColor, type Team } from "./replay-colors";
 import { unitIcon } from "./icons";
 import { altitudeOf } from "./minis";
 import { smokeCloudTexture, smokeRingTexture } from "./smoke-tex";
@@ -15,7 +16,6 @@ import type { View } from "./view";
 
 /** 3D 下线条离地高度（米），避免和地面抢深度 */
 const LIFT = 3;
-const TEAM_COLORS = ["#4f9cff", "#ff5a5a"];
 const UNIT_GLYPH: Record<string, string> = { ground: "地", helicopter: "直", aircraft: "空" };
 
 /** 默认单团烟幕半径（引擎 m，界面直径 180 m） */
@@ -175,7 +175,15 @@ export class Overlay {
     return this.info?.caps ?? [];
   }
 
-  /** 动态更新各占领点归属（回放实时翻色：-1 中立、0 Alpha 蓝、1 Bravo 红） */
+  private ownTeam: Team = 0;
+
+  setOwnTeam(team: Team) {
+    if (team === this.ownTeam) return;
+    this.ownTeam = team;
+    this.rebuildObjectives();
+  }
+
+  /** -1 中立、0 Alpha、1 Bravo */
   setCapOwners(owners: readonly (-1 | 0 | 1)[] | null) {
     const sig = owners ? owners.join(",") : "";
     if (sig === this.capOwnerSig) return;
@@ -483,7 +491,7 @@ export class Overlay {
     if (!this.info || !this.hf || !this.showObjectives) return this.view.requestRender();
     this.info.caps.forEach((c, idx) => {
       const owner = this.capOwners?.[idx] ?? -1;
-      const col = owner === 0 ? "#3b82f6" : owner === 1 ? "#ef4444" : "#ffe08a";
+      const col = owner === -1 ? "#ffe08a" : teamColor(owner, this.ownTeam);
       const cls = owner === 0 ? "cap c0" : owner === 1 ? "cap c1" : "cap";
       if (owner !== -1) this.polyFill("objectives", c.poly, c.c, col, 0.24);
       const ring = [...c.poly, c.poly[0]];
@@ -491,7 +499,7 @@ export class Overlay {
       this.label("objectives", c.c[0], c.c[1], c.label[0], cls);
     });
     for (const s of this.info.spawns)
-      this.label("objectives", s.p[0], s.p[1], UNIT_GLYPH[s.unit] ?? "?", "spawn", TEAM_COLORS[s.team] ?? "#ccc");
+      this.label("objectives", s.p[0], s.p[1], UNIT_GLYPH[s.unit] ?? "?", "spawn", teamColor(s.team, this.ownTeam));
     this.view.requestRender();
   }
 

@@ -1,76 +1,27 @@
-# 断箭沙盘（ba-sandbox）迁移至 GHCR 自动构建 + GitOps 指南
+# 沙盘镜像发布与回滚
 
-> 2026-12-02 备忘。目前 `ba-sandbox` 的线上运行配置已迁入 `meta-infra` 的 [`hosts/hetzner/ba-sandbox/compose.yaml`](../../../meta-infra/hosts/hetzner/ba-sandbox/compose.yaml)，由 Hetzner 上的 `doco-cd` 接管容器生命周期。
+截至 2026-12-13，项目已经有 [前端镜像](../Dockerfile.web)、[同步镜像](../server/Dockerfile) 和 [Actions 构建流程](../.github/workflows/docker-publish.yml)。现有 Hetzner 部署以 [meta-infra 中的 Compose 文件](../../../meta-infra/hosts/hetzner/ba-sandbox/compose.yaml) 为准。两份镜像都固定到同一份提交的 `sha-xxxxxxx` 标签。只推送沙盘仓库不会改变这里固定的版本。
 
-## 当前过渡态（怎么先继续跑）
+## 日常发布
 
-目前 `doco-cd` 沿用原有的发布包资产：
-- 前端静态目录挂载宿主机 `/opt/docker/ba-sandbox/site:/usr/share/nginx/html:ro`（含不进 Git 的 `game/` 游戏标牌）；
-- 同步后端沿用 Hetzner 本地镜像 `ba-sandbox-sync:latest`（`pull_policy: never`）；
-- 房间数据存放在原有命名卷 `ba_sandbox_data`。
+1. 在沙盘仓库运行 `npm ci`、`npm ci --prefix server`、`npm test` 和 `npm run build`。Actions 还会检查 nginx 配置。测试用临时数据目录，不需要真实回放。
+2. 合并到 `main` 后，等 web 和 sync 两个镜像都发布成功。从同一轮 Actions 输出复制两个镜像的 SHA 标签。
+3. 在 meta-infra 中用一个变更同时更新两个标签。保留 `ba_sandbox_data` 外部卷和 `/srv/ba-sandbox/game` 只读挂载。检查配置差异，合并后由 doco-cd 更新容器。同步服务重启期间，在线用户会短暂断开。
+4. 检查首页和 `/ws/health`，并按下表做一次私密房间测试。有故障时在 meta-infra 回退这一次镜像标签变更，复查两端是否恢复。保留数据卷和标牌目录。
 
-因此**在完成下面改造前，仍需按 `deploy/DEPLOY.md` 的 `./scripts/package.sh` + `scp` 更新线上代码**。
+## 验收
 
----
+| 操作 | 预期 |
+| --- | --- |
+| 普通打开首页，再次进入 | HTML、JSON 重新校验。脚本样式带哈希，地图、模型和单位库 URL 带内容版本号。未变的地图大文件可复用 |
+| 用两个独立浏览器加入同一私密房，A 上传测试回放并暂停，B 稍后加入 | B 无需刷新即可加载同一地图和时间点。切换播放、暂停、倍速和拖动后双方一致 |
+| A 开启讲解式，B 加入后自由观察再跟回 | 只有讲解师可调整进度。B 可标绘、跟随 3D 镜头。A 断线后 B 恢复回放控制。若按钮一直不可用，检查 sync 镜像是否已更新 |
+| B 断网，A 改变进度，B 重连 | B 按房间最新进度恢复。回放 GET 正常为 200，已有相同文件时可返回 304 |
+| 测试环境模拟一次下载 503，或持续失败 | 短暂失败自动重试一次，持续失败提示原因并提供“重新同步”。过期文件需重传 |
+| 上传被拒绝 | 仅本机播放，不能改写其他人的时间轴。遇到 413 时核对各层 64 MiB 上限 |
 
-## 目标形态：推代码 → 自动构建 GHCR 镜像 → Hetzner 自动上线
+排查时记录时间、浏览器、HTTP 状态码、是否已连接及哪个操作失败。避免转发房间链接、请求头或原始网络日志。不要让 CDN 共享缓存 `/ws/*`，静态缓存键需要包含查询参数。
 
-等你开始下一轮功能改进时，只需一次性做下面 **4 步**，之后在当前仓库 `git push` 就能自动出镜像、由 `meta-infra` / `doco-cd` 接管部署，彻底告别 `package.sh` 和 `scp`：
+## 独立部署
 
-### 1. 给前端补一个 `Dockerfile.web`
-在仓库根目录新增 `Dockerfile.web`（参考 `novelai-proxy-hub/Dockerfile` 的多阶段构建）：
-```dockerfile
-FROM node:22-alpine AS build
-WORKDIR /app
-COPY package.json package-lock.json ./
-RUN npm ci
-COPY . ./
-RUN npm run build
-
-FROM nginx:1.27-alpine
-COPY --from=build /app/dist /usr/share/nginx/html
-COPY deploy/nginx.conf /etc/nginx/conf.d/default.conf
-# robots.txt（若需禁止收录，可直接 COPY 进 /usr/share/nginx/html/robots.txt）
-```
-> 注意：`public/game/`（游戏标牌）不进 Git，因此构建出的前端镜像里不包含 `game/` 目录，上线时通过宿主机只读目录单独挂载进去。
-
-### 2. 加一个 GitHub Actions 自动推送两个 GHCR 镜像
-新增 `.github/workflows/docker-publish.yml`，在推送 `main`（或打 `v*` tag）时自动构建并推送：
-- `ghcr.io/exusiaiwei/ba-sandbox-web:latest`（使用 `Dockerfile.web`）
-- `ghcr.io/exusiaiwei/ba-sandbox-sync:latest`（使用 `server/Dockerfile`）
-
-平台按需构建 `linux/amd64`（若未来可能迁 Oracle ARM64，可填 `linux/amd64,linux/arm64`）。
-
-### 3. 把不进 Git 的游戏标牌固定到宿主机独立目录（一次性）
-在 Hetzner 上把当前标牌目录挪到一个干净、不会随发布包删掉的稳定路径（例如 `/srv/ba-sandbox/game`）：
-```bash
-ssh Hetzner 'sudo install -d -o exusiai -g exusiai /srv/ba-sandbox && cp -a /opt/docker/ba-sandbox/site/game /srv/ba-sandbox/game'
-```
-后续只有新增游戏标牌时才需要 `rsync` 一次 `public/game/` 到 `/srv/ba-sandbox/game/`。
-
-### 4. 更新 `meta-infra/hosts/hetzner/ba-sandbox/compose.yaml`
-把两个服务的 `image` 切到 GHCR，并只挂载标牌子目录（去掉 `pull_policy: never` 和旧 `site` 挂载）：
-```yaml
-services:
-  web:
-    image: ghcr.io/exusiaiwei/ba-sandbox-web:latest
-    container_name: ba-sandbox-web
-    restart: unless-stopped
-    volumes:
-      - /srv/ba-sandbox/game:/usr/share/nginx/html/game:ro
-    depends_on:
-      - sync
-    networks:
-      - default
-      - edge   # 切完 Caddy 后为 edge（切换前为 npm_proxy）
-
-  sync:
-    image: ghcr.io/exusiaiwei/ba-sandbox-sync:latest
-    container_name: ba-sandbox-sync
-    restart: unless-stopped
-    # 其余环境变量与 ba_sandbox_data 卷保持不变
-```
-
-> **提示**：`doco-cd` 仅在 `meta-infra` 仓库有新提交（或镜像 tag/digest 变更）时触发拉取更新。如果想做到推送 `broken_arrow/sandbox` 后全自动触发上线，建议采用两种方式之一：
-> 1. **最稳（推荐）**：GitHub Actions 推送镜像带 `sha-xxxxxx` 标签，并顺手更新 `meta-infra` 里的镜像 tag（或手动改一行 tag 推送）；
-> 2. **最省事**：沿用 `:latest`，改完代码推完镜像后由 Renovate 或在 Hetzner 轻触 `doco-cd` 拉取即可。
+游戏标牌不进入镜像。首次部署需从开发机同步 `public/game/` 到宿主机的挂载目录。无标牌时自动使用军标。通过发布包或 rsync 独立部署的实例使用 [DEPLOY.md](DEPLOY.md)，不要对 GitOps 管理的实例再运行 `npm run deploy`。

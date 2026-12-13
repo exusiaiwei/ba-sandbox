@@ -2,6 +2,9 @@
 import * as THREE from "three";
 import type * as Y from "yjs";
 import { MIN_DETECT_DIST, SMOKE_HEIGHT, type RubbleFootprint, type SmokePuff } from "./heightfield";
+import { activityBins } from "./replay-activity";
+import { downloadReplay } from "./replay-sync";
+import { ReplayColors, teamColor, type Team } from "./replay-colors";
 import { unitIcon } from "./icons";
 import type { MapEntry } from "./maps";
 import { DEFAULT_SUPPLY_R, formatDist, VIEWSHED_PRESETS, type Overlay, type ViewshedPreset } from "./overlay";
@@ -12,7 +15,6 @@ import {
   matchReplayMap,
   parseReplayStream,
   peekReplayZip,
-  playerColor,
   samplePlayerEcon,
   sampleReplayFrame,
   sampleUnitAt,
@@ -65,7 +67,6 @@ function fmtKdRatio(killPts: number, lossPts: number): { text: string; short: st
   return { text: `KD ${v.toFixed(2)}`, short: v.toFixed(2), cls };
 }
 
-const TEAM_COLOR_KEY = ["own", "enemy"] as const;
 const MAX_UNITS = 512;
 const MAX_SMOKES = 256;
 const MAX_SUPPLIES = 128;
@@ -77,7 +78,8 @@ export interface ReplayHost {
   maps(): MapEntry[];
   currentSlug(): string;
   author(): string;
-  openMap(slug: string): Promise<void>;
+  onLocalCamera(): void;
+  ensureMap(slug: string | undefined, signal: AbortSignal): Promise<void>;
   onModeChange(active: boolean): void;
   onSmokesChanged(): void;
   onRubbleChanged(): void;
@@ -125,6 +127,9 @@ export class ReplayPlayer {
   private showUnitNames = true;
   private catFilter: "all" | UnitDef["cat"] = "all";
   private killCatRole: "any" | "killer" | "victim" = "any";
+  private colors = new ReplayColors([], 0);
+  private selfByTeam: [number?, number?] = [];
+  private colorPrefKey = "";
   private teamView: "all" | 0 | 1 = "all";
   private showTeamFog = true;
   private hideUnspotted = true;
@@ -157,7 +162,9 @@ export class ReplayPlayer {
   // 房间共享回放状态
   private loadedFileId = "";
   private loadedFileName = "";
-  private loadingFileId = "";
+  private pending: { controller: AbortController; fileId: string | null } | null = null;
+  private failedFileId = "";
+  private uploadError = "";
   private observedMap: Y.Map<unknown> | null = null;
   private lastRoomPub = 0;
 
@@ -293,11 +300,16 @@ export class ReplayPlayer {
     this.bindUI();
     this.attachRoomSync();
     store.onDocChange(() => this.attachRoomSync());
+    store.onLecture(() => this.updatePermissions());
     view.onFrame(() => this.placeLabels());
   }
 
   get active(): boolean {
     return this.replay !== null;
+  }
+
+  get sharedSecond(): number | null {
+    return this.loadedFileId && this.replay ? Math.floor(this.tMs / 1000) : null;
   }
 
   /** 当前帧活跃的回放烟幕列表（供主程序与手动烟幕合并写入 HeightField） */
@@ -543,6 +555,52 @@ export class ReplayPlayer {
     this.fogMesh.visible = true;
   }
 
+  private initColors(replay: ParsedReplay) {
+    const { fightId, mapId, savedUtc, durationMs } = replay.header;
+    this.colorPrefKey = "ba:colors:" + (fightId || [mapId, savedUtc, durationMs].join("-"));
+    this.selfByTeam = [];
+    let own: Team = 0;
+    try {
+      const saved = JSON.parse(localStorage.getItem(this.colorPrefKey) ?? "null");
+      if (saved?.own === 1) own = 1;
+      for (const team of [0, 1] as const) {
+        const id = saved?.self?.[team];
+        if (typeof id === "number" && replay.players.get(id)?.team === team) this.selfByTeam[team] = id;
+      }
+    } catch { /* 隐私模式或旧设置不可读时使用默认值 */ }
+    this.applyColors(own, false);
+  }
+
+  private applyColors(own: Team, refresh = true) {
+    if (!this.replay) return;
+    this.colors = new ReplayColors(this.replay.players.values(), own, this.selfByTeam[own]);
+    const self = this.colors.self;
+    const select = $<HTMLSelectElement>("rpSelf");
+    const players = [...this.replay.players.values()].filter(p => p.team === own)
+      .sort((a, b) => a.slotIdx - b.slotIdx || a.id - b.id);
+    select.replaceChildren(...players.map(p => new Option(p.name, String(p.id))));
+    select.disabled = self === null;
+    if (self !== null) select.value = String(self);
+    for (const b of $("rpColors").querySelectorAll<HTMLButtonElement>("[data-own]")) {
+      b.setAttribute("aria-pressed", String(b.dataset.own === String(own)));
+    }
+    for (const team of [0, 1] as const) {
+      document.documentElement.style.setProperty(`--team-${team}`, teamColor(team, own));
+      $("rpPovBar").querySelector(`[data-pov="${team}"]`)!.textContent = this.colors.name(team);
+    }
+    this.overlay.setOwnTeam(own);
+    if (!refresh) return;
+    try {
+      localStorage.setItem(this.colorPrefKey, JSON.stringify({ own, self: this.selfByTeam }));
+    } catch { /* 禁用存储时仍然可以切换本次配色 */ }
+    this.sync3D();
+    this.refreshIcons();
+    this.syncSelectionOverlay();
+    this.syncLifeBar();
+    this.renderDrawer();
+    this.view.requestRender();
+  }
+
   private syncPovBtns() {
     const val = String(this.teamView);
     for (const b of $("rpPovBar").querySelectorAll<HTMLButtonElement>("button[data-pov]")) {
@@ -563,6 +621,8 @@ export class ReplayPlayer {
     if (!this.replay) return;
     for (const el of this.labelPool.values()) el.remove();
     this.labelPool.clear();
+    for (const el of this.supplyPool.values()) el.remove();
+    this.supplyPool.clear();
     if (this.frame) this.placeLabels();
     if (this.selectedNetId !== null) this.renderUnitCard();
   }
@@ -581,19 +641,62 @@ export class ReplayPlayer {
 
   // ---------- 房间共享回放同步 ----------
 
+  private updatePermissions() {
+    const locked = this.store.watchingLecture;
+    for (const el of document.querySelectorAll<HTMLButtonElement | HTMLInputElement>("#rpPlay, #rpScrub, #rpSpeed button, #rpExitBtn")) {
+      el.disabled = locked;
+    }
+    $("rpScrub").title = locked ? "讲解式下只有讲解师可以调整进度" : "";
+    if (locked) {
+      // 处理讲解开始时仍在拖动进度条、上传或解码本机文件的情况。
+      if (this.pending?.fileId === null) this.cancelLoad();
+      if (this.scrubRaf) cancelAnimationFrame(this.scrubRaf);
+      this.scrubRaf = 0;
+      this.pendingScrubMs = null;
+      this.scrubbing = false;
+      this.stopFollow();
+      if (this.replay && !this.loadedFileId) this.exit(false, true);
+      void this.applyRoomState();
+    }
+    this.syncPlayBtn();
+    this.updateSyncTag();
+  }
+
   private roomObserver = (e: Y.YMapEvent<unknown>) => {
     if (e.transaction.origin === "local-replay") return;
     void this.applyRoomState();
   };
 
+  private cancelLoad() {
+    this.pending?.controller.abort();
+    if (this.pending) this.host.setLoading(null);
+    this.pending = null;
+    this.failedFileId = "";
+    $("rpSyncError").hidden = true;
+  }
+
+  private beginLoad(fileId: string | null) {
+    this.cancelLoad();
+    const controller = new AbortController();
+    this.pending = { controller, fileId };
+    return controller.signal;
+  }
+
   private attachRoomSync() {
+    this.cancelLoad();
+    if (this.loadedFileId) this.exit(false, true);
     this.observedMap?.unobserve(this.roomObserver);
     this.observedMap = this.store.replayState;
     this.observedMap.observe(this.roomObserver);
     const p = this.store.provider;
-    if (this.store.room && p) {
+    if (p) {
+      // IndexedDB 可能先于网络返回旧回放。初次进房及每次重连，等服务端同步完成再取当前状态。
+      p.on("sync", (synced) => {
+        if (p !== this.store.provider) return;
+        this.updateSyncTag();
+        if (synced) void this.applyRoomState(true);
+      });
       if (p.synced) void this.applyRoomState();
-      else p.once("sync", () => void this.applyRoomState());
     }
     this.updateSyncTag();
   }
@@ -603,25 +706,25 @@ export class ReplayPlayer {
     return u.href;
   }
 
-  private async uploadToRoom(ab: ArrayBuffer): Promise<string> {
+  private async uploadToRoom(ab: ArrayBuffer, signal: AbortSignal): Promise<string> {
     const room = this.store.room;
     if (!room) return "";
-    try {
-      const r = await fetch(this.replayApiUrl(room.id), {
-        method: "POST",
-        headers: { "x-room-key": room.key, "content-type": "application/zip" },
-        body: ab,
-      });
-      if (!r.ok) return "";
-      const j = (await r.json()) as { fileId?: string };
-      return j.fileId ?? "";
-    } catch {
-      return "";
-    }
+    const r = await fetch(this.replayApiUrl(room.id), {
+      method: "POST",
+      headers: { "x-room-key": room.key, "content-type": "application/zip" },
+      body: ab,
+      signal,
+    });
+    if (r.status === 413) throw new Error("文件超过上传上限");
+    if (!r.ok) throw new Error(`上传失败（HTTP ${r.status}）`);
+    const j = (await r.json()) as { fileId?: string };
+    if (!j.fileId) throw new Error("服务器未返回回放编号");
+    return j.fileId;
   }
 
   private publishRoomState(force = false, exiting = false) {
-    if (!this.store.room) return;
+    // 本机回放（含上传失败）不能改写其他人的进度。
+    if (this.store.watchingLecture || !this.store.room || !this.store.provider?.synced || (!exiting && !this.loadedFileId)) return;
     const now = Date.now();
     if (!force && now - this.lastRoomPub < 110) return;
     this.lastRoomPub = now;
@@ -634,7 +737,7 @@ export class ReplayPlayer {
         rm.set("by", this.host.author());
         return;
       }
-      if (this.loadedFileId) rm.set("fileId", this.loadedFileId);
+      rm.set("fileId", this.loadedFileId);
       rm.set("fileName", this.loadedFileName);
       rm.set("mapSlug", this.host.currentSlug());
       rm.set("fightId", this.replay.header.fightId);
@@ -647,44 +750,44 @@ export class ReplayPlayer {
     this.updateSyncTag();
   }
 
-  private async applyRoomState() {
+  private async applyRoomState(retry = false) {
     const room = this.store.room;
-    if (!room) {
-      this.updateSyncTag();
-      return;
-    }
+    if (!room || !this.store.provider?.synced || this.pending?.fileId === null) return;
     const rm = this.store.replayState;
     const fileId = String(rm.get("fileId") ?? "");
+    if (this.pending?.fileId === fileId) return;
+    if (this.pending || (this.failedFileId && this.failedFileId !== fileId)) this.cancelLoad();
     if (!fileId) {
-      if (this.replay && this.loadedFileId) {
-        this.exit(false, true);
-      }
+      if (this.loadedFileId) this.exit(false, true);
       this.updateSyncTag();
       return;
     }
 
-    // 房间里的回放与本地不同：自动拉取共享 .replay.zip
     if (fileId !== this.loadedFileId) {
-      if (this.loadingFileId === fileId) return;
-      this.loadingFileId = fileId;
-      const fileName = String(rm.get("fileName") || `fight_${rm.get("fightId") || "room"}.replay.zip`);
+      if (this.failedFileId === fileId && !retry) return;
+      const reload = this.failedFileId === fileId;
+      if (this.loadedFileId) this.exit(false, true);
+      const signal = this.beginLoad(fileId);
+      const fileName = String(rm.get("fileName") || "room.replay.zip");
       this.host.setLoading(`同步房间回放 ${fileName}…`);
       try {
-        const res = await fetch(this.replayApiUrl(`${room.id}/${fileId}`), {
-          headers: { "x-room-key": room.key },
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const ab = await res.arrayBuffer();
-        if (this.loadingFileId !== fileId) return;
-        await this.loadArrayBuffer(ab, fileName, fileId, true);
+        const ab = await downloadReplay(this.replayApiUrl(`${room.id}/${fileId}`), room.key, signal,
+          () => this.host.setLoading("下载中断，正在重试…"), reload);
+        signal.throwIfAborted();
+        await this.loadArrayBuffer(ab, fileName, fileId, true, signal);
       } catch (err) {
-        console.warn("拉取房间共享回放失败:", err);
+        if (signal.aborted) return;
+        this.failedFileId = fileId;
+        $("rpSyncError").querySelector("span")!.textContent = `回放未同步 · ${(err as Error).message}`;
+        $("rpSyncError").hidden = false;
       } finally {
-        if (this.loadingFileId === fileId) this.loadingFileId = "";
-        this.host.setLoading(null);
+        if (!signal.aborted) {
+          this.pending = null;
+          this.host.setLoading(null);
+        }
       }
-      // 加载完成后再按房间最新状态对齐进度
-      if (this.loadedFileId === fileId) void this.applyRoomState();
+      // 解码期间房间可能已暂停、变速或跳转，读取最新进度。
+      if (!signal.aborted && this.loadedFileId === fileId) void this.applyRoomState();
       return;
     }
 
@@ -700,13 +803,14 @@ export class ReplayPlayer {
         remotePlaying ? remoteBase + Math.max(0, Date.now() - remoteAt) * remoteSpeed : remoteBase,
       ),
     );
+    const speedChanged = this.speed !== remoteSpeed;
     this.speed = remoteSpeed;
     this.syncSpeedBtns();
     const drift = Math.abs(this.tMs - targetT);
     const stateChanged = this.playing !== remotePlaying;
     this.playing = remotePlaying;
     this.syncPlayBtn();
-    if (!this.scrubbing && (drift > 350 || !remotePlaying || stateChanged)) {
+    if (!this.scrubbing && (drift > 350 || !remotePlaying || stateChanged || speedChanged)) {
       this.seek(targetT, !remotePlaying, true);
     }
     if (this.playing) this.startLoop();
@@ -725,52 +829,71 @@ export class ReplayPlayer {
       return;
     }
     const by = String(this.store.replayState.get("by") ?? "");
-    const synced = Boolean(this.loadedFileId);
+    const synced = Boolean(this.loadedFileId && this.store.provider?.synced);
     el.hidden = false;
     el.classList.toggle("ok", synced);
+    if (synced && this.store.lecturer !== null) {
+      el.textContent = this.store.isLecturer ? "讲解式 · 你控制时间轴" : "讲解式 · 时间轴由讲解师控制";
+      return;
+    }
     el.textContent = synced
       ? by
         ? `房间同步 · ${by}${this.playing ? " 播放" : " 暂停"}`
         : "房间同步"
-      : "仅本机（上传失败）";
+      : this.loadedFileId ? "等待房间重连…" : this.uploadError ? `仅本机（${this.uploadError}）` : "仅本机";
   }
 
   // ---------- 加载回放 ----------
 
   async loadFile(file: File) {
+    if (this.store.watchingLecture) return;
+    const signal = this.beginLoad(null);
     this.host.setLoading(`解析回放 ${file.name}…`);
     try {
       const ab = await file.arrayBuffer();
+      signal.throwIfAborted();
       let fileId = "";
+      this.uploadError = "";
       if (this.store.room) {
         this.host.setLoading(`上传并同步回放到房间（${(ab.byteLength / 1048576).toFixed(1)} MB）…`);
-        fileId = await this.uploadToRoom(ab);
+        try {
+          fileId = await this.uploadToRoom(ab, signal);
+        } catch (err) {
+          signal.throwIfAborted();
+          this.uploadError = err instanceof TypeError ? "上传中断" : (err as Error).message;
+        }
       }
-      await this.loadArrayBuffer(ab, file.name, fileId, false);
+      signal.throwIfAborted();
+      await this.loadArrayBuffer(ab, file.name, fileId, false, signal);
     } catch (err) {
-      alert(`回放加载失败：${(err as Error).message}`);
+      if (!signal.aborted) alert(`回放加载失败：${(err as Error).message}`);
     } finally {
-      this.host.setLoading(null);
+      if (!signal.aborted) {
+        this.pending = null;
+        this.host.setLoading(null);
+      }
     }
   }
 
-  private async loadArrayBuffer(ab: ArrayBuffer, fileName: string, fileId: string, fromRemote: boolean) {
+  private async loadArrayBuffer(ab: ArrayBuffer, fileName: string, fileId: string, fromRemote: boolean, signal: AbortSignal) {
     const { zip, header } = await peekReplayZip(ab);
+    signal.throwIfAborted();
     const matched = matchReplayMap(header, this.host.maps());
-    if (matched && matched.slug !== this.host.currentSlug()) {
-      this.host.setLoading(`回放地图：${matched.nameZh}，正在加载地形与建筑…`);
-      await this.host.openMap(matched.slug);
-    }
+    await this.host.ensureMap(matched?.slug, signal);
+    signal.throwIfAborted();
     const hf = this.view.hf;
     if (!hf) throw new Error("尚未加载地图");
     this.host.setLoading(`解码战局时间轴（${Math.round(header.durationMs / 60000)} 分钟）…`);
     const parsed = await parseReplayStream(zip, header, hf.H, this.overlay.caps);
+    signal.throwIfAborted();
+    if (hf !== this.view.hf) throw new Error("地图已切换，请重新加载回放");
     this.enterReplay(parsed, fileId, fileName, fromRemote);
   }
 
   private enterReplay(parsed: ParsedReplay, fileId: string, fileName: string, fromRemote: boolean) {
     this.exit(true, true);
     this.replay = parsed;
+    this.initColors(parsed);
     this.loadedFileId = fileId;
     this.loadedFileName = fileName;
     this.anomalies = null;
@@ -824,6 +947,7 @@ export class ReplayPlayer {
     scrub.value = String(this.tMs);
     $("rpDur").textContent = fmtTime(parsed.header.durationMs);
     this.renderPhaseTicks();
+    this.renderActivity();
     this.syncLifeBar();
     this.syncPovBtns();
     this.syncCatBtns();
@@ -832,9 +956,55 @@ export class ReplayPlayer {
     this.renderDrawer();
     this.host.onModeChange(true);
     this.seek(this.tMs, true, true);
-    if (!fromRemote) this.publishRoomState(true);
+    if (!fromRemote && fileId) this.publishRoomState(true);
     else this.updateSyncTag();
     if (this.playing) this.startLoop();
+  }
+
+  private renderActivity() {
+    if (!this.replay) return;
+    const { header, kills, capEvents } = this.replay;
+    const bins = activityBins(header.durationMs, kills, capEvents);
+    const peak = Math.max(1, ...bins.map(b => b.kills[0] + b.kills[1]));
+    const bar = $("rpActivity");
+    const hint = $("rpActivityHint");
+    bar.replaceChildren();
+    hint.hidden = true;
+    const points = this.overlay.caps.map(c => c.label[0]);
+    bins.forEach(b => {
+      const col = document.createElement("div");
+      col.style.flexGrow = String(b.to - b.from);
+      for (const team of [0, 1] as const) {
+        const part = document.createElement("i");
+        part.className = "t" + team;
+        part.style.height = (b.kills[team] * 100 / peak) + "%";
+        col.append(part);
+      }
+      const last = b.changes.at(-1);
+      if (last) {
+        const marker = document.createElement("b");
+        if (last.owner !== -1) marker.className = "t" + last.owner;
+        col.append(marker);
+      }
+      col.onpointerenter = () => {
+        const changes = b.changes.map(c => {
+          const side = c.owner === -1 ? "中立" : this.colors.name(c.owner);
+          return fmtTime(c.t) + "  " + (points[c.capIdx] ?? c.capIdx + 1) + " → " + side;
+        });
+        hint.textContent = [
+          `${fmtTime(b.from)} – ${fmtTime(b.to)}　击毁`,
+          `${this.colors.name(0)}  ${b.kills[0]}　${this.colors.name(1)}  ${b.kills[1]}`,
+          ...changes.slice(0, 4),
+          ...(changes.length > 4 ? [`另有 ${changes.length - 4} 次占点变化`] : []),
+          this.store.watchingLecture ? "进度由讲解师控制" : "点击跳到这段开头",
+        ].join("\n");
+        hint.style.left = `${(b.from + b.to) * 50 / Math.max(1, header.durationMs)}%`;
+        hint.hidden = false;
+      };
+      col.onclick = () => this.seek(b.from, true, false, true);
+      bar.append(col);
+    });
+    bar.onpointerleave = () => { hint.hidden = true; };
   }
 
   private renderPhaseTicks() {
@@ -868,7 +1038,7 @@ export class ReplayPlayer {
     bar.hidden = false;
     bar.style.left = `${left.toFixed(2)}%`;
     bar.style.width = `${Math.max(0.6, right - left).toFixed(2)}%`;
-    bar.style.setProperty("--lc", playerColor(this.replay, tr.clientId, tr.team));
+    bar.style.setProperty("--lc", this.colors.player(tr.clientId, tr.team));
   }
 
   private syncCatBtns() {
@@ -878,6 +1048,8 @@ export class ReplayPlayer {
   }
 
   exit(silent = false, fromRemote = false) {
+    if (!fromRemote && this.store.watchingLecture) return;
+    if (!silent) this.cancelLoad();
     const hadSynced = Boolean(this.loadedFileId);
     this.stopLoop();
     if (this.scrubRaf) {
@@ -887,6 +1059,9 @@ export class ReplayPlayer {
     this.scrubbing = false;
     this.pendingScrubMs = null;
     this.replay = null;
+    this.overlay.setOwnTeam(0);
+    document.documentElement.style.removeProperty("--team-0");
+    document.documentElement.style.removeProperty("--team-1");
     this.frame = null;
     this.anomalies = null;
     this.resolvedBuildings = [];
@@ -918,6 +1093,8 @@ export class ReplayPlayer {
     this.supplyPool.clear();
     this.labelRoot.hidden = true;
     $("replayDock").hidden = true;
+    $("rpActivity").replaceChildren();
+    $("rpActivityHint").hidden = true;
     $("replayDrawer").hidden = true;
     $("replayCard").hidden = true;
     $("rpLifeBar").hidden = true;
@@ -935,6 +1112,7 @@ export class ReplayPlayer {
   }
 
   togglePlay(fromRemote = false) {
+    if (!fromRemote && this.store.watchingLecture) return;
     if (!this.replay) return;
     this.playing = !this.playing;
     if (this.playing && this.tMs >= this.replay.header.durationMs - 100) this.tMs = 0;
@@ -948,13 +1126,17 @@ export class ReplayPlayer {
   }
 
   setSpeed(v: number, fromRemote = false) {
+    if (!fromRemote && this.store.watchingLecture) return;
+    this.lastPerf = performance.now();
     this.speed = v;
     this.syncSpeedBtns();
     if (!fromRemote) this.publishRoomState(true);
   }
 
   seek(tMs: number, updateOverlay = false, fromRemote = false, forcePub = false, skipScrubInput = false) {
+    if (!fromRemote && this.store.watchingLecture) return;
     if (!this.replay) return;
+    this.lastPerf = performance.now();
     this.tMs = Math.max(0, Math.min(this.replay.header.durationMs, tMs));
     this.frame = sampleReplayFrame(this.replay, this.tMs);
     this.sync3D(true);
@@ -969,6 +1151,7 @@ export class ReplayPlayer {
 
   /** 拖动进度条期间的轻量逐帧采样：不重设 slider.value、不阻塞全队战争迷雾与出勤表重建，消除滑块抖动 */
   private scheduleScrub(targetMs: number) {
+    if (this.store.watchingLecture) return;
     if (!this.replay) return;
     this.pendingScrubMs = Math.max(0, Math.min(this.replay.header.durationMs, targetMs));
     $("rpTime").textContent = fmtTime(this.pendingScrubMs);
@@ -995,6 +1178,7 @@ export class ReplayPlayer {
   }
 
   private commitScrub(targetMs: number) {
+    if (this.store.watchingLecture) return;
     if (this.scrubRaf) {
       cancelAnimationFrame(this.scrubRaf);
       this.scrubRaf = 0;
@@ -1022,7 +1206,9 @@ export class ReplayPlayer {
         this.rafId = 0;
         return;
       }
-      const dt = Math.min(100, now - this.lastPerf);
+      // 共享播放按实际经过时间推进，低帧率和后台标签恢复时不能丢掉整段时间。
+      const elapsed = Math.max(0, now - this.lastPerf);
+      const dt = this.loadedFileId ? elapsed : Math.min(100, elapsed);
       this.lastPerf = now;
       if (this.scrubbing) {
         // 拖动进度条时暂停推进并禁止回写 slider.value，松手后从新位置无缝续播
@@ -1082,7 +1268,7 @@ export class ReplayPlayer {
     const dummy = new THREE.Object3D();
     const col = new THREE.Color();
 
-    // 0. 同步占领点实时归属颜色（中立黄 / Alpha 蓝 / Bravo 红）与实时拆楼坍塌状态
+    // 0. 同步占领点实时归属颜色与实时拆楼坍塌状态
     this.overlay.setCapOwners(f.capOwners);
     let bCount = 0;
     for (const b of this.resolvedBuildings) {
@@ -1168,7 +1354,7 @@ export class ReplayPlayer {
         dummy.rotation.set(0, 0, 0);
         dummy.scale.set(1, 1, 1);
         dummy.updateMatrix();
-        col.set(playerColor(r, s.clientId, s.team));
+        col.set(this.colors.player(s.clientId, s.team));
         this.supplyRingMesh.setMatrixAt(supIdx, dummy.matrix);
         this.supplyRingMesh.setColorAt(supIdx, col);
         this.supplyFillMesh.setMatrixAt(supIdx, dummy.matrix);
@@ -1207,7 +1393,7 @@ export class ReplayPlayer {
       if (this.enemyVis(u.track.netId, u.track.team) === "hide") continue;
       if (this.filterPlayerId !== null && u.track.clientId !== this.filterPlayerId) continue;
       if (!hf.inside(u.x, u.y)) continue;
-      const pHex = playerColor(r, u.track.clientId, u.track.team);
+      const pHex = this.colors.player(u.track.clientId, u.track.team);
       const g = hf.meshHeight(u.x, u.y) * e;
       const alt = Math.max(0, u.elev - hf.ground(u.x, u.y));
       const y3 = g + (alt > 8 ? alt : 2.2);
@@ -1240,14 +1426,14 @@ export class ReplayPlayer {
         const fade = Math.max(0.2, 1 - sh.ageMs / 1400);
         const ga = hf.meshHeight(sh.ax, sh.ay) * e + Math.max(3, sh.ae - hf.ground(sh.ax, sh.ay));
         const gb = hf.meshHeight(sh.bx, sh.by) * e + Math.max(3, sh.be - hf.ground(sh.bx, sh.by));
-        const c = col.set(shooter ? playerColor(r, shooter.clientId, sh.team) : sh.team === 0 ? "#3b82f6" : "#ef4444");
+        const c = col.set(shooter ? this.colors.player(shooter.clientId, sh.team) : teamColor(sh.team, this.colors.own));
         pushLine(sh.ax, ga, sh.ay, sh.bx, gb, sh.by, c.r * fade, c.g * fade, c.b * fade, 1.0 * fade, 0.88 * fade, 0.35 * fade);
       }
       for (const m of f.missiles) {
         if (!hf.inside(m.x, m.y)) continue;
         const gy0 = hf.meshHeight(m.px, m.py) * e + Math.max(4, m.pe - hf.ground(m.px, m.py));
         const gy1 = hf.meshHeight(m.x, m.y) * e + Math.max(4, m.elev - hf.ground(m.x, m.y));
-        const c = col.set(playerColor(r, m.track.clientId, m.track.team));
+        const c = col.set(this.colors.player(m.track.clientId, m.track.team));
         pushLine(m.px, gy0, m.py, m.x, gy1, m.y, c.r, c.g, c.b, 1.0, 1.0, 1.0);
       }
     }
@@ -1280,6 +1466,9 @@ export class ReplayPlayer {
     const h = this.view.canvas.clientHeight;
     const mpp = this.view.metersPerPixel();
     const compact = mpp > 4.2;
+    const brief = document.body.classList.contains("brief");
+    // 深色模式下，近景保留不重叠的文字，兵牌始终保留。使用投影坐标，避免逐帧读取 DOM 尺寸。
+    const nameBoxes: { x: number; y: number; half: number }[] = [];
     const visibleUnits = new Set<number>();
 
     for (const u of this.frame.units) {
@@ -1297,8 +1486,8 @@ export class ReplayPlayer {
       let el = this.labelPool.get(nid);
       if (!el) {
         const def = trackUnitDef(u.track);
-        const colKey = TEAM_COLOR_KEY[u.track.team];
-        const pHex = playerColor(r, u.track.clientId, u.track.team);
+        const colKey = this.colors.key(u.track.team);
+        const pHex = this.colors.player(u.track.clientId, u.track.team);
         const pl = r.players.get(u.track.clientId);
         el = document.createElement("div");
         el.className = "rlbl";
@@ -1317,7 +1506,13 @@ export class ReplayPlayer {
       el.classList.toggle("fire", u.firing);
       el.classList.toggle("dim", dimmed);
       el.classList.toggle("unspotted", visState === "ghost");
-      el.classList.toggle("compact", !sel && (!this.showUnitNames || (compact && !u.firing)));
+      let hideName = !this.showUnitNames || (compact && (brief || !u.firing));
+      if (brief && !hideName) {
+        const half = Math.max(24, (el.querySelector(".nm")?.textContent?.length ?? 0) * 3.2 + 6);
+        hideName = !sel && nameBoxes.some(b => Math.abs(p.y - b.y) < 19 && Math.abs(p.x - b.x) < half + b.half);
+        if (!hideName) nameBoxes.push({ x: p.x, y: p.y, half });
+      }
+      el.classList.toggle("compact", !sel && hideName);
     }
 
     for (const [nid, el] of this.labelPool) {
@@ -1336,7 +1531,7 @@ export class ReplayPlayer {
         if (!on) continue;
         visibleSup.add(s.netId);
         let el = this.supplyPool.get(s.netId);
-        const pHex = playerColor(r, s.clientId, s.team);
+        const pHex = this.colors.player(s.clientId, s.team);
         const pl = r.players.get(s.clientId);
         if (!el) {
           el = document.createElement("div");
@@ -1421,7 +1616,7 @@ export class ReplayPlayer {
     }
     const su: SampledUnit = { track, ...sample, firing: false };
     const { eye, inBuilding, footprints } = this.resolveUnitEye(su);
-    const pHex = playerColor(this.replay, track.clientId, track.team);
+    const pHex = this.colors.player(track.clientId, track.team);
     this.overlay.showReplayUnit(def, [sample.x, sample.y], eye, inBuilding, pHex, {
       ...this.inspectOpts,
       fast,
@@ -1467,9 +1662,9 @@ export class ReplayPlayer {
     }
     const sample = sampleUnitAt(track, this.tMs);
     const pl = this.replay.players.get(track.clientId);
-    const pHex = playerColor(this.replay, track.clientId, track.team);
-    const teamTag = track.team === 0 ? "Alpha 蓝方" : "Bravo 红方";
-    const colKey = TEAM_COLOR_KEY[track.team];
+    const pHex = this.colors.player(track.clientId, track.team);
+    const teamTag = this.colors.name(track.team);
+    const colKey = this.colors.key(track.team);
     const km = (v: number) => (v > 0 ? formatDist(v) : "—");
     const presetOpts = VIEWSHED_PRESETS
       .map((p) => `<option value="${p.id}"${this.inspectOpts.preset === p.id ? " selected" : ""}>${esc(p.label)}</option>`)
@@ -1501,7 +1696,7 @@ export class ReplayPlayer {
         <span class="ms">${unitIcon(def, colKey, 28, pHex)}</span>
         <div class="uc-title">
           <h3>${esc(def.name)}</h3>
-          <div class="sub"><i class="pdot" style="background:${pHex}"></i>${teamTag} · <span style="color:${pHex}">${esc(pl?.name ?? "未知玩家")}</span> · ${track.cost || def.cost} 点</div>
+          <div class="sub"><i class="pdot" style="background:${pHex}"></i>${teamTag} · <span style="color:color-mix(in srgb, ${pHex}, white 48%)">${esc(pl?.name ?? "未知玩家")}</span> · ${track.cost || def.cost} 点</div>
           <div class="sub">${NATION_ZH[def.nation] ?? ""} · ${CAT_ZH[def.cat] ?? def.cat} · 出动 ${fmtTime(track.spawnMs)} · ${lifeTxt}</div>
         </div>
         <button type="button" class="icon uc-close" data-act="close" aria-label="关闭">${UI_ICONS.close}</button>
@@ -1546,6 +1741,7 @@ export class ReplayPlayer {
       this.flyToPoint(s.x, s.y, 1200);
     });
     card.querySelector('[data-act="follow"]')?.addEventListener("click", () => {
+      this.host.onLocalCamera();
       this.followSelected = !this.followSelected;
       if (this.followSelected) {
         const s = sampleUnitAt(track, this.tMs);
@@ -1568,6 +1764,7 @@ export class ReplayPlayer {
   }
 
   private flyToPoint(x: number, y: number, h2d = 1400) {
+    this.host.onLocalCamera();
     this.view.flyTo({ mode: this.view.mode, t: [x, y], h: h2d, o: [0, 750, 750] });
   }
 
@@ -1578,7 +1775,7 @@ export class ReplayPlayer {
     b.innerHTML = this.playing
       ? `<svg class="ico" width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>`
       : `<svg class="ico" width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>`;
-    b.title = this.playing ? "暂停（Space，房间内全员同步）" : "播放（Space，房间内全员同步）";
+    b.title = this.store.watchingLecture ? "播放和暂停由讲解师控制" : this.playing ? "暂停（Space，房间内全员同步）" : "播放（Space，房间内全员同步）";
   }
 
   private syncSpeedBtns() {
@@ -1658,7 +1855,7 @@ export class ReplayPlayer {
         else if (o === 1) c1++;
         else cn++;
       }
-      capEl.innerHTML = `<span class="ck">占点控制</span><span class="cv"><i class="cd c0"></i>蓝 <b>${c0}</b><i class="cd cn"></i>中立 <b>${cn}</b><i class="cd c1"></i>红 <b>${c1}</b></span>`;
+      capEl.innerHTML = `<span class="ck">占点控制</span><span class="cv"><i class="cd c0"></i>${this.colors.own === 0 ? "我方" : "敌方"} <b>${c0}</b><i class="cd cn"></i>中立 <b>${cn}</b><i class="cd c1"></i>${this.colors.own === 1 ? "我方" : "敌方"} <b>${c1}</b></span>`;
     }
 
     const body = $("rpBody");
@@ -1703,7 +1900,7 @@ export class ReplayPlayer {
           return `
           <button type="button" class="rp-prow${this.filterPlayerId === p.id ? " on" : ""}" data-pid="${p.id}">
             <div class="rp-ptop">
-              <span class="pn"><i class="pdot" style="background:${p.color}"></i><span class="pname">${esc(p.name)}</span></span>
+              <span class="pn"><i class="pdot" style="background:${this.colors.player(p.id, p.team)}"></i><span class="pname">${esc(p.name)}</span>${p.id === this.colors.self ? '<small class="rp-me">我</small>' : ""}</span>
               ${p.elo ? `<span class="pelo" title="对局初始 Elo">${p.elo}</span>` : ""}
               <span class="kd-pill zero" data-kd-pill="${p.id}">KD —</span>
             </div>
@@ -1735,12 +1932,12 @@ export class ReplayPlayer {
           </div>
           <div class="rp-kd-cols">
             <div class="rp-kd-side a">
-              <div class="ks-top"><span class="t0">Alpha 蓝</span><b class="rp-pct t0" id="rpKdAPct">50%</b></div>
+              <div class="ks-top"><span class="t0">${this.colors.name(0)}</span><b class="rp-pct t0" id="rpKdAPct">50%</b></div>
               <div class="ks-mid">KD <strong id="rpKdARat">—</strong></div>
               <div class="ks-sub" id="rpKdAPts">0点 · 0杀</div>
             </div>
             <div class="rp-kd-side b">
-              <div class="ks-top"><b class="rp-pct t1" id="rpKdBPct">50%</b><span class="t1">Bravo 红</span></div>
+              <div class="ks-top"><b class="rp-pct t1" id="rpKdBPct">50%</b><span class="t1">${this.colors.name(1)}</span></div>
               <div class="ks-mid">KD <strong id="rpKdBRat">—</strong></div>
               <div class="ks-sub" id="rpKdBPts">0点 · 0杀</div>
             </div>
@@ -1753,9 +1950,9 @@ export class ReplayPlayer {
           ${r.capCount > 0 ? `<div class="rp-cap-strip" id="rpCapStrip"></div>` : ""}
         </div>
         ${this.filterPlayerId !== null ? `<button type="button" class="rp-clear-filter" id="rpClearFilter">已筛选单人视角 · 点击恢复全员</button>` : ""}
-        ${this.teamView === 1
-          ? `${renderTeam("Bravo 红方", "t1", bravos)}${renderTeam("Alpha 蓝方", "t0", alphas)}`
-          : `${renderTeam("Alpha 蓝方", "t0", alphas)}${renderTeam("Bravo 红方", "t1", bravos)}`}
+        ${(this.teamView === "all" ? this.colors.own : this.teamView) === 1
+          ? `${renderTeam(this.colors.name(1), "t1", bravos)}${renderTeam(this.colors.name(0), "t0", alphas)}`
+          : `${renderTeam(this.colors.name(0), "t0", alphas)}${renderTeam(this.colors.name(1), "t1", bravos)}`}
         <div class="rp-tip">已排除返航退场（RTB），并同步还原单位武器改型、炮击烟幕与实时拆楼。快捷键：Space 播/停 · ←/→ 跳 10s · [/] 变速。</div>`;
 
       this.updateLiveStatsUI(true);
@@ -1811,13 +2008,13 @@ export class ReplayPlayer {
         const vd = trackUnitDef(vu);
         const kp = ku && r.players.get(ku.clientId);
         const vp = vu && r.players.get(vu.clientId);
-        const kc = ku ? playerColor(r, ku.clientId, ku.team) : "#a3a198";
-        const vc = vu ? playerColor(r, vu.clientId, vu.team) : "#a3a198";
+        const kc = ku ? this.colors.player(ku.clientId, ku.team) : "#a3a198";
+        const vc = vu ? this.colors.player(vu.clientId, vu.team) : "#a3a198";
         const highCls = k.victimCost >= 200 ? " hi" : "";
         return `<button type="button" class="rp-krow${highCls}" data-kidx="${idx}">
           <span class="kt">${fmtTime(k.t)}</span>
           <span class="km">
-            <span class="kline"><b style="color:${kc}">${esc(kd?.name ?? (k.killerNetId ? `#${k.killerNetId}` : "未知"))}</b><em>→</em><b style="color:${vc}">${esc(vd?.name ?? `#${k.victimNetId}`)}</b></span>
+            <span class="kline"><b style="color:color-mix(in srgb, ${kc}, white 48%)">${esc(kd?.name ?? (k.killerNetId ? `#${k.killerNetId}` : "未知"))}</b><em>→</em><b style="color:color-mix(in srgb, ${vc}, white 48%)">${esc(vd?.name ?? `#${k.victimNetId}`)}</b></span>
             <span class="ksub"><small>${esc(kp?.name ?? "")}${kp && vp ? " → " : ""}${esc(vp?.name ?? "")}</small>${k.victimCost ? `<span class="kcost${highCls}">${k.victimCost}点</span>` : ""}</span>
           </span>
         </button>`;
@@ -1826,7 +2023,7 @@ export class ReplayPlayer {
         <div class="rp-kbar">
           <button type="button" class="rp-chip${this.killHighOnly ? " on" : ""}" id="rpKillHigh">高价值 ≥200点</button>
           ${this.catFilter !== "all" ? `<button type="button" class="rp-chip on" id="rpKillCatRole" title="点击切换：全部相关 → 作为击杀方 → 作为阵亡方">${CAT_ZH[this.catFilter]}·${roleTxt}</button>` : ""}
-          ${fPl ? `<button type="button" class="rp-chip${this.killFollowPlayer ? " on" : ""}" id="rpKillPl"><i class="pdot" style="background:${fPl.color}"></i>${esc(fPl.name)}</button>` : ""}
+          ${fPl ? `<button type="button" class="rp-chip${this.killFollowPlayer ? " on" : ""}" id="rpKillPl"><i class="pdot" style="background:${this.colors.player(fPl.id, fPl.team)}"></i>${esc(fPl.name)}</button>` : ""}
           <span class="rp-kcnt">${filtered.length}/${r.kills.length}</span>
         </div>
         <div class="rp-klist">${rows || `<div class="rp-empty">当前筛选条件下无击杀记录</div>`}</div>`;
@@ -1845,7 +2042,7 @@ export class ReplayPlayer {
       body.querySelectorAll<HTMLButtonElement>(".rp-krow").forEach((b) => {
         b.onclick = () => {
           const k = r.kills[Number(b.dataset.kidx)];
-          if (!k) return;
+          if (!k || this.store.watchingLecture) return;
           this.playing = false;
           this.syncPlayBtn();
           this.seek(Math.max(0, k.t - 1200), true, false, true);
@@ -1866,10 +2063,10 @@ export class ReplayPlayer {
       });
       const fPl = this.filterPlayerId !== null ? r.players.get(this.filterPlayerId) : null;
       const totHtml = this.teamView === 0
-        ? `Alpha 蓝出勤 <b class="t0">${sum.totalAlpha}</b>`
+        ? `${this.colors.name(0)}出勤 <b class="t0">${sum.totalAlpha}</b>`
         : this.teamView === 1
-          ? `Bravo 红出勤 <b class="t1">${sum.totalBravo}</b>`
-          : `蓝 <b class="t0">${sum.totalAlpha}</b> / 红 <b class="t1">${sum.totalBravo}</b>`;
+          ? `${this.colors.name(1)}出勤 <b class="t1">${sum.totalBravo}</b>`
+          : `${this.colors.name(0)} <b class="t0">${sum.totalAlpha}</b> / ${this.colors.name(1)} <b class="t1">${sum.totalBravo}</b>`;
       const catCells = CAT_ORDER.map((c) => {
         const st = sum.byCat[c];
         const val = this.teamView === 0
@@ -1884,8 +2081,8 @@ export class ReplayPlayer {
       const rowsHtml = sum.rows.map((row, idx) => {
         const base = unitDef(row.unitId);
         const def = base ? trackUnitDef(r.unitByNetId.get(row.netIds[0])) ?? base : undefined;
-        const colKey = TEAM_COLOR_KEY[row.team];
-        const hex = row.team === 0 ? "#60a5fa" : "#f87171";
+        const colKey = this.colors.key(row.team);
+        const hex = fPl ? this.colors.player(fPl.id, fPl.team) : teamColor(row.team, this.colors.own);
         const kd = fmtKdRatio(row.killPts, row.lossPts);
         return `<button type="button" class="rp-srow" data-sidx="${idx}">
           <span class="ms">${def ? unitIcon(def, colKey, 16, hex) : "?"}</span>
@@ -1946,6 +2143,7 @@ export class ReplayPlayer {
           if (!tr) return;
           const s = sampleUnitAt(tr, this.tMs);
           if (!s) {
+            if (this.store.watchingLecture) return;
             this.playing = false;
             this.syncPlayBtn();
             this.seek(tr.spawnMs + 500, true, false, true);
@@ -1974,11 +2172,11 @@ export class ReplayPlayer {
              const sd = trackUnitDef(su);
              const td = trackUnitDef(tu);
              const sp = su && r.players.get(su.clientId);
-             const sc = su ? playerColor(r, su.clientId, su.team) : "#a3a198";
+             const sc = su ? this.colors.player(su.clientId, su.team) : "#a3a198";
              const badge = a.kind === "smoke" ? `<span class="badge bad">穿烟 ${formatDist(a.smokeMeters)}</span>` : `<span class="badge warn">深林 ${formatDist(a.forestMeters)}</span>`;
              return `<button type="button" class="rp-arow" data-aidx="${idx}">
                <div class="ra-top"><span class="kt">${fmtTime(a.t)}</span>${badge}<span class="ra-cnt">×${a.shotCount}</span></div>
-               <div class="ra-main"><b style="color:${sc}">${esc(sp?.name ?? "")} · ${esc(sd?.name ?? `#${a.shooterNetId}`)}</b> → ${esc(td?.name ?? `#${a.targetNetId}`)}</div>
+               <div class="ra-main"><b style="color:color-mix(in srgb, ${sc}, white 48%)">${esc(sp?.name ?? "")} · ${esc(sd?.name ?? `#${a.shooterNetId}`)}</b> → ${esc(td?.name ?? `#${a.targetNetId}`)}</div>
                <div class="ra-sub">距 ${formatDist(a.dist)} · 需视野 ${formatDist(a.requiredOptics)}（单位视野 ${formatDist(a.shooterOptics)}）</div>
              </button>`;
            }).join("")}</div>`;
@@ -1994,7 +2192,7 @@ export class ReplayPlayer {
     body.querySelectorAll<HTMLButtonElement>(".rp-arow").forEach((b) => {
       b.onclick = () => {
         const a = this.anomalies?.[Number(b.dataset.aidx)];
-        if (!a) return;
+        if (!a || this.store.watchingLecture) return;
         this.playing = false;
         this.syncPlayBtn();
         this.seek(a.t, true, false, true);
@@ -2013,6 +2211,7 @@ export class ReplayPlayer {
     });
     const scrub = $<HTMLInputElement>("rpScrub");
     const beginScrub = () => {
+      if (this.store.watchingLecture) return;
       this.scrubbing = true;
     };
     const endScrubPointer = () => {
@@ -2064,7 +2263,24 @@ export class ReplayPlayer {
     $("rpDrawerBtn").onclick = () => {
       this.setDrawerOpen(!this.drawerOpen);
     };
+    $("rpRetry").onclick = () => {
+      if (!this.store.provider?.synced) {
+        $("rpSyncError").querySelector("span")!.textContent = "正在重连房间，连接恢复后会自动重试";
+        return;
+      }
+      void this.applyRoomState(true);
+    };
+    $("rpDismiss").onclick = () => { $("rpSyncError").hidden = true; };
     $("rpExitBtn").onclick = () => this.exit();
+    $("rpColors").addEventListener("click", e => {
+      const side = (e.target as HTMLElement).closest<HTMLButtonElement>("[data-own]")?.dataset.own;
+      if (side && side !== String(this.colors.own)) this.applyColors(side === "1" ? 1 : 0);
+    });
+    $<HTMLSelectElement>("rpSelf").onchange = e => {
+      const own = this.colors.own;
+      this.selfByTeam[own] = Number((e.target as HTMLSelectElement).value);
+      this.applyColors(own);
+    };
     $("rpPovBar").addEventListener("click", (e) => {
       const b = (e.target as HTMLElement).closest<HTMLButtonElement>("button[data-pov]");
       if (!b) return;

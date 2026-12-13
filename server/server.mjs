@@ -33,7 +33,15 @@ const DEFAULT_ROOM_TITLES = (process.env.DEFAULT_ROOMS ?? "战术复盘室 1,战
   .map((s) => s.trim())
   .filter(Boolean);
 
-const MSG_SYNC = 0, MSG_AWARENESS = 1;
+// y-websocket 扩展帧 4。客户端请求 0 查询、1 开始、2 结束。服务端返回 0 或讲解师 clientID + 1。
+const MSG_SYNC = 0, MSG_AWARENESS = 1, MSG_LECTURE = 4, MSG_CHAT = 5;
+
+function chatFrame(event) {
+  const enc = encoding.createEncoder();
+  encoding.writeVarUint(enc, MSG_CHAT);
+  encoding.writeVarString(enc, JSON.stringify(event));
+  return encoding.toUint8Array(enc);
+}
 const ROOM_RE = /^\/ws\/([0-9a-f]{32})$/;
 const REPLAY_POST_RE = /^\/ws\/replays\/([0-9a-f]{32})$/;
 const REPLAY_GET_RE = /^\/ws\/replays\/([0-9a-f]{32})\/([0-9a-f]{32})$/;
@@ -99,6 +107,11 @@ class Room {
     this.awareness.setLocalState(null);
     /** @type {Map<import("ws").WebSocket, Set<number>>} */
     this.conns = new Map();
+    // 讲解席位只跟随当前连接，不写进 ydoc 或 IndexedDB。
+    this.lecturer = null;
+    // 临时聊天独立于标绘和回放。只在内存保留最近 50 条，最后一人离开即清空。
+    this.chat = [];
+    this.chatSequence = 0;
     this.readonly = false;
     this.saveTimer = null;
     this.unloadTimer = null;
@@ -120,6 +133,10 @@ class Room {
       const ids = this.conns.get(origin);
       if (ids) {
         for (const c of added) ids.add(c);
+        // 重连的成员有旧时钟，awareness 会报告 updated 而非 added。
+        for (const c of updated) {
+          if (!ids.has(c) && ![...this.conns.values()].some(other => other.has(c))) ids.add(c);
+        }
         for (const c of removed) ids.delete(c);
       }
       const enc = encoding.createEncoder();
@@ -173,6 +190,48 @@ class Room {
     }
   }
 
+  sendLectureState() {
+    const enc = encoding.createEncoder();
+    encoding.writeVarUint(enc, MSG_LECTURE);
+    encoding.writeVarUint(enc, this.lecturer ? this.lecturer.id + 1 : 0);
+    const msg = encoding.toUint8Array(enc);
+    for (const ws of this.conns.keys()) if (ws.lectureClient) send(ws, msg);
+  }
+
+  receiveChat(ws, dec, size) {
+    // 0 订阅，1 发言。旧客户端不会收到不认识的扩展帧。
+    const action = decoding.readVarUint(dec);
+    if (action === 0 && !ws.chatTimes) {
+      ws.chatTimes = [];
+      send(ws, chatFrame({ history: this.chat }));
+      return;
+    }
+    if (action !== 1 || !ws.chatTimes) return;
+    const reject = (error) => send(ws, chatFrame({ error }));
+    if (size > 1024) return reject("消息太长了，最多 200 字");
+    const second = decoding.readVarUint(dec);
+    const text = decoding.readVarString(dec).trim();
+    if (!text || text.length > 200) return reject("请输入 1 到 200 字");
+    const id = this.conns.get(ws)?.values().next().value;
+    const user = this.awareness.getStates().get(id)?.user;
+    if (!user || typeof user.name !== "string") return reject("正在同步成员信息，请稍后再发");
+    const now = Date.now();
+    ws.chatTimes = ws.chatTimes.filter(t => now - t < 4000);
+    if (ws.chatTimes.length >= 5) return reject("发得太快了，稍等几秒再发");
+    ws.chatTimes.push(now);
+    const message = {
+      seq: ++this.chatSequence, id, text, at: now,
+      name: user.name.trim().slice(0, 16) || "队员",
+      color: typeof user.color === "string" && /^#[0-9a-f]{6}$/i.test(user.color) ? user.color : "#d7d9d3",
+      lecturer: this.lecturer?.ws === ws,
+      replay: second > 0 && second <= 86401 && this.doc.getMap("replay").get("fileId") ? second - 1 : null,
+    };
+    this.chat.push(message);
+    if (this.chat.length > 50) this.chat.shift();
+    const frame = chatFrame({ message });
+    for (const peer of this.conns.keys()) if (peer.chatTimes) send(peer, frame);
+  }
+
   message(ws, data) {
     const dec = decoding.createDecoder(data);
     const type = decoding.readVarUint(dec);
@@ -181,8 +240,32 @@ class Room {
       if (this.readonly && decoding.peekVarUint(dec) !== syncProtocol.messageYjsSyncStep1) return;
       const enc = encoding.createEncoder();
       encoding.writeVarUint(enc, MSG_SYNC);
-      syncProtocol.readSyncMessage(dec, enc, this.doc, ws);
+      const read = () => syncProtocol.readSyncMessage(dec, enc, this.doc, ws);
+      if (this.lecturer && this.lecturer.ws !== ws && decoding.peekVarUint(dec) !== syncProtocol.messageYjsSyncStep1) {
+        // 兼容旧客户端及重连时积压的更新。标绘照常合并，时间轴在同一事务内恢复，避免广播中间状态。
+        const replay = this.doc.getMap("replay");
+        const before = new Map(replay);
+        this.doc.transact(() => {
+          read();
+          for (const key of replay.keys()) if (!before.has(key)) replay.delete(key);
+          for (const [key, value] of before) {
+            if (!replay.has(key) || replay.get(key) !== value) replay.set(key, value);
+          }
+        }, ws);
+      } else read();
       if (encoding.length(enc) > 1) send(ws, encoding.toUint8Array(enc));
+    } else if (type === MSG_CHAT) {
+      this.receiveChat(ws, dec, data.length);
+    } else if (type === MSG_LECTURE) {
+      ws.lectureClient = true;
+      const action = decoding.readVarUint(dec);
+      if (action === 1 && !this.lecturer && !this.readonly) {
+        const id = this.conns.get(ws)?.values().next().value;
+        if (id !== undefined) this.lecturer = { ws, id };
+      } else if (action === 2 && this.lecturer?.ws === ws) {
+        this.lecturer = null;
+      }
+      this.sendLectureState();
     } else if (type === MSG_AWARENESS) {
       awarenessProtocol.applyAwarenessUpdate(this.awareness, decoding.readVarUint8Array(dec), ws);
     }
@@ -191,8 +274,13 @@ class Room {
   leave(ws) {
     const ids = this.conns.get(ws);
     this.conns.delete(ws);
+    if (this.lecturer?.ws === ws) {
+      this.lecturer = null;
+      this.sendLectureState();
+    }
     if (ids?.size) awarenessProtocol.removeAwarenessStates(this.awareness, [...ids], null);
     if (this.conns.size === 0) {
+      this.chat.length = 0;
       this.unloadTimer = setTimeout(() => {
         if (this.conns.size) return;
         if (this.saveTimer) this.save();
@@ -398,11 +486,15 @@ const server = http.createServer(async (req, res) => {
     const fp = path.join(REPLAY_DIR, `${fileId}.replay.zip`);
     if (!fs.existsSync(fp)) return sendJson(res, 404, { error: "回放文件不存在或已过期" });
     try { fs.utimesSync(fp, new Date(), new Date()); } catch { /* ignore */ }
+    // 每次先校验房间密钥和文件是否还在，再按内容哈希复用浏览器中的 ZIP。
+    const etag = `"${fileId}"`;
+    res.setHeader("Cache-Control", "private, no-cache");
+    res.setHeader("ETag", etag);
+    if (req.headers["if-none-match"] === etag) return res.writeHead(304).end();
     const st = fs.statSync(fp);
     res.writeHead(200, {
       "content-type": "application/zip",
       "content-length": String(st.size),
-      "cache-control": "private, max-age=86400",
     });
     fs.createReadStream(fp).pipe(res);
     return;
@@ -475,4 +567,4 @@ const shutdown = () => {
 };
 process.on("SIGTERM", shutdown);
 process.on("SIGINT", shutdown);
-server.listen(PORT, () => log(`同步服务已启动：端口 ${PORT}，数据目录 ${path.resolve(DATA_DIR)}`));
+server.listen(PORT, process.env.SYNC_HOST, () => log(`同步服务已启动：端口 ${server.address().port}，数据目录 ${path.resolve(DATA_DIR)}`));

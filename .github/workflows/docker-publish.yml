@@ -13,7 +13,24 @@ env:
   OWNER: ${{ github.repository_owner }}
 
 jobs:
+  verify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npm ci --prefix server
+      - run: npm test
+      - run: npm run build
+      - name: Validate nginx configuration
+        run: docker run --rm --add-host=sync:127.0.0.1 -v "$PWD/deploy/nginx.conf:/etc/nginx/conf.d/default.conf:ro" nginx:1.27-alpine nginx -t
+
   web:
+    needs: verify
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -62,6 +79,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=web
 
   sync:
+    needs: verify
     runs-on: ubuntu-latest
     permissions:
       contents: read

@@ -16,17 +16,29 @@
       <div id="labelInput" hidden><input type="text" maxlength="60" placeholder="输入标注文字（回车确定，Esc 取消）" /></div>
     </main>
 
+    <div id="rpSyncError" role="alert" hidden>
+      <span></span>
+      <button type="button" id="rpRetry" class="primary">重新同步</button>
+      <button type="button" id="rpDismiss" class="icon" aria-label="关闭提示">×</button>
+    </div>
+
     <!-- 顶栏：悬浮双岛结构（左：地图与视角上下文 · 中：当前工具提示 · 右：撤销/房间/方案） -->
     <header id="bar">
       <div class="hud-cluster" id="hudNav">
         <div class="brand" title="断箭战术沙盘">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M4 19L12 4l8 15" /><path d="M8.5 14.5h7" />
+          <svg width="26" height="28" viewBox="0 0 28 30" fill="none" aria-hidden="true">
+            <path d="M14 1 26 23 14 17 2 23Z" fill="currentColor"/>
+            <path d="m3 26 11-5.5L25 26M14 22v6" stroke="currentColor" stroke-width="2"/>
+            <path d="M14 6v10l7 3.5Z" fill="#60492e"/>
           </svg>
           <span>断箭沙盘</span>
         </div>
         <span class="sep" aria-hidden="true"></span>
-        <select id="mapSel" aria-label="切换地图" title="切换地图"></select>
+        <div class="map-picker">
+          <strong id="mapZh" aria-hidden="true">选择地图</strong>
+          <small id="mapEn" aria-hidden="true"></small>
+          <select id="mapSel" aria-label="切换地图" title="切换地图"></select>
+        </div>
         <div class="seg" id="viewSeg" role="group" aria-label="视角模式">
           <button type="button" data-v="2d" class="on" title="俯视 2D（T 切换）">2D</button>
           <button type="button" data-v="3d" title="立体 3D（T 切换）">3D</button>
@@ -42,6 +54,12 @@
           </svg>
         </button>
         <span class="sep" aria-hidden="true"></span>
+        <button type="button" id="briefBtn" class="pill-btn" aria-pressed="false" aria-label="深色模式" title="切换深色模式，仅自己可见">
+          <svg class="ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M20.9 13.35A9 9 0 0 1 10.65 3.1a9 9 0 1 0 10.25 10.25Z"/>
+          </svg>
+          <span>深色模式</span>
+        </button>
         <button type="button" id="layersBtn" class="pill-btn" aria-expanded="false" aria-controls="layersPanel" title="底图、图层显示与高差设置">
           <svg class="ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <polygon points="12 3 21 8 12 13 3 8 12 3" /><polyline points="3 12.5 12 17.5 21 12.5" /><polyline points="3 17 12 22 21 17" />
@@ -71,6 +89,12 @@
         </div>
         <span class="sep" aria-hidden="true"></span>
         <button type="button" id="roomBtn" class="pill-btn" data-status="local" aria-expanded="false" aria-controls="roomPanel">房间</button>
+        <button type="button" id="chatBtn" class="pill-btn" hidden aria-expanded="false" aria-controls="chatPanel" aria-label="房间聊天" title="房间聊天（Enter）">
+          <svg class="ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">
+            <path d="M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9l-6 4V6a2 2 0 0 1 2-2Z"/><path d="M7.5 9h9m-9 4H13"/>
+          </svg>
+          <span>聊天</span><b id="chatBadge" hidden></b>
+        </button>
         <button type="button" id="replayBtn" class="pill-btn" title="加载《断箭》对局回放（.replay.zip），也可直接把文件拖进页面">
           <svg class="ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="9" /><polygon points="10 8.5 16 12 10 15.5 10 8.5" fill="currentColor" stroke="none" />
@@ -99,6 +123,7 @@
         <select id="baseSel" title="底图">
           <option value="terrain">高程地形</option>
           <option value="tactical">游戏战术图</option>
+          <option value="brief">深色模式</option>
         </select>
       </div>
       <div class="pop-row" id="iconRow" hidden>
@@ -117,6 +142,7 @@
         <label class="chk"><input type="checkbox" id="lyGrid" checked />坐标网格</label>
         <label class="chk"><input type="checkbox" id="lyContours" />等高线</label>
         <label class="chk"><input type="checkbox" id="lyShadows" checked />实时阴影</label>
+        <label class="chk" title="暂时隐藏树木模型，按地图地表分类标出林地"><input type="checkbox" id="lyForest" />林地范围</label>
       </div>
       <div class="pop-divider"></div>
       <label class="slider-row" title="兵模相对真实尺寸的放大倍数">
@@ -197,10 +223,19 @@
 
     <!-- 回放模式：左侧战报 / 击杀 / 出勤 / 异常直瞄审计抽屉 -->
     <aside id="replayDrawer" hidden aria-label="回放战报与审计">
+      <div class="rp-colors" id="rpColors" role="group" aria-label="本机回放配色" title="仅调整本机配色，不改变观察视角或其他人的画面">
+        <span>我方</span>
+        <div class="rp-side">
+          <button type="button" data-own="0" aria-label="我方为 Alpha">A</button>
+          <button type="button" data-own="1" aria-label="我方为 Bravo">B</button>
+        </div>
+        <label for="rpSelf">本人</label>
+        <select id="rpSelf" aria-label="本人对应的玩家"></select>
+      </div>
       <div class="rp-povbar" id="rpPovBar" role="group" aria-label="阵营观察视角">
         <button type="button" data-pov="all" class="on" title="上帝视角：双方全单位可见">全局视角</button>
-        <button type="button" data-pov="0" class="t0" title="切换到 Alpha 蓝方固定视角与全队真实视野">Alpha 蓝</button>
-        <button type="button" data-pov="1" class="t1" title="切换到 Bravo 红方固定视角与全队真实视野">Bravo 红</button>
+        <button type="button" data-pov="0" class="t0" title="切换到 Alpha固定视角与全队真实视野">Alpha</button>
+        <button type="button" data-pov="1" class="t1" title="切换到 Bravo固定视角与全队真实视野">Bravo</button>
       </div>
       <div class="rp-fowbar" id="rpFowBar" hidden>
         <label class="chk" title="按所选阵营全队真实 3D 视野（含烟幕、林地、建筑与改装观瞄）渲染战争迷雾"><input type="checkbox" id="rpFowMesh" checked />阵营迷雾</label>
@@ -234,6 +269,8 @@
       </button>
       <span id="rpTime" class="rp-time">00:00</span>
       <div class="rp-scrub-wrap">
+        <div id="rpActivity" role="img" aria-label="柱高为分段击毁数，菱形表示占点归属变化"></div>
+        <div id="rpActivityHint" hidden></div>
         <div id="rpPhaseTicks" class="rp-phase-ticks" aria-hidden="true"></div>
         <div id="rpLifeBar" class="rp-life-bar" hidden aria-hidden="true"></div>
         <input type="range" id="rpScrub" min="0" max="1000" step="100" value="0" aria-label="回放时间轴进度" />
@@ -292,9 +329,47 @@
           <circle cx="12" cy="12" r="9" /><polygon points="10 8.5 16 12 10 15.5 10 8.5" fill="currentColor" stroke="none" />
         </svg>
         <b>松开即可加载《断箭》对局回放</b>
-        <span>支持游戏下载目录中的 .replay.zip 文件，纯本地浏览器解析</span>
+        <span>支持 .replay.zip 文件。加入房间后，回放会上传并与房间成员共享</span>
       </div>
     </div>
+
+    <aside id="chatPanel" hidden aria-label="房间聊天">
+      <header>
+        <svg class="ico" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">
+          <path d="M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9l-6 4V6a2 2 0 0 1 2-2Z"/><path d="M7.5 9h9m-9 4H13"/>
+        </svg>
+        <b>房间聊天</b>
+        <span id="chatStatus" role="status"></span>
+        <button type="button" class="icon" id="chatClose" aria-label="收起聊天" title="收起聊天（Esc）">
+          <svg class="ico" width="15" height="15" viewBox="0 0 16 16" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M3 8h10"/></svg>
+        </button>
+      </header>
+      <section id="replyEditor" hidden aria-label="编辑快捷语">
+        <div class="quick-head"><b>我的快捷语</b><span id="replyCount"></span></div>
+        <div id="replyList"></div>
+        <div class="reply-actions">
+          <button type="button" id="replyAdd">＋ 添加</button>
+          <button type="button" id="replyReset">恢复默认</button>
+          <button type="button" id="replyCancel">取消</button>
+          <button type="button" id="replySave">保存</button>
+        </div>
+        <small>只保存在当前浏览器。空白和重复的短句会自动略过。</small>
+      </section>
+      <div class="chat-stream">
+        <div id="chatLog" role="log" aria-label="聊天消息" aria-live="polite" tabindex="0"></div>
+        <div id="chatEmpty"><b>还没人发言</b><span>全房间可见，所有人离开后清空</span></div>
+        <button type="button" id="chatLatest" hidden></button>
+      </div>
+      <div class="chat-compose">
+        <div class="quick-head"><span>快捷语</span><button type="button" id="editReplies" aria-label="编辑快捷语">编辑</button></div>
+        <div id="chatQuick" role="group" aria-label="一键发送快捷语"></div>
+        <p id="chatError" role="alert" hidden></p>
+        <div class="chat-entry">
+          <input type="text" id="chatInput" maxlength="200" autocomplete="off" placeholder="说点什么…  Enter 发送" aria-label="发言内容" />
+          <button type="button" id="chatSend" disabled>发送</button>
+        </div>
+      </div>
+    </aside>
 
     <!-- 多人房间弹层（默认公开房间列表 + 建公开房 + 私密房间） -->
     <section id="roomPanel" class="popover" hidden aria-label="多人协同房间">
@@ -320,7 +395,11 @@
       <div id="roomIn" hidden>
         <div class="rp-cur"><span class="rp-cur-k">当前房间</span><b id="roomCurTitle">多人房间</b></div>
         <div class="rpj"><input id="roomLink" readonly /><button type="button" id="roomCopy">复制</button></div>
-        <div class="rpm">在线 <span id="roomCount">1</span> 人 · 标绘与回放进度全员同步</div>
+        <div class="lecture-box">
+          <div><b>讲解式</b><small id="lectureHint">讲解师控制回放，其他人自动跟随镜头</small></div>
+          <button type="button" id="lectureToggle" disabled>开始讲解</button>
+        </div>
+        <div class="rpm">在线 <span id="roomCount">1</span> 人 · 全员可标绘 · 回放进度同步</div>
         <ul id="roomMembers"></ul>
         <button type="button" id="roomSummon" title="其他人会收到提示，可以一键过来或跟随你的画面">召集大家到我这里</button>
         <button type="button" id="roomLeave" class="danger">离开房间</button>
@@ -329,14 +408,34 @@
 
     <!-- 底部左侧遥测胶囊（中央留白给即将上线的回放进度条） -->
     <footer id="status">
+      <span id="forestTag" hidden>林地范围</span>
       <span id="stGrid"></span>
       <span id="stXY"></span>
       <span id="stH"></span>
       <span id="stCover"></span>
       <span class="st-sep" aria-hidden="true"></span>
-      <span id="stScale"></span>
+      <span id="stScale"><i></i><b></b></span>
       <span id="stSave">本地保存</span>
     </footer>
+
+    <button id="gridBtn" type="button" aria-controls="gridPanel" aria-expanded="false" title="查找地图坐标（/）" aria-label="查找地图坐标">
+      <svg width="15" height="15" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+        <rect x="1.5" y="1.5" width="15" height="15" rx="2"/><path d="M6.5 2v14m5-14v14M2 6.5h14m-14 5h14"/>
+        <rect x="6.5" y="6.5" width="5" height="5" fill="currentColor"/>
+      </svg>坐标 <kbd>/</kbd>
+    </button>
+    <section id="gridPanel" class="popover" hidden aria-label="坐标定位">
+      <div class="pop-head"><b>坐标定位</b><button type="button" class="icon pop-close" aria-label="关闭">×</button></div>
+      <form id="gridForm">
+        <input id="gridInput" type="text" aria-label="地图格号" placeholder="如 A4" autocomplete="off" maxlength="10" aria-describedby="gridRange" />
+        <button type="submit">定位</button><button type="submit" id="gridSend">报点</button>
+      </form>
+      <div id="gridRange" role="status"></div>
+      <div id="gridRoomHelp">指向地图按 Y 报点，或在聊天里直接发送格号。</div>
+    </section>
+    <div id="gridCursor" hidden></div>
+    <div id="gridMarker" hidden></div>
+    <button type="button" id="gridNotice" hidden></button>
 
     <!-- 底部右侧快捷键说明按钮与浮卡（默认收起，不遮挡地图底边坐标） -->
     <button type="button" id="hintBtn" aria-expanded="false" aria-controls="hintPanel" title="操作与快捷键说明">?</button>
@@ -349,12 +448,15 @@
         <kbd>W A S D</kbd><span>移动地图（按住 Shift 加速）</span>
         <kbd>滚轮</kbd><span>缩放镜头</span>
         <kbd>空格 / 右键</kbd><span>拖动平移（3D 下右键旋转）</span>
+        <kbd>/</kbd><span>查找格号，回车定位</span>
+        <kbd>Y</kbd><span>指向格子报点（单人仅本地标亮）</span>
         <kbd>T / F</kbd><span>切换 2D/3D · 适配全图</span>
         <kbd>U / K / G / B / L</kbd><span>单位 · 烟幕 · 补给 · 拆楼 · 测距通视</span>
         <kbd>Q / P / C / R / M / E</kbd><span>箭头 · 画笔 · 区域 · 射程圈 · 标记 · 橡皮</span>
         <kbd>1 – 5</kbd><span>切换红蓝阵营色</span>
         <kbd>Z / X / Del</kbd><span>选中单位转向 / 删除</span>
         <kbd>Esc / 短按右键</kbd><span>取消当前操作</span>
+        <kbd>讲解式</kbd><span>在房间里开启。仅讲解师控制回放，拖动画面可暂离镜头，点击顶部按钮跟回。</span>
         <kbd>回放模式</kbd><span>Space 播放/暂停 · ←/→ 快退/进 10s（Shift 30s）· [/] 变速</span>
       </div>
     </section>

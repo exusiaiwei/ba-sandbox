@@ -1,5 +1,6 @@
 // 标注存储（本地方案 / 房间），见 Store 注释。
 import * as Y from "yjs";
+import { readVarUint } from "lib0/decoding";
 import { IndexeddbPersistence } from "y-indexeddb";
 import { WebsocketProvider } from "y-websocket";
 
@@ -74,6 +75,9 @@ export class Store {
   room: RoomInfo | null = null;
   provider: WebsocketProvider | null = null;
   status: SyncStatus = "local";
+  lecturer: number | null = null;
+  lectureReady = false;
+  private lectureListeners: (() => void)[] = [];
   private idb: IndexeddbPersistence | null = null;
   private listeners: (() => void)[] = [];
   private docListeners: (() => void)[] = [];
@@ -86,6 +90,30 @@ export class Store {
   private fire = () => {
     for (const f of this.listeners) f();
   };
+
+  get isLecturer() {
+    return this.lecturer !== null && this.lecturer === this.provider?.awareness.clientID;
+  }
+
+  get watchingLecture() {
+    return this.lecturer !== null && !this.isLecturer;
+  }
+
+  onLecture(fn: () => void) {
+    this.lectureListeners.push(fn);
+  }
+
+  toggleLecture() {
+    if (!this.lectureReady || this.watchingLecture || !this.provider?.synced) return;
+    this.provider.ws?.send(new Uint8Array([4, this.isLecturer ? 2 : 1]));
+  }
+
+  private setLecture(id: number | null, ready: boolean) {
+    if (this.lecturer === id && this.lectureReady === ready) return;
+    this.lecturer = id;
+    this.lectureReady = ready;
+    for (const fn of this.lectureListeners) fn();
+  }
 
   private open(name: string, room: RoomInfo | null) {
     this.provider?.destroy();
@@ -105,13 +133,27 @@ export class Store {
     this.ready = this.idb.whenSynced.then(() => undefined);
     this.room = room;
     this.provider = null;
+    this.setLecture(null, false);
     if (room) {
       const url = new URL("ws", location.href);
       url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
       // 密钥放在子协议里，不进网址（访问日志里只有 room id）
-      this.provider = new WebsocketProvider(url.href.replace(/\/$/, ""), room.id, this.doc, { protocols: ["ba-sandbox", `k${room.key}`] });
+      // 同一浏览器的其他标签页也经服务器同步，遵循同一个讲解席位。
+      const p = this.provider = new WebsocketProvider(url.href.replace(/\/$/, ""), room.id, this.doc, {
+        protocols: ["ba-sandbox", `k${room.key}`], disableBc: true,
+      });
+      p.messageHandlers[4] = (_, decoder) => {
+        if (this.provider !== p) return;
+        const id = readVarUint(decoder);
+        this.setLecture(id === 0 ? null : id - 1, true);
+      };
       this.setStatus("connecting");
-      this.provider.on("status", (e: { status: string }) => this.setStatus(e.status === "connected" ? "connected" : e.status === "connecting" ? "connecting" : "disconnected"));
+      p.on("status", ({ status }) => {
+        if (this.provider !== p) return;
+        if (status === "connected") p.ws?.send(new Uint8Array([4, 0]));
+        else this.setLecture(null, false);
+        this.setStatus(status);
+      });
     } else this.setStatus("local");
     for (const f of this.docListeners) f();
     this.fire();

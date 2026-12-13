@@ -1,5 +1,6 @@
 // 单位图标：北约 APP-6 / MIL-STD-2525C 军标，由 milsymbol（MIT）生成 SVG。
 // 阵营决定外框（我方蓝色矩形、敌方红色菱形、中性绿色方框、不明黄色四叶形），兵种符号按单位类型和角色选。
+import { darkLabel } from "./replay-colors";
 import ms from "milsymbol";
 import type { MarkColor } from "./store";
 import type { UnitDef } from "./units";
@@ -54,13 +55,22 @@ export function sidc(u: UnitDef, color: MarkColor): string {
 const cache = new Map<string, string>();
 
 /** 军标 SVG 字符串（同一代码只生成一次；customHex 可覆盖内部填充色以区分同队不同玩家） */
-export function symbolSVG(u: UnitDef, color: MarkColor, size = 22, customHex?: string): string {
+export function symbolSVG(u: UnitDef, color: MarkColor, size = 22, customHex?: string, outlineOnly = false): string {
   const code = sidc(u, color);
-  const key = `${code}:${size}:${customHex ?? ""}`;
+  const key = `${code}:${size}:${customHex ?? ""}:${outlineOnly}`;
   let svg = cache.get(key);
   if (!svg) {
     const opts: Record<string, unknown> = { size, outlineWidth: 3, outlineColor: "rgba(0,0,0,0.55)" };
-    if (customHex) opts.colorMode = { Friend: customHex, Hostile: customHex, Neutral: customHex, Unknown: customHex };
+    if (outlineOnly && customHex) {
+      opts.fill = false;
+      opts.monoColor = customHex;
+      opts.iconColor = { Friend: customHex, Hostile: customHex, Neutral: customHex, Unknown: customHex };
+    } else if (customHex) {
+      opts.colorMode = { Friend: customHex, Hostile: customHex, Neutral: customHex, Unknown: customHex };
+      if (darkLabel(customHex)) {
+        opts.iconColor = opts.frameColor = { Friend: "#fff", Hostile: "#fff", Neutral: "#fff", Unknown: "#fff" };
+      }
+    }
     svg = new ms.Symbol(code, opts).asSVG();
     cache.set(key, svg);
   }

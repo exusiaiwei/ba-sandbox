@@ -3,7 +3,12 @@
 import * as THREE from "three";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import { RUBBLE_HEIGHT, type HeightField, type RubbleFootprint } from "./heightfield";
-import { DATA_VER, type MapInfo } from "./maps";
+import { assetUrl } from "./assets";
+import { detailedCrown } from "./canopy";
+import { grassTexture } from "./grass";
+import { facadeStyle, wallBase, FACADE_VERTEX, FACADE_FRAG } from "./facade";
+import type { Layers } from "./view";
+import type { MapInfo } from "./maps";
 
 export type BuildingShape = "box" | "cyl" | "sphere";
 
@@ -76,19 +81,19 @@ export interface TreeType {
   fall: boolean;
 }
 
-/** 楼体颜色（sRGB）：墙、屋顶 */
-const BUILDING_COLORS: Record<string, [string, string]> = {
-  brick: ["#a8705a", "#5d4a43"],
-  panel: ["#c9c4b8", "#6d6d6a"],
-  commercial: ["#d6cdb8", "#77736b"],
-  industrial: ["#9a9d9b", "#5b6266"],
-  silo: ["#cfd5da", "#939ca3"],
-  container: ["#5c768a", "#43596b"],
-  military: ["#8f957d", "#555a4c"],
-  farm: ["#9e6f4c", "#6b4f3e"],
-  village: ["#d9c9a4", "#8a4a3a"],
-  church: ["#e6e1d6", "#5f7a72"],
-  misc: ["#b6afa2", "#6a6660"],
+/** 楼体颜色（sRGB）：墙、原屋顶、日间沙盘屋顶 */
+const BUILDING_COLORS: Record<string, [string, string, string]> = {
+  brick: ["#a8705a", "#5d4a43", "#e5b696"],
+  panel: ["#c9c4b8", "#6d6d6a", "#f3ecdc"],
+  commercial: ["#d6cdb8", "#77736b", "#e5dcc5"],
+  industrial: ["#9a9d9b", "#5b6266", "#c9d4db"],
+  silo: ["#cfd5da", "#939ca3", "#e2e6e9"],
+  container: ["#5c768a", "#43596b", "#94a9bb"],
+  military: ["#8f957d", "#555a4c", "#c6c6b7"],
+  farm: ["#9e6f4c", "#6b4f3e", "#d5aa83"],
+  village: ["#d9c9a4", "#8a4a3a", "#e29770"],
+  church: ["#e6e1d6", "#5f7a72", "#acc6c4"],
+  misc: ["#b6afa2", "#6a6660", "#d8cebc"],
 };
 
 const RUBBLE_WALL = new THREE.Color("#49423c");
@@ -118,7 +123,7 @@ function shapeGeometry(shape: BuildingShape): THREE.BufferGeometry {
   return new THREE.BoxGeometry(1, 1, 1);
 }
 
-function treeGeometry(kind: TreeType["kind"]): THREE.BufferGeometry {
+function treeGeometry(kind: TreeType["kind"], detailed = false): THREE.BufferGeometry {
   const paint = (g: THREE.BufferGeometry, c: THREE.Color) => {
     const n = g.getAttribute("position").count, a = new Float32Array(n * 3);
     for (let i = 0; i < n; i++) c.toArray(a, i * 3);
@@ -127,6 +132,10 @@ function treeGeometry(kind: TreeType["kind"]): THREE.BufferGeometry {
   };
   const crownC = new THREE.Color(1, 1, 1), trunkC = new THREE.Color(0.35, 0.3, 0.26);
   const trunk = (h: number, r: number) => paint(new THREE.CylinderGeometry(r * 0.7, r, h, 5, 1).translate(0, h / 2, 0), trunkC);
+  if (detailed) {
+    const crown = detailedCrown(kind);
+    return kind === "bush" ? crown : mergeGeometries([crown, trunk(.32, .073)])!;
+  }
   let crown: THREE.BufferGeometry;
   switch (kind) {
     case "conifer":
@@ -144,16 +153,39 @@ function treeGeometry(kind: TreeType["kind"]): THREE.BufferGeometry {
   }
 }
 
-function buildingMaterial(): THREE.MeshStandardMaterial {
+function buildingMaterial(brief: THREE.IUniform<boolean>, terrain: THREE.IUniform<boolean>): THREE.MeshStandardMaterial {
   const m = new THREE.MeshStandardMaterial({ roughness: 0.85, metalness: 0 });
-  // 朝上的面用屋顶色：屋顶色放在实例属性 roofColor 里
+  // 日间 3D 单独使用浅色屋顶。废墟的 dayRoof 为零，保留原本的熏黑色。
   m.onBeforeCompile = (sh) => {
+    sh.uniforms.uBrief = brief;
+    sh.uniforms.uTerrain = terrain;
+    const varyings = "varying vec3 vRoof; varying float vUp, vFill; varying vec2 vFaceUV; flat varying vec4 vFace;";
     sh.vertexShader = sh.vertexShader
-      .replace("#include <common>", "#include <common>\nattribute vec3 roofColor;\nvarying vec3 vRoof;\nvarying float vUp;")
-      .replace("#include <begin_vertex>", "#include <begin_vertex>\nvRoof = roofColor;\nvUp = objectNormal.y;");
+      .replace("#include <common>", `#include <common>
+        attribute vec3 roofColor, dayRoof;
+        attribute vec2 facade;
+        uniform bool uTerrain;
+        ${varyings}`)
+      .replace("#include <begin_vertex>", `#include <begin_vertex>
+        bool day = uTerrain && !isOrthographic && dayRoof.r > 0.0;
+        ${FACADE_VERTEX}
+        vRoof = day ? dayRoof : roofColor;
+        vUp = objectNormal.y;
+        // 天光补在东侧立面，靠墙脚渐暗。方向固定在世界坐标，转镜头时不会跑动。
+        vec3 wall = transformDirectionByInverseViewMatrix(transformedNormal, viewMatrix);
+        float sky = .025 + .155 * max(0., wall.x);
+        vFill = day ? sky * (1. - abs(vUp)) * (.85 + .48 * position.y) : 0.;`);
     sh.fragmentShader = sh.fragmentShader
-      .replace("#include <common>", "#include <common>\nvarying vec3 vRoof;\nvarying float vUp;")
-      .replace("#include <color_fragment>", "#include <color_fragment>\nif (vUp > 0.5) diffuseColor.rgb = vRoof;");
+      .replace("#include <common>", `#include <common>
+        uniform bool uBrief;
+        ${varyings}
+        ${FACADE_FRAG}`)
+      .replace("#include <color_fragment>", `#include <color_fragment>
+        diffuseColor.rgb = miniatureFinish(vUp > 0.5 ? vRoof : diffuseColor.rgb);
+        if (uBrief) diffuseColor.rgb = (vUp > 0.5 ? vec3(.105,.156,.218) : vec3(.042,.069,.101)) * (.68 + .75 * diffuseColor.g);`)
+      .replace("#include <opaque_fragment>", `
+        outgoingLight += vFill * diffuseColor.rgb * vec3(.88,.96,1.);
+        #include <opaque_fragment>`);
   };
   return m;
 }
@@ -163,6 +195,8 @@ interface ShapeBucket {
   mesh: THREE.InstancedMesh;
   baseWall: Float32Array;
   baseRoof: Float32Array;
+  baseDayRoof: Float32Array;
+  dayRoof: THREE.InstancedBufferAttribute;
   wallAttr: THREE.InstancedBufferAttribute;
   roofAttr: THREE.InstancedBufferAttribute;
   bIdx: Int32Array;
@@ -173,12 +207,16 @@ export class Scenery {
   readonly group = new THREE.Group();
   private buildings: { buckets: ShapeBucket[]; src: Float32Array; types: BuildingType[]; count: number } | null = null;
   private trees: { meshes: THREE.InstancedMesh[]; slots: { mesh: THREE.InstancedMesh; idx: Int32Array }[] } | null = null;
+  private treeShapes = new Map<string, { near: THREE.BufferGeometry; far: THREE.BufferGeometry }>();
+  private leafGrain = grassTexture();
   private treeData: { x: Float32Array; y: Float32Array; w: Float32Array; h: Float32Array; t: Uint8Array; types: TreeType[] } | null = null;
   private destroyed = new Set<number>();
   private destroyedSig = "";
   private destroyedFootprints: RubbleFootprint[] = [];
   private hf: HeightField | null = null;
   private exag = 1;
+  private brief = { value: false };
+  private terrain = { value: true };
   private showBuildings = true;
   private showTrees = true;
   private castShadows = true;
@@ -190,9 +228,15 @@ export class Scenery {
   dispose() {
     this.group.traverse((o) => {
       const m = o as THREE.Mesh;
-      m.geometry?.dispose();
+      if (!m.userData.kind) m.geometry?.dispose();
+      if (m instanceof THREE.InstancedMesh) m.dispose();
       (m.material as THREE.Material | undefined)?.dispose?.();
     });
+    for (const { near, far } of this.treeShapes.values()) {
+      near.dispose();
+      far.dispose();
+    }
+    this.treeShapes.clear();
     this.group.clear();
     this.buildings = null;
     this.trees = null;
@@ -202,20 +246,29 @@ export class Scenery {
     this.destroyedFootprints = [];
   }
 
-  async load(info: MapInfo, hf: HeightField, base: string, exag: number) {
+  async load(info: MapInfo, hf: HeightField, exag: number) {
     this.dispose();
     this.hf = hf;
     this.exag = exag;
-    const jobs: Promise<void>[] = [];
-    const q = `?v=${DATA_VER}`;
-    if (info.buildings?.count)
-      jobs.push(fetch(`${base}buildings.bin${q}`).then((r) => r.arrayBuffer()).then((b) => this.makeBuildings(new Float32Array(b), info.buildings!.types)));
-    if (info.trees?.count)
-      jobs.push(fetch(`${base}trees.bin${q}`).then((r) => r.arrayBuffer()).then((b) => this.makeTrees(b, info, info.trees!.types)));
-    await Promise.all(jobs);
+    const read = async (file: string, bytes: number) => {
+      const r = await fetch(assetUrl(`maps/${info.slug}/${file}`));
+      if (!r.ok) throw new Error(`${file} 加载失败（HTTP ${r.status}）`);
+      const buf = await r.arrayBuffer();
+      if (buf.byteLength !== bytes) throw new Error(`${file} 与地图清单不匹配`);
+      return buf;
+    };
+    const [buildings, trees] = await Promise.all([
+      info.buildings?.count ? read("buildings.bin", info.buildings.count * 32) : null,
+      info.trees?.count ? read("trees.bin", info.trees.count * 8) : null,
+    ]);
+    if (this.hf !== hf) return;
+    if (buildings) this.makeBuildings(new Float32Array(buildings), info.buildings!.types);
+    if (trees) this.makeTrees(trees, info, info.trees!.types);
   }
 
-  setVisible(buildings: boolean, trees: boolean) {
+  setVisible(buildings: boolean, trees: boolean, base: Layers["base"]) {
+    this.brief.value = base === "brief";
+    this.terrain.value = base === "terrain";
     this.showBuildings = buildings;
     if (this.buildings) for (const b of this.buildings.buckets) b.mesh.visible = buildings;
     this.showTrees = trees;
@@ -228,11 +281,17 @@ export class Scenery {
     for (const m of this.trees.meshes) {
       if (!this.showTrees) { m.visible = false; continue; }
       const bush = m.userData.kind === "bush";
-      if (mode === "2d") m.visible = mpp < (bush ? 2.5 : 9);
+      const shapes = this.treeShapes.get(m.userData.kind)!;
+      if (mode === "2d") {
+        m.geometry = shapes.far;
+        m.visible = mpp < (bush ? 2.5 : 9);
+      }
       else {
         const s = m.boundingSphere!;
         const d = s.center.distanceTo(cam) - s.radius;
         m.visible = d < (bush ? 2500 : 9000);
+        const near = this.terrain.value && mpp < 1.65 && d < 1450;
+        m.geometry = near ? shapes.near : shapes.far;
       }
     }
   }
@@ -479,12 +538,20 @@ export class Scenery {
       const n = list.bIdx.length;
       if (n === 0) continue;
       const geo = shapeGeometry(shape);
+      const styles = new Float32Array(n * 2);
       const baseWall = new Float32Array(n * 3), baseRoof = new Float32Array(n * 3);
+      const baseDayRoof = new Float32Array(n * 3);
       const wall = new Float32Array(n * 3), roof = new Float32Array(n * 3);
       for (let k = 0; k < n; k++) {
         const bIdx = list.bIdx[k];
         const t = types[src[bIdx * 8 + 7]];
-        const [wHex, rHex] = BUILDING_COLORS[t.cls] ?? BUILDING_COLORS.misc;
+        const i = bIdx * 8;
+        styles[2 * k] = facadeStyle(t.cls, shape, t.boxes, list.boxIdx[k], t.name);
+        if (styles[2 * k]) {
+          const ground = this.hf!.ground(src[i], src[i + 1]);
+          styles[2 * k + 1] = wallBase(t.boxes, list.boxIdx[k], src[i + 5], ground - src[i + 2] + .5);
+        }
+        const [wHex, rHex, dayHex] = BUILDING_COLORS[t.cls] ?? BUILDING_COLORS.misc;
         const j = rand(bIdx * 8) * 0.16 - 0.08;
         c.set(wHex).offsetHSL(0, 0, j);
         c.toArray(baseWall, k * 3);
@@ -492,17 +559,22 @@ export class Scenery {
         c.set(rHex).offsetHSL(0, 0, j * 0.6);
         c.toArray(baseRoof, k * 3);
         c.toArray(roof, k * 3);
+        c.set(dayHex).offsetHSL(0, 0, j * 0.5).toArray(baseDayRoof, k * 3);
       }
+      const dayRoof = new THREE.InstancedBufferAttribute(new Float32Array(n * 3), 3);
+      geo.setAttribute("facade", new THREE.InstancedBufferAttribute(styles, 2));
+      geo.setAttribute("dayRoof", dayRoof);
       const roofAttr = new THREE.InstancedBufferAttribute(roof, 3);
       const wallAttr = new THREE.InstancedBufferAttribute(wall, 3);
       geo.setAttribute("roofColor", roofAttr);
-      const mesh = new THREE.InstancedMesh(geo, buildingMaterial(), n);
+      const mesh = new THREE.InstancedMesh(geo, buildingMaterial(this.brief, this.terrain), n);
       mesh.instanceColor = wallAttr;
+      mesh.userData.building = true;
       mesh.castShadow = mesh.receiveShadow = this.castShadows;
       mesh.visible = this.showBuildings;
       this.group.add(mesh);
       buckets.push({
-        shape, mesh, baseWall, baseRoof, wallAttr, roofAttr,
+        shape, mesh, baseWall, baseRoof, baseDayRoof, dayRoof, wallAttr, roofAttr,
         bIdx: Int32Array.from(list.bIdx),
         boxIdx: Uint16Array.from(list.boxIdx),
       });
@@ -518,7 +590,7 @@ export class Scenery {
     const hf = this.hf;
 
     for (const bucket of buckets) {
-      const { mesh, baseWall, baseRoof, wallAttr, roofAttr, bIdx, boxIdx } = bucket;
+      const { mesh, baseWall, baseRoof, baseDayRoof, dayRoof, wallAttr, roofAttr, bIdx, boxIdx } = bucket;
       const a = mesh.instanceMatrix.array as Float32Array;
       const wall = wallAttr.array as Float32Array;
       const roof = roofAttr.array as Float32Array;
@@ -536,6 +608,7 @@ export class Scenery {
         const o = k * 16;
 
         if (this.destroyed.has(bi)) {
+          dayRoof.setXYZ(k, 0, 0, 0);
           const m = this.metricsOf(bi);
           if (m.ruinH <= RUBBLE_HEIGHT) {
             const g = hf ? hf.ground(wx, wz) : src[i + 2];
@@ -567,6 +640,7 @@ export class Scenery {
             RUIN_ROOF.toArray(roof, k * 3);
           }
         } else {
+          dayRoof.setXYZ(k, baseDayRoof[k * 3], baseDayRoof[k * 3 + 1], baseDayRoof[k * 3 + 2]);
           // 地面随垂直夸张抬升，建筑底部相对地面的偏移（如半埋油罐、楼顶烟囱）与楼高本身不拉伸
           const g0 = hf ? hf.ground(x, z) : src[i + 2];
           const baseY = g0 * e + (src[i + 2] - g0) - 0.5;
@@ -585,6 +659,7 @@ export class Scenery {
       mesh.instanceMatrix.needsUpdate = true;
       wallAttr.needsUpdate = true;
       roofAttr.needsUpdate = true;
+      dayRoof.needsUpdate = true;
       mesh.computeBoundingBox();
       mesh.computeBoundingSphere();
     }
@@ -606,7 +681,6 @@ export class Scenery {
     }
     this.treeData = { x, y, w, h, t, types };
 
-    const geos = new Map<string, THREE.BufferGeometry>();
     const groups = new Map<string, number[]>();
     const cw = Math.ceil(W / CHUNK);
     for (let i = 0; i < n; i++) {
@@ -617,13 +691,37 @@ export class Scenery {
       if (!g) groups.set(key, (g = []));
       g.push(i);
     }
-    const mat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9, metalness: 0, flatShading: true });
+    const mat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.97, metalness: 0 });
+    mat.onBeforeCompile = sh => {
+      sh.uniforms.uBrief = this.brief;
+      sh.uniforms.uTerrain = this.terrain;
+      sh.uniforms.uGrain = { value: this.leafGrain };
+      sh.vertexShader = sh.vertexShader
+        .replace("#include <common>", "#include <common>\nvarying vec3 vCrown;")
+        .replace("#include <begin_vertex>", `#include <begin_vertex>
+          vCrown = vec3(position.xz + position.y * vec2(.32,.54),position.y);
+          vCrown.xy += fract(instanceMatrix[3].xz * .037);
+        `);
+      sh.fragmentShader = sh.fragmentShader
+        .replace("#include <common>", `#include <common>
+          uniform bool uBrief, uTerrain;
+          uniform sampler2D uGrain;
+          varying vec3 vCrown;`)
+        .replace("#include <color_fragment>", `#include <color_fragment>
+          if (uBrief) diffuseColor.rgb = vec3(.012,.05,.058) * (.8 + diffuseColor.g);
+          else if (uTerrain && !isOrthographic) {
+            vec2 grain = texture2D(uGrain, vCrown.xy * .47).rg - .5;
+            float shade = mix(.70,1.22,smoothstep(.15,.92,vCrown.z));
+            vec3 leaf = mix(diffuseColor.rgb, vec3(.054,.162,.083),.32);
+            diffuseColor.rgb = leaf * shade * (1. + 1.02 * grain.r + .52 * grain.g);
+          }`);
+    };
     const meshes: THREE.InstancedMesh[] = [], slots: { mesh: THREE.InstancedMesh; idx: Int32Array }[] = [];
     const c = new THREE.Color();
     for (const [key, list] of groups) {
       const kind = key.split(":")[1] as TreeType["kind"];
-      if (!geos.has(kind)) geos.set(kind, treeGeometry(kind));
-      const mesh = new THREE.InstancedMesh(geos.get(kind)!, mat, list.length);
+      if (!this.treeShapes.has(kind)) this.treeShapes.set(kind, { far: treeGeometry(kind), near: treeGeometry(kind, true) });
+      const mesh = new THREE.InstancedMesh(this.treeShapes.get(kind)!.far, mat, list.length);
       mesh.userData.kind = kind;
       const col = new Float32Array(list.length * 3);
       list.forEach((i, k) => {

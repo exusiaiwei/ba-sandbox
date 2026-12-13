@@ -1,18 +1,21 @@
 import "./style.css";
 import { HeightField, RUBBLE_HEIGHT, type SmokePuff } from "./heightfield";
-import { COVER_NAMES, loadIndex, loadMap, mapBase, type MapEntry } from "./maps";
+import { COVER_NAMES, loadIndex, loadMap, type MapEntry } from "./maps";
 import { Scenery } from "./scenery";
 import { Backdrop } from "./backdrop";
 import { UnitUI } from "./unitui";
 import { Minis } from "./minis";
 import { parseRoomKey, Room } from "./room";
+import { RoomChat } from "./chat";
 import { iconMode, initIcons, setIconMode, type IconMode } from "./icons";
-import { DEFAULT_SMOKE_R, formatDist, Overlay, smokePuffs } from "./overlay";
+import { DEFAULT_SMOKE_R, formatDist, Overlay, smokePuffs, UI_SCALE } from "./overlay";
 import { ReplayPlayer } from "./replay-view";
 import { COLORS, Store, type Mark, type MarkColor } from "./store";
 import { TOOLS, Tools, type Tool } from "./tools";
 import { TOOL_ICONS } from "./ui-icons";
-import { GRID_STEP, View, type Layers, type ViewMode } from "./view";
+import { gridAt } from "./grid";
+import { GridUI } from "./grid-ui";
+import { View, type Layers, type ViewMode } from "./view";
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -60,12 +63,15 @@ let maps: MapEntry[] = [];
 let slug = "";
 let hf: HeightField | null = null;
 let loadSeq = 0;
+let loadingMap: Promise<void> = Promise.resolve();
+let loadingSlug = "";
+let readySlug = "";
 
 const tools = new Tools(view, overlay, store, {
   map: () => slug,
   author: () => room?.name || "我",
   hover: (p) => {
-    showStatus(p);
+    grid.updatePoint(p);
     room.cursor(p);
   },
   askLabel,
@@ -149,13 +155,21 @@ function syncAllRubble() {
   const rpIds = replay.active ? replay.activeDestroyedBuildings() : [];
   const merged = rpIds.length ? [...manualRubbleIds, ...rpIds] : manualRubbleIds;
   const r = scenery.setDestroyed(merged);
+  if (r.changed) view.invalidateShadows();
   hf.setRubble(r.footprints, r.sig);
 }
 const replay = new ReplayPlayer(view, overlay, scenery, store, {
   maps: () => maps,
   currentSlug: () => slug,
   author: () => room?.name || "我",
-  openMap: (s) => openMap(s),
+  onLocalCamera: () => room.stopFollow(),
+  async ensureMap(target, signal) {
+    // 分享链接打开时，进房、回放下载和初始地图加载可能同时完成。
+    await loadingMap;
+    signal.throwIfAborted();
+    if (target && readySlug !== target) await openMap(target, store.watchingLecture);
+    if (!readySlug || (target && readySlug !== target)) throw new Error("回放地图未加载完成");
+  },
   onModeChange: (active) => {
     closePopovers();
     $("replayBtn").classList.toggle("on", active);
@@ -175,28 +189,41 @@ const replay = new ReplayPlayer(view, overlay, scenery, store, {
 });
 // 多人房间：在线成员、光标和正在画的线
 const room = new Room(store, () => slug, prefs.peer ?? {}, (peer) => savePrefs({ peer }));
+const chat = new RoomChat(store, () => replay.sharedSecond);
+const grid = new GridUI(view, chat, () => !!store.room, () => {
+  room.stopFollow();
+  replay.stopFollow();
+}, closePopovers, showStatus);
 room.onPeers = (peers) => overlay.setRemote(peers);
 overlay.onDraft = (m) => room.draft(m);
 room.mapName = (s) => maps.find((m) => m.slug === s)?.nameZh ?? s;
 room.onFollow = (p) => goToPeer(p.id);
+room.onStopFollow = () => view.stopFlight();
+store.onLecture(() => {
+  for (const id of ["mapSel", "replayBtn", "replayFile"]) {
+    $<HTMLButtonElement | HTMLSelectElement | HTMLInputElement>(id).disabled = store.watchingLecture;
+  }
+  if (store.watchingLecture) $("dropOverlay").hidden = true;
+  view.requestRender();
+});
 view.onFrame(() => store.room && room.camera(view.getCam()));
 view.onUserMove(() => {
   room.stopFollow();
   replay.stopFollow();
 });
-let followLoading: string | null = null;
 /** 跳到某人的地图和镜头（跟随 / 召集时"过去看看"） */
 async function goToPeer(id: number) {
+  const following = room.following === id;
+  if (!readySlug) await loadingMap;
+  const stillHere = () => !following || room.following === id;
   let v = room.peer(id)?.view;
-  if (!v) return;
+  if (!v || !v.map || !stillHere()) return;
+  replay.stopFollow();
   let instant = false;
   if (v.map !== slug) {
-    if (followLoading === v.map) return;
-    followLoading = v.map;
     await openMap(v.map, true);
-    followLoading = null;
     v = room.peer(id)?.view;
-    if (!v || v.map !== slug) return;
+    if (!v || v.map !== slug || !stillHere()) return;
     instant = true;
   }
   if (v.mode !== view.mode) {
@@ -206,6 +233,8 @@ async function goToPeer(id: number) {
   view.flyTo(v, instant);
 }
 room.onRoomChange = () => {
+  grid.reset();
+  if (!$("gridPanel").hidden) closePopovers();
   unitUI.select(null);
   tools.clearMeasure();
   writeHash();
@@ -221,11 +250,6 @@ unitUI.snap = (u, p) => {
   return { p: [b.x, b.y], roof: Math.max(0, Math.round(b.standH * 10) / 10) };
 };
 
-function gridName(x: number, y: number) {
-  const c = Math.floor(x / GRID_STEP), r = Math.floor(y / GRID_STEP) + 1;
-  return `${String.fromCharCode(65 + c)}${r}`;
-}
-
 function showStatus(p: [number, number] | null) {
   if (!p || !hf || !hf.inside(p[0], p[1])) {
     $("stGrid").textContent = "";
@@ -233,7 +257,7 @@ function showStatus(p: [number, number] | null) {
     return;
   }
   const [x, y] = p;
-  $("stGrid").textContent = gridName(x, y);
+  $("stGrid").textContent = gridAt(p, hf.data.info.size)!.code;
   $("stXY").textContent = `x ${Math.round(x)}  y ${Math.round(y)}`;
   $("stH").textContent = `高程 ${hf.ground(x, y).toFixed(1)} m`;
   const b = hf.building(x, y);
@@ -245,8 +269,19 @@ function showStatus(p: [number, number] | null) {
   $("stCover").textContent = tags.join(" · ");
 }
 
+const ruler = $("stScale");
+const scaleLine = ruler.querySelector("i")!;
+const scaleText = ruler.querySelector("b")!;
 view.onFrame(() => {
-  $("stScale").textContent = `1 px ≈ ${formatDist(view.metersPerPixel())}`;
+  const scale = view.metersPerPixel() * UI_SCALE;
+  // 取 1、2、5 的整倍数，表示镜头中心水平距离。
+  const power = 10 ** Math.floor(Math.log10(scale * 94));
+  const span = (scale * 94 >= 5 * power ? 5 : scale * 94 >= 2 * power ? 2 : 1) * power;
+  const width = Math.round(span / scale) + "px";
+  if (scaleLine.style.width !== width) scaleLine.style.width = width;
+  const label = span >= 1000 ? `${span / 1000} km` : `${span} m`;
+  if (scaleText.textContent !== label) scaleText.textContent = label;
+  ruler.title = `视野中心，1 px ≈ ${scale < 1 ? scale.toFixed(2) + " m" : formatDist(scale / UI_SCALE)}`;
 });
 
 function redrawMarks() {
@@ -276,11 +311,23 @@ function redrawMarks() {
 store.onChange(redrawMarks);
 
 /** byFollow：跟随别人时自动切图（不退出跟随） */
-async function openMap(s: string, byFollow = false) {
+function openMap(s: string, byFollow = false) {
+  if (s && s === loadingSlug) return loadingMap;
+  loadingSlug = s;
+  loadingMap = loadScene(s, byFollow).finally(() => {
+    if (loadingSlug === s) loadingSlug = "";
+  });
+  return loadingMap;
+}
+
+async function loadScene(s: string, byFollow: boolean) {
   if (!byFollow) room.stopFollow();
   const entry = maps.find((m) => m.slug === s) ?? maps[0];
   if (!entry) return;
+  grid.reset();
+  if (!$("gridPanel").hidden) closePopovers();
   const seq = ++loadSeq;
+  readySlug = "";
   $("loading").hidden = false;
   $("loading").textContent = `加载 ${entry.nameZh}…`;
   try {
@@ -294,17 +341,21 @@ async function openMap(s: string, byFollow = false) {
     overlay.setMap(hf, data.info);
     room.mapChanged();
     $("loading").textContent = `加载 ${entry.nameZh} 的建筑和树木…`;
-    await scenery.load(data.info, hf, mapBase(entry.slug), view.exag);
+    await scenery.load(data.info, hf, view.exag);
     if (seq !== loadSeq) return;
     applyLayers();
     tools.clearMeasure();
     redrawMarks();
     $<HTMLSelectElement>("mapSel").value = slug;
+    $("mapZh").textContent = entry.nameZh;
+    $("mapEn").textContent = entry.name;
     $<HTMLOptionElement>("baseSel").querySelector<HTMLOptionElement>('[value="tactical"]')!.disabled = !data.info.tactical;
     savePrefs({ map: slug });
     writeHash();
+    readySlug = slug;
     document.title = `${entry.nameZh} · 断箭战术沙盘`;
   } catch (err) {
+    if (seq !== loadSeq) return;
     console.error(err);
     $("loading").textContent = `加载失败：${(err as Error).message}`;
     return;
@@ -369,6 +420,7 @@ const POPOVERS: { btn: string; panel: string }[] = [
   { btn: "planBtn", panel: "planPanel" },
   { btn: "roomBtn", panel: "roomPanel" },
   { btn: "hintBtn", panel: "hintPanel" },
+  { btn: "gridBtn", panel: "gridPanel" },
 ];
 function closePopovers(exceptPanel?: string) {
   for (const p of POPOVERS) {
@@ -385,11 +437,12 @@ function togglePopover(panelId: string) {
   const entry = POPOVERS.find((p) => p.panel === panelId);
   if (entry) $(entry.btn).setAttribute("aria-expanded", String(next));
 }
-for (const id of ["layersPanel", "planPanel", "hintPanel"]) {
+for (const id of ["layersPanel", "planPanel", "hintPanel", "gridPanel"]) {
   const entry = POPOVERS.find((p) => p.panel === id)!;
   $(entry.btn).addEventListener("click", (e) => {
     e.stopPropagation();
     togglePopover(id);
+    if (id === "gridPanel" && !$(id).hidden) grid.open();
   });
 }
 // 房间按钮已有 room.ts 切换逻辑，这里只需在打开房间时互斥收起其他弹层并同步 aria-expanded
@@ -404,7 +457,7 @@ document.querySelectorAll<HTMLButtonElement>(".pop-close").forEach((b) => {
 addEventListener("pointerdown", (e) => {
   const t = e.target as HTMLElement | null;
   if (!t) return;
-  if (t.closest(".popover, #layersBtn, #planBtn, #roomBtn, #hintBtn")) return;
+  if (t.closest(".popover, #layersBtn, #planBtn, #roomBtn, #hintBtn, #gridBtn")) return;
   closePopovers();
 });
 
@@ -497,14 +550,23 @@ $("bar").addEventListener("click", (e) => {
 
 // ---------- 顶栏 ----------
 $<HTMLSelectElement>("mapSel").onchange = (e) => {
+  if (store.watchingLecture) return;
   if (replay.active) replay.exit();
   openMap((e.target as HTMLSelectElement).value);
 };
 for (const b of $("viewSeg").querySelectorAll<HTMLButtonElement>("button")) b.onclick = () => setMode(b.dataset.v as ViewMode);
-$("northBtn").onclick = () => view.resetNorth();
+$("northBtn").onclick = () => { room.stopFollow(); view.resetNorth(); };
 $("fitBtn").onclick = () => {
   room.stopFollow();
   view.fit();
+};
+
+let regularBase: Exclude<Layers["base"], "brief"> = "terrain";
+$("briefBtn").onclick = () => {
+  const sel = $<HTMLSelectElement>("baseSel");
+  const restore = sel.querySelector<HTMLOptionElement>(`[value="${regularBase}"]`)?.disabled ? "terrain" : regularBase;
+  sel.value = sel.value === "brief" ? restore : "brief";
+  applyLayers();
 };
 
 function applyLayers() {
@@ -515,12 +577,20 @@ function applyLayers() {
   const l = {
     base: $<HTMLSelectElement>("baseSel").value as Layers["base"],
     grid: $<HTMLInputElement>("lyGrid").checked,
+    forest: $<HTMLInputElement>("lyForest").checked,
     contours: $<HTMLInputElement>("lyContours").checked,
     // 显示建筑体块时，地面不再画 bake 里的建筑凸起，避免重复
     buildings: !buildings,
   };
   view.setLayers(l);
-  scenery.setVisible(buildings, trees);
+  if (l.base !== "brief") regularBase = l.base;
+  const brief = l.base === "brief";
+  $("briefBtn").setAttribute("aria-pressed", String(brief));
+  document.body.classList.toggle("brief", brief);
+  backdrop.group.visible = backdrop.props.visible = !brief;
+  $("forestTag").hidden = !l.forest;
+  $<HTMLInputElement>("lyTrees").disabled = l.forest;
+  scenery.setVisible(buildings, trees && !l.forest, l.base);
   scenery.setShadows(shadows);
   view.shadows = shadows;
   view.requestRender();
@@ -528,7 +598,7 @@ function applyLayers() {
   if (objectives !== overlay.showObjectives) overlay.setObjectivesVisible(objectives);
   savePrefs({ layers: { ...l, buildings, objectives, trees, shadows } });
 }
-for (const id of ["baseSel", "lyGrid", "lyContours", "lyBuildings", "lyTrees", "lyShadows", "lyMinis", "lyObjectives"]) $(id).addEventListener("change", applyLayers);
+for (const id of ["baseSel", "lyGrid", "lyForest", "lyContours", "lyBuildings", "lyTrees", "lyShadows", "lyMinis", "lyObjectives"]) $(id).addEventListener("change", applyLayers);
 
 $<HTMLInputElement>("miniScale").oninput = (e) => {
   const v = Number((e.target as HTMLInputElement).value);
@@ -591,7 +661,7 @@ $<HTMLInputElement>("replayFile").onchange = (e) => {
 };
 let dragDepth = 0;
 addEventListener("dragenter", (e) => {
-  if (!e.dataTransfer?.types.includes("Files")) return;
+  if (!e.dataTransfer?.types.includes("Files") || store.watchingLecture) return;
   e.preventDefault();
   dragDepth++;
   $("dropOverlay").hidden = false;
@@ -599,7 +669,7 @@ addEventListener("dragenter", (e) => {
 addEventListener("dragover", (e) => {
   if (!e.dataTransfer?.types.includes("Files")) return;
   e.preventDefault();
-  if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+  if (e.dataTransfer) e.dataTransfer.dropEffect = store.watchingLecture ? "none" : "copy";
 });
 addEventListener("dragleave", () => {
   if (dragDepth <= 0) return;
@@ -612,6 +682,7 @@ addEventListener("drop", (e) => {
   const files = e.dataTransfer?.files;
   if (!files || !files.length) return;
   e.preventDefault();
+  if (store.watchingLecture) return;
   const f = Array.from(files).find((x) => /\.zip$/i.test(x.name)) ?? files[0];
   if (/\.zip$/i.test(f.name)) replay.loadFile(f);
   else alert("请拖入《断箭》导出的 .replay.zip 回放文件");
@@ -656,6 +727,14 @@ addEventListener("keydown", (e) => {
     return;
   }
   if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.isComposing || (e.repeat && (k === "/" || k === "y"))) return;
+  if (k === "/" && readySlug) {
+    e.preventDefault();
+    if ($("gridPanel").hidden) $("gridBtn").click();
+    else grid.open();
+    return;
+  }
+  if (k === "y" && readySlug) return grid.report();
   if (k === "delete" || k === "backspace") {
     if (unitUI.deleteSelected()) e.preventDefault();
     return;
@@ -684,6 +763,7 @@ if (import.meta.env.DEV) Object.assign(window, { sb: { view, store, tools, overl
 async function start() {
   const l = prefs.layers ?? {};
   if (l.base) $<HTMLSelectElement>("baseSel").value = l.base;
+  if (l.forest !== undefined) $<HTMLInputElement>("lyForest").checked = l.forest;
   if (l.grid !== undefined) $<HTMLInputElement>("lyGrid").checked = l.grid;
   if (l.contours !== undefined) $<HTMLInputElement>("lyContours").checked = l.contours;
   if (l.buildings !== undefined) $<HTMLInputElement>("lyBuildings").checked = l.buildings;
@@ -737,13 +817,13 @@ async function start() {
     backdrop.setExag(prefs.exag);
   }
   const mode = h.view ?? prefs.view ?? "2d";
-  if (mode === "3d") setMode("3d");
+  if (mode === "3d" && room.following === null) setMode("3d");
 }
 
 addEventListener("hashchange", () => {
   const h = readHash();
   if (h.room && h.room !== store.room?.key) room.join(h.room);
-  if (h.map && h.map !== slug) openMap(h.map);
+  if (h.map && h.map !== slug && !store.watchingLecture) openMap(h.map);
   if (h.view && h.view !== view.mode) setMode(h.view);
 });
 

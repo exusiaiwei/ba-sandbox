@@ -74,6 +74,8 @@ curl -s -o /dev/null -w "%{http_code} %{content_type}\n" http://127.0.0.1:8080/g
 
 `/ws/health` 能返回 JSON，说明 nginx → sync 的转发通了。
 
+房间聊天复用原有 WebSocket。发布时先更新 `sync`，再更新 `web`。用两个浏览器窗口加入同一测试房间，确认互发文字、快捷语和未读数正常。旧版同步服务不支持聊天，旧网页仍能正常同步标绘。重启 `sync` 会清空临时聊天和讲解师席位。
+
 ## 5. 网关配置（TLS + WebSocket）
 
 关键只有一条：**`/ws/` 路径要按 WebSocket 转发**（带 `Upgrade` / `Connection` 头，读超时要长）。其余路径普通转发即可。整站转发给 `127.0.0.1:8080`，不需要分路径转发。
@@ -95,7 +97,7 @@ server {
     server_name sandbox.example.com;
     # ssl_certificate / ssl_certificate_key 按现有方式配置（certbot 等）
 
-    client_max_body_size 2m;
+    client_max_body_size 64m;  # 与容器内 /ws/ 的回放上传限制保持一致
 
     location /ws/ {
         proxy_pass http://127.0.0.1:8080;
@@ -118,7 +120,7 @@ server {
 
 **Traefik**：给 `web` 容器加路由标签即可，Traefik 默认透传 WebSocket；此时可以删掉 compose 里的 `ports`，改为接入 Traefik 的网络。
 
-**Cloudflare 代理（橙色云）**：WebSocket 默认支持，无需额外设置；不要开"Rocket Loader"之类改写 JS 的功能。
+**Cloudflare 代理** 建议让 `/ws/*` 绕过共享缓存。保留静态资源查询参数 `?v=` 作为缓存键的一部分，首页和 JSON 清单遵循源站的 `no-cache`。
 
 **没有网关、直接对外**：在 `.env` 里设 `BIND=0.0.0.0`、`PORT=80`，此时只有 HTTP。推荐还是在前面放一个 Caddy 拿证书。
 
@@ -151,6 +153,7 @@ htpasswd -cB htpasswd 用户名
 | `MAX_CONN_TOTAL` | `300` | 全站同时在线上限 |
 | `MAX_MESSAGE_BYTES` | `1048576` | 单条消息上限（超过直接断开） |
 | `MAX_ROOM_BYTES` | `4194304` | 单个房间数据上限；超过后该房间只读 |
+| `MAX_REPLAY_BYTES` | `67108864` | 单个回放上传上限。调大时还要同步修改内外两层 nginx 的 `client_max_body_size` |
 | `ROOM_TTL_DAYS` | `30` | 多少天没人进的房间自动删除（启动时和每天检查一次） |
 
 改完 `docker compose up -d` 生效。
@@ -180,7 +183,8 @@ docker compose up -d --build
 
 - 不要动 `data/`、`.env`、`htpasswd`。
 - 如果之前改过 `docker-compose.yml` 或 `nginx.conf`（比如打开了 Basic Auth），覆盖前先 `diff`，把自己的改动合回去。
-- 网页前端资源带哈希，`index.html` 不缓存，用户刷新就是新版本；房间数据格式向后兼容。
+- 更新挂载的 nginx.conf 后执行 `docker compose up -d --force-recreate web`，让容器读取新配置。
+- 首页和数据清单每次校验。地图、单位库和模型按内容生成版本号。共享回放使用私有缓存，每次进房由同步服务校验权限和文件，内容相同可返回 304。
 
 开发机上也有 `scripts/deploy.sh`（`DEPLOY_HOST=… DEPLOY_DIR=…`）可以直接 rsync 到 VPS，目录布局和发布包一样。
 
@@ -195,6 +199,8 @@ docker compose up -d --build
 
 | 现象 | 原因 / 处理 |
 | --- | --- |
+| 房间已连接但没有回放 | 看“回放未同步”提示。下载中断自动重试一次，之后可点“重新同步”。过期文件需重新上传。用浏览器网络面板检查 /ws/replays/ 请求的状态码，避免分享带房间密钥的请求头 |
+| 仅本机，文件超过上传上限 | 逐层检查网关、web 和 sync 的上传限制，默认 64 MiB。上传失败不会改变房间播放进度 |
 | 房间一直"连接中…" | 网关没转发 WebSocket（缺 `Upgrade`/`Connection` 头），或 `/ws/` 被网关的认证拦了。先在 VPS 上测 `curl http://127.0.0.1:8080/ws/health`，通了就是网关的问题 |
 | 连上后过一会儿断开、重连 | 网关读超时太短（默认 60 s），把 `/ws/` 的 `proxy_read_timeout` 调到 3600s；服务器每 30 s 发一次心跳 |
 | `sync` 不停重启，日志 `EACCES` | `data/` 不归 1000:1000，`sudo chown -R 1000:1000 data` |

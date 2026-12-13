@@ -3,7 +3,7 @@
 import * as THREE from "three";
 import type { HeightField } from "./heightfield";
 import type { MapInfo } from "./maps";
-import { GRID_STEP } from "./view";
+import { GRID_STEP } from "./grid";
 import { loadIndex, template } from "./minis";
 
 /**
@@ -29,8 +29,8 @@ const BOARD_REAL = 1.4;
 /** 沙盘底面比地图最低点低多少（米） */
 const BOARD_DEPTH = 160;
 /** 木框宽度（米）、比地图最高处高出多少 */
-const FRAME_W = 420;
-const FRAME_RISE = 30;
+const FRAME_W = 300;
+const FRAME_RISE = 12;
 
 function canvasTex(w: number, h: number, draw: (g: CanvasRenderingContext2D) => void, srgb = true): THREE.CanvasTexture {
   const c = document.createElement("canvas");
@@ -142,17 +142,53 @@ function compassTexture(): THREE.CanvasTexture {
 }
 
 /** 木框顶面：木纹 + 沿边刻网格坐标。along = 框长（米），labels 每格一个，offset = 第一个格中心离框起点的距离 */
-function frameTopTexture(along: number, labels: string[], offset: number): THREE.CanvasTexture {
-  const W = 4096, H = Math.round((4096 * FRAME_W) / along) || 64;
-  const wood = woodTexture("#4a2f1c", "#6b4528").image as HTMLCanvasElement;
-  return canvasTex(W, Math.max(H, 64), (g) => {
-    for (let x = 0; x < W; x += 1024) g.drawImage(wood, x, 0, 1024, Math.max(H, 64));
-    g.fillStyle = "rgba(240,220,170,0.92)";
-    g.font = `bold ${Math.round(Math.max(H, 64) * 0.5)}px 'Noto Sans SC', sans-serif`;
+function frameTopTexture(along: number, labels: string[], offset: number, innerAtTop: boolean, ends: boolean): THREE.CanvasTexture {
+  const W = 4096, H = Math.round(W * FRAME_W / along);
+  const wood = woodTexture("#43342a", "#775239");
+  const t = canvasTex(W, H, (g) => {
+    for (let x = 0; x < W; x += 1024) g.drawImage(wood.image, x, 0, 1024, H);
+    const line = (y: number, height: number, color: string) => {
+      g.fillStyle = color;
+      g.fillRect(0, y * H, W, Math.max(1, height * H));
+    };
+    // 窄胡桃木压边、深色刻度条和黄铜嵌线。刻度从靠地图的一侧向外量。
+    g.save();
+    if (!innerAtTop) { g.translate(0,H); g.scale(1,-1); }
+    line(0, .055, "#171816");
+    line(.055, .024, "#c8aa77");
+    line(.079, .73, "#282925");
+    line(.81, .018, "#a18a62");
+    line(.84, .04, "#241c16");
+    line(.89, .027, "#77553a");
+    line(.975, .025, "#1c1815");
+    const spacing = W * GRID_STEP / along;
+    const start = W * offset / along - .5 * spacing;
+    for (let i = 0; i <= labels.length * 5; i++) {
+      const x = start + i * spacing / 5;
+      const major = i % 5 === 0;
+      g.fillStyle = major ? "#e4c28a" : "#9c927c";
+      const w = Math.max(1.7, H * (major ? .037 : .019));
+      g.fillRect(x - w / 2, H * .08, w, H * (major ? .23 : .085));
+    }
+    g.restore();
+    g.fillStyle = "#f3dfb4";
+    g.font = `600 ${Math.round(H * .50)}px "IBM Plex Sans", sans-serif`;
     g.textAlign = "center";
     g.textBaseline = "middle";
-    labels.forEach((l, i) => g.fillText(l, ((offset + i * GRID_STEP) / along) * W, Math.max(H, 64) / 2));
+    labels.forEach((l,i) => g.fillText(l,start + (i + .5) * spacing,H * (innerAtTop ? .51 : .52)));
+    if (ends) for (const x of [H * .5, W - H * .5]) {
+      g.save();
+      g.translate(x, H * .5);
+      g.rotate(Math.PI / 4);
+      g.fillStyle = "#b19565";
+      g.fillRect(-.12*H,-.12*H,.24*H,.24*H);
+      g.fillStyle = "#393730";
+      g.fillRect(-.075*H,-.075*H,.15*H,.15*H);
+      g.restore();
+    }
   });
+  wood.dispose();
+  return t;
 }
 
 export class Backdrop {
@@ -222,7 +258,7 @@ export class Backdrop {
     ]) this.group.add(new THREE.Mesh(wallGeo(pts), wallMat));
 
     // 2. 木框：四条带木纹的盒子，顶面刻坐标
-    const woodSide = woodTexture("#3d2717", "#5e3d25");
+    const woodSide = woodTexture("#3c2e24", "#694832");
     this.textures.push(woodSide);
     const sideMat = new THREE.MeshStandardMaterial({ map: woodSide, roughness: 0.6 });
     const cols = Array.from({ length: Math.ceil(W / GRID_STEP) }, (_, i) => String.fromCharCode(65 + i));
@@ -244,11 +280,11 @@ export class Backdrop {
       this.group.add(m);
     };
     const F = FRAME_W;
-    const tTop = frameTopTexture(W + 2 * F, cols, F + GRID_STEP / 2);
-    const tBottom = frameTopTexture(W + 2 * F, cols, F + GRID_STEP / 2);
+    const tTop = frameTopTexture(W + 2 * F, cols, F + GRID_STEP / 2, false, true);
+    const tBottom = frameTopTexture(W + 2 * F, cols, F + GRID_STEP / 2, true, true);
     // 竖边顶面的 UV 转了 90°，贴图上从左到右对应地图从南到北，所以行号倒序写（第 1 行在北，和状态栏一致）
-    const tLeft = frameTopTexture(H, [...rows].reverse(), GRID_STEP / 2);
-    const tRight = frameTopTexture(H, [...rows].reverse(), GRID_STEP / 2);
+    const tLeft = frameTopTexture(H, [...rows].reverse(), GRID_STEP / 2, false, false);
+    const tRight = frameTopTexture(H, [...rows].reverse(), GRID_STEP / 2, true, false);
     this.textures.push(tTop, tBottom, tLeft, tRight);
     bar(-F, -F, W + F, 0, tTop, false);
     bar(-F, H, W + F, H + F, tBottom, false);
@@ -256,7 +292,7 @@ export class Backdrop {
     bar(W, 0, W + F, H, tRight, true);
 
     // 3. 作战桌
-    const tableTex = woodTexture();
+    const tableTex = woodTexture("#342a24", "#503e32");
     tableTex.wrapS = tableTex.wrapT = THREE.RepeatWrapping;
     const S = Math.max(W, H) * 7;
     tableTex.repeat.set(S / 3000, S / 3000);

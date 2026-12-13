@@ -19,10 +19,6 @@ export interface ReplayHeader {
   eloHigh: number;
 }
 
-/** 同队玩家区分调色板：Alpha 蓝方使用冷色调家族，Bravo 红方使用暖色调家族，一眼分辨阵营与具体玩家 */
-export const ALPHA_PALETTE = ["#3b82f6", "#22d3ee", "#818cf8", "#34d399", "#38bdf8", "#a78bfa", "#2dd4bf"] as const;
-export const BRAVO_PALETTE = ["#ef4444", "#fb923c", "#f472b6", "#facc15", "#e879f9", "#fb7185", "#f59e0b"] as const;
-
 /** 游戏内全部可玩专精 ID → 规范中文简写（统一复用 units.ts 的 SPEC_SHORT） */
 export const SPEC_ZH: Record<number, string> = SPEC_SHORT;
 
@@ -48,10 +44,8 @@ const ARTY_SMOKE_AMMO: Record<number, { r: number; durMs: number; speed: number 
 export interface ReplayPlayer {
   id: number;
   name: string;
-  /** 0 = Alpha（蓝）, 1 = Bravo（红） */
+  /** 0 = Alpha, 1 = Bravo */
   team: 0 | 1;
-  /** 玩家专属识别色（同队内彼此区分） */
-  color: string;
   country: string;
   slotIdx: number;
   elo: number;
@@ -166,7 +160,7 @@ export interface ReplayKill {
 export interface ReplayCapEvent {
   t: number;
   capIdx: number;
-  /** -1 = 中立, 0 = Alpha 蓝方, 1 = Bravo 红方 */
+  /** -1 = 中立, 0 = Alpha, 1 = Bravo */
   owner: -1 | 0 | 1;
 }
 
@@ -283,10 +277,6 @@ export interface ParsedReplay {
     buildingDestroys: number;
     artySmokes: number;
   };
-}
-
-export function playerColor(replay: ParsedReplay, clientId: number, team: 0 | 1): string {
-  return replay.players.get(clientId)?.color ?? (team === 0 ? ALPHA_PALETTE[0] : BRAVO_PALETTE[0]);
 }
 
 const resolvedTrackCache = new WeakMap<ReplayUnitTrack, UnitDef>();
@@ -600,7 +590,6 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
       id: p.id,
       name: p.name,
       team,
-      color: team === 0 ? ALPHA_PALETTE[0] : BRAVO_PALETTE[0],
       country: p.country,
       slotIdx: p.slotIdx,
       elo: 0,
@@ -618,9 +607,9 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
     const bravos = model.ClientBravoIds ?? [];
     const names = model.ClientNames ?? [];
     alphas.forEach((id, i) =>
-      players.set(id, { id, name: names[i] ?? `Alpha ${i + 1}`, team: 0, color: ALPHA_PALETTE[0], country: "", slotIdx: i, elo: 0, specs: [], unitsSpawned: 0, kills: 0, losses: 0, killPts: 0, lossPts: 0 }));
+      players.set(id, { id, name: names[i] ?? `Alpha ${i + 1}`, team: 0, country: "", slotIdx: i, elo: 0, specs: [], unitsSpawned: 0, kills: 0, losses: 0, killPts: 0, lossPts: 0 }));
     bravos.forEach((id, i) =>
-      players.set(id, { id, name: names[alphas.length + i] ?? `Bravo ${i + 1}`, team: 1, color: BRAVO_PALETTE[0], country: "", slotIdx: i, elo: 0, specs: [], unitsSpawned: 0, kills: 0, losses: 0, killPts: 0, lossPts: 0 }));
+      players.set(id, { id, name: names[alphas.length + i] ?? `Bravo ${i + 1}`, team: 1, country: "", slotIdx: i, elo: 0, specs: [], unitsSpawned: 0, kills: 0, losses: 0, killPts: 0, lossPts: 0 }));
   }
   // 从 Summary.Participants 补全精确 Elo 与卡组双专精
   for (const part of model.Summary?.Participants ?? []) {
@@ -635,15 +624,6 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
     }
     pl.specs = spNames;
   }
-  // 同队内按 slotIdx 依次分配区分色
-  for (const team of [0, 1] as const) {
-    const pal = team === 0 ? ALPHA_PALETTE : BRAVO_PALETTE;
-    const list = [...players.values()].filter((p) => p.team === team).sort((a, b) => a.slotIdx - b.slotIdx || a.id - b.id);
-    list.forEach((p, idx) => {
-      p.color = pal[idx % pal.length];
-    });
-  }
-
   const unitInfos = model.Details?.UnitInfos ?? [];
   const detailUnits = model.Details?.Units ?? {};
   const deathByVictim = new Map<number, { killerNetId: number; timeSec: number }>();

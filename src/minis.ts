@@ -1,6 +1,7 @@
 // 兵模：给每个单位标注摆一个写实模型（Sketchfab CC-BY，见 CREDITS.md），像桌游里的兵棋。
 // 地面单位按车长 × scale（默认 3 倍，顶栏可调）摆在地上，脚下一个阵营色底座；直升机和飞机悬在低空/高空，下面一根垂线和地面影子；
 // 步兵在建筑上（且开启楼顶观察）时站在楼顶。大小固定，不随镜头远近缩放；缩远后靠头顶的标牌辨认。
+import { assetUrl } from "./assets";
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { MeshoptDecoder } from "three/examples/jsm/libs/meshopt_decoder.module.js";
@@ -50,10 +51,11 @@ const cache = new Map<string, Promise<THREE.Object3D | null>>();
 export async function loadIndex(): Promise<Record<string, ModelInfo>> {
   if (!index) {
     try {
-      const r = await fetch(`${import.meta.env.BASE_URL}models/index.json`);
-      index = r.ok ? await r.json() : {};
+      const r = await fetch(assetUrl("models/index.json"));
+      if (!r.ok) return {};
+      index = await r.json();
     } catch {
-      index = {};
+      return {};
     }
   }
   return index!;
@@ -65,8 +67,11 @@ export function template(key: string): Promise<THREE.Object3D | null> {
   if (!p) {
     p = loadIndex().then(async (idx) => {
       const info = idx[key];
-      if (!info) return null;
-      const g = await loader.loadAsync(`${import.meta.env.BASE_URL}models/${info.file}`);
+      if (!info) {
+        cache.delete(key);
+        return null;
+      }
+      const g = await loader.loadAsync(assetUrl(`models/${info.file}`));
       g.scene.traverse((o) => {
         const m = o as THREE.Mesh;
         if (!m.isMesh) return;
@@ -78,6 +83,11 @@ export function template(key: string): Promise<THREE.Object3D | null> {
           }
       });
       return g.scene;
+    }).catch((err) => {
+      // 网络中断时仍可使用标牌，下次放置或切图时再尝试加载。
+      cache.delete(key);
+      console.warn("模型加载失败", key, err);
+      return null;
     });
     cache.set(key, p);
   }

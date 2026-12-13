@@ -3,7 +3,11 @@
 import * as THREE from "three";
 import { MapControls } from "three/examples/jsm/controls/MapControls.js";
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
-import type { HeightField } from "./heightfield";
+import { renderBuildingShadows, updateSun } from "./sun";
+import { grassTexture, GRASS_FRAG } from "./grass";
+import { overviewCamera } from "./overview";
+import { FOREST, type HeightField } from "./heightfield";
+import { GRID_STEP, type GridCell } from "./grid";
 import type { MapData } from "./maps";
 
 export type ViewMode = "2d" | "3d";
@@ -16,14 +20,13 @@ export interface CamState {
   o?: [number, number, number];
 }
 export interface Layers {
-  base: "terrain" | "tactical";
+  base: "terrain" | "tactical" | "brief";
   contours: boolean;
   grid: boolean;
+  forest: boolean;
   buildings: boolean;
 }
 
-/** 网格线间距（米），与游戏内 500 m 网格一致 */
-export const GRID_STEP = 500;
 const MAX_SEGMENTS = 1024;
 
 // 注入到 MeshStandardMaterial 的地形着色：颜色、逐像素法线（用全分辨率高程算）、等高线和网格。
@@ -33,9 +36,12 @@ uniform sampler2D uH;      // r = 视线高度，g = 建筑高度
 uniform sampler2D uLC;     // 地物分类拆成四个通道：r 水 g 林 b 路 a 建筑，线性采样得到平滑边界
 uniform sampler2D uTac;    // 战术图
 uniform vec2 uSize, uTexel, uDisp;
+uniform vec2 uGridCell;
+uniform bool uGridPing;
 uniform float uPx, uExag, uGridStep;
-uniform int uBase;         // 0 地形 1 战术图
-uniform bool uContours, uGrid, uBuildings;
+uniform int uBase;         // 0 地形 1 战术图 2 深色模式
+uniform bool uContours, uGrid, uBuildings, uForest;
+uniform sampler2D uForestMask;
 varying vec2 vXZ;
 
 struct TerrainSample { vec3 color; vec3 normal; bool water; };
@@ -66,6 +72,7 @@ float vnoise(vec2 p) {
   return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y);
 }
 
+${GRASS_FRAG}
 TerrainSample terrainSample() {
   TerrainSample ts;
   vec2 uv = vXZ / uSize;
@@ -74,13 +81,54 @@ TerrainSample terrainSample() {
   float hl = hAt(uv - vec2(uTexel.x, 0.)), hr = hAt(uv + vec2(uTexel.x, 0.));
   float hu = hAt(uv - vec2(0., uTexel.y)), hd = hAt(uv + vec2(0., uTexel.y));
   ts.normal = normalize(vec3((hl - hr) * uExag, 2.0 * uPx, (hu - hd) * uExag));
-  vec4 lc = smoothstep(0.35, 0.65, texture2D(uLC, uv));
+  bool day = uBase == 0 && !isOrthographic;
+  vec4 lc = smoothstep(0.35, 0.65, textureLod(uLC, uv, 0.));
   ts.water = lc.r > 0.5;
   float n = vnoise(vXZ / 60.) * 0.6 + vnoise(vXZ / 14.) * 0.4;
 
   vec3 col;
-  if (uBase == 1) {
+  if (uBase == 2) {
+    // 深色模式使用与地形相同的高程和地物通道，只改变显示颜色。
+    float z = clamp((h - uDisp.x) / max(uDisp.y - uDisp.x, 40.0), 0.0, 1.0);
+    col = mix(vec3(0.13,0.18,0.24), vec3(0.23,0.30,0.38), z);
+    col = mix(col, vec3(0.10,0.24,0.25), lc.g);
+    col = mix(col, vec3(0.29,0.37,0.45), lc.b);
+    col = mix(col, vec3(0.24,0.32,0.40), lc.a);
+    if (uBuildings && b > 0.5) col = vec3(0.36,0.45,0.54);
+    col = mix(col, vec3(0.055,0.105,0.17), lc.r);
+    if (ts.water) ts.normal = vec3(0., 1., 0.);
+  } else if (uBase == 1) {
     col = texture2D(uTac, uv).rgb;
+  } else if (day) {
+    // 日间沙盘：远处按屏幕像素内的覆盖率保留细路和窄林带。
+    vec4 cover = texture2D(uLC, uv);
+    float farMix = smoothstep(2., 9., length(fwidth(vXZ)));
+    lc = mix(lc, smoothstep(vec4(.04), vec4(.96,.82,.62,.92), cover), farMix);
+    ts.water = lc.r > .5;
+    // 低地冷绿、高地黄绿。用宽基线的坡向补充细法线，不抬高几何体。
+    float z = clamp((h - uDisp.x) / max(uDisp.y - uDisp.x, 22.), 0., 1.);
+    vec2 stepUV = 5. * uTexel;
+    vec2 slope = vec2(
+      texture2D(uH, uv - vec2(stepUV.x, 0.)).r - texture2D(uH, uv + vec2(stepUV.x, 0.)).r,
+      texture2D(uH, uv - vec2(0., stepUV.y)).r - texture2D(uH, uv + vec2(0., stepUV.y)).r
+    ) / (10. * uPx);
+    float relief = clamp(dot(slope, vec2(-1.1)), -.18, .115);
+    col = meadow(vXZ, mix(vec3(.50,.64,.45), vec3(.72,.76,.49), z));
+    // 远景树木分块剔除后，林地仍保留与树冠接近的明度和疏密变化。
+    float crowns = texture2D(uGrass, vXZ / 105.).r - .5;
+    vec3 canopy = vec3(.204,.35,.212) * (.75 + .50 * n + .32 * crowns);
+    col = mix(col, canopy, lc.g);
+    col *= 1. + relief;
+    // 道路和硬化地面共用一个类别，近景只给细颗粒，避免凭空画车道线。
+    float grit = texture2D(uGrass, vXZ / 31.).g - .5;
+    col = mix(col, vec3(.43,.45,.46) * (1. + .105 * grit + .045 * (n - .5)), lc.b);
+    col = mix(col, vec3(.43,.42,.39), lc.a);
+    // 远景按周围建筑占地比例轻压地面亮度，衬出屋顶。
+    float built = textureLod(uLC, uv, 2.5).a;
+    col *= 1. - .20 * farMix * smoothstep(.0, .55, built);
+    if (uBuildings && b > .5) col = vec3(.87,.82,.74);
+    col = mix(col, vec3(.29,.50,.61), lc.r);
+    if (ts.water) ts.normal = vec3(0., 1., 0.);
   } else {
     // 色带至少跨 40 m：几乎全平的地图不会被拉满成一片黄
     col = ramp((h - uDisp.x) / max(uDisp.y - uDisp.x, 40.0)) * (0.92 + 0.16 * n);
@@ -92,6 +140,16 @@ TerrainSample terrainSample() {
     if (ts.water) ts.normal = vec3(0., 1., 0.);
   }
 
+  if (uForest) {
+    // 范围以地表网格为准，林缘描边画在林地一侧，不向相邻道路扩张。
+    vec2 dx = dFdx(uv) * 1.45, dy = dFdy(uv) * 1.45;
+    float f = texture2D(uForestMask,uv).r;
+    float edge = min(min(texture2D(uForestMask,uv+dx).r,texture2D(uForestMask,uv-dx).r),
+                     min(texture2D(uForestMask,uv+dy).r,texture2D(uForestMask,uv-dy).r));
+    vec3 fill = uBase == 2 ? vec3(.05,.35,.32) : vec3(.105,.395,.29);
+    col = mix(col, fill, smoothstep(.08,.72,f) * .93);
+    col = mix(col, vec3(.68,.95,.69), smoothstep(.1,.85,f-edge));
+  }
   if (uContours && !ts.water) {
     float t2 = lineAA(h / 2.0, 1.0) * (1.0 - smoothstep(0.25, 0.6, fwidth(h / 2.0)));
     float t10 = lineAA(h / 10.0, 1.6) * (1.0 - smoothstep(0.35, 0.8, fwidth(h / 10.0)));
@@ -101,16 +159,28 @@ TerrainSample terrainSample() {
   if (uGrid) {
     vec2 g = vXZ / uGridStep;
     float gl = max(lineAA(g.x, 1.2), lineAA(g.y, 1.2));
-    col = mix(col, vec3(1.0), gl * 0.4);
+    col = mix(col, vec3(1.0), gl * (uBase == 2 ? 0.105 : (day ? 0.22 : 0.4)));
+  }
+  // 贴地高亮跟着地形起伏走，行列指引延伸至边框。手动定位也可在关闭网格时使用。
+  if (uGridCell.x >= 0. && (uGrid || uGridPing)) {
+    vec2 lo = uGridCell * uGridStep;
+    vec2 hi = min(lo + uGridStep, uSize);
+    vec2 d = min(vXZ - lo, hi - vXZ) / max(fwidth(vXZ), vec2(.001));
+    float edge = min(d.x, d.y);
+    float corner = 1. - smoothstep(5., 8., max(d.x, d.y));
+    float line = 1. - smoothstep(.3, 1.4, abs(edge) - corner);
+    float guide = 1. - smoothstep(.0, 1.1, min(abs(d.x), abs(d.y)));
+    float fill = smoothstep(-.5, .5, edge);
+    float alpha = max(uGrid ? guide * .26 : 0., max(line * (.72 + .28 * corner), fill * .065));
+    col = mix(col, vec3(1.,.84,.46), min(1.,alpha * (uGridPing ? 1.6 : 1.)));
   }
   ts.color = pow(col, vec3(2.2));
   return ts;
 }
 `;
 
-/** 太阳方向：西北、高度角约 40°（世界坐标，-x 西，-z 北） */
-const SUN_DIR = new THREE.Vector3(-0.54, 0.64, -0.54).normalize();
 /** 3D 远景色：作战室的暗暖色调，桌面远处渐隐进去 */
+const BRIEF_BG = new THREE.Color(0x0b121d);
 const HAZE = new THREE.Color(0x2a221c);
 
 function skyTexture(): THREE.Texture {
@@ -142,12 +212,15 @@ export class View {
   private terrain: THREE.Mesh | null = null;
   private uniforms: Record<string, THREE.IUniform> | null = null;
   private dirty = true;
+  private atFit = false;
   private frameHooks: (() => void)[] = [];
   private beforeHooks: (() => void)[] = [];
   readonly sun = new THREE.DirectionalLight(0xfff1dc, 2.4);
   readonly hemi = new THREE.HemisphereLight(0xdde8f3, 0x5d5444, 1.15);
   private sky = skyTexture();
   shadows = true;
+  private shadowCenter = new THREE.Vector3();
+  private shadowRadius = 0;
   envMap: THREE.Texture | null = null;
   private resizeHooks: ((w: number, h: number) => void)[] = [];
   private panLeft = true;
@@ -166,8 +239,6 @@ export class View {
     el.appendChild(this.renderer.domElement);
     this.sun.castShadow = true;
     this.sun.shadow.mapSize.set(4096, 4096);
-    this.sun.shadow.bias = -0.0004;
-    this.sun.shadow.normalBias = 0.6;
     this.scene.add(this.sun, this.sun.target, this.hemi);
     // 环境光照贴图：只给写实兵模用（材质多带金属度，没有环境贴图会发黑），不影响地形和建筑
     const pmrem = new THREE.PMREMGenerator(this.renderer);
@@ -190,9 +261,15 @@ export class View {
       if (!this.dirty) return;
       this.dirty = false;
       this.updateClipping();
-      this.updateSun();
+      const day = this.mode === "3d" && this.uniforms?.uBase.value === 0;
+      updateSun(this.sun, this.controls.target, this.viewSpan(), this.shadows, day, this.shadowCenter, this.shadowRadius);
       for (const f of this.beforeHooks) f();
-      this.renderer.render(this.scene, this.camera);
+      const shadow = this.sun.shadow;
+      if (!shadow.autoUpdate && shadow.needsUpdate) {
+        renderBuildingShadows(this.scene, () => this.renderer.render(this.scene, this.camera));
+      } else {
+        this.renderer.render(this.scene, this.camera);
+      }
       for (const f of this.frameHooks) f();
     };
     loop();
@@ -241,7 +318,10 @@ export class View {
       c.maxDistance = this.hf ? Math.max(this.hf.W, this.hf.H) * 1.6 : 15000;
     }
     if (target) c.target.copy(target);
-    c.addEventListener("change", () => this.requestRender());
+    c.addEventListener("change", () => {
+      this.atFit = false;
+      this.requestRender();
+    });
     // 用户自己拖动 / 缩放 / 旋转（不含代码里改镜头）
     c.addEventListener("start", () => {
       this.camGoal = null;
@@ -273,6 +353,7 @@ export class View {
     this.persp.aspect = w / h;
     this.persp.updateProjectionMatrix();
     this.setOrthoFrustum();
+    if (this.atFit) this.fit();
     for (const f of this.resizeHooks) f(w, h);
     this.requestRender();
   }
@@ -291,7 +372,7 @@ export class View {
   private updateClipping() {
     if (this.mode !== "3d") {
       this.scene.fog = null;
-      this.scene.background = null;
+      this.scene.background = this.uniforms?.uBase.value === 2 ? BRIEF_BG : null;
       return;
     }
     const d = this.persp.position.distanceTo(this.controls.target);
@@ -301,7 +382,9 @@ export class View {
     const fog = (this.scene.fog as THREE.Fog | null) ?? (this.scene.fog = new THREE.Fog(HAZE, 1, 2));
     fog.near = d * 1.1 + 500;
     fog.far = d * 3.2 + 7000;
-    this.scene.background = this.sky;
+    const brief = this.uniforms?.uBase.value === 2;
+    fog.color.copy(brief ? BRIEF_BG : HAZE);
+    this.scene.background = brief ? BRIEF_BG : this.sky;
   }
 
   /** 视野可见范围（米），用来决定阴影覆盖多大、要不要开阴影 */
@@ -310,19 +393,9 @@ export class View {
     return this.persp.position.distanceTo(this.controls.target) * 1.6;
   }
 
-  /** 太阳和阴影相机跟着视野中心走；视野太大时阴影分辨率不够，干脆关掉 */
-  private updateSun() {
-    const t = this.controls.target;
-    const span = this.viewSpan();
-    const r = THREE.MathUtils.clamp(span * 0.75, 250, 3500);
-    this.sun.position.copy(t).addScaledVector(SUN_DIR, 8000);
-    this.sun.target.position.copy(t);
-    this.sun.target.updateMatrixWorld();
-    const cam = this.sun.shadow.camera;
-    cam.left = -r; cam.right = r; cam.top = r; cam.bottom = -r;
-    cam.near = 1000; cam.far = 16000;
-    cam.updateProjectionMatrix();
-    this.sun.castShadow = this.shadows && span < 7000;
+  invalidateShadows() {
+    this.sun.shadow.needsUpdate = true;
+    this.requestRender();
   }
 
   setMap(hf: HeightField, data: MapData) {
@@ -333,8 +406,10 @@ export class View {
       (this.terrain.material as THREE.Material).dispose();
     }
     this.hf = hf;
-    if (this.mode === "3d") this.controls.maxDistance = Math.max(hf.W, hf.H) * 1.6;
     const { info } = data;
+    this.shadowCenter.set(hf.W / 2, hf.ground(hf.W / 2, hf.H / 2) * this.exag, hf.H / 2);
+    this.shadowRadius = Math.hypot(hf.W, hf.H) / 2 + 150;
+    this.invalidateShadows();
     const verts = hf.buildMesh(MAX_SEGMENTS);
     const nw = hf.meshW, nh = hf.meshH;
     const pos = new Float32Array(nw * nh * 3);
@@ -377,7 +452,8 @@ export class View {
     }
     const lcTex = new THREE.DataTexture(oneHot, info.landcover.w, info.landcover.h, THREE.RGBAFormat, THREE.UnsignedByteType);
     lcTex.magFilter = THREE.LinearFilter;
-    lcTex.minFilter = THREE.LinearFilter;
+    lcTex.generateMipmaps = true;
+    lcTex.minFilter = THREE.LinearMipmapLinearFilter;
     lcTex.needsUpdate = true;
     let tacTex: THREE.Texture;
     if (data.tactical) {
@@ -394,6 +470,7 @@ export class View {
     this.uniforms = {
       uH: { value: hTex },
       uLC: { value: lcTex },
+      uGrass: { value: grassTexture() },
       uTac: { value: tacTex },
       uSize: { value: new THREE.Vector2(hf.W, hf.H) },
       uTexel: { value: new THREE.Vector2(1 / info.height.w, 1 / info.height.h) },
@@ -401,9 +478,13 @@ export class View {
       uPx: { value: info.height.px },
       uExag: { value: this.exag },
       uGridStep: { value: GRID_STEP },
+      uGridCell: { value: new THREE.Vector2(-1, -1) },
+      uGridPing: { value: false },
       uBase: { value: prev?.uBase.value ?? 0 },
       uContours: { value: prev?.uContours.value ?? false },
       uGrid: { value: prev?.uGrid.value ?? true },
+      uForest: { value: false },
+      uForestMask: { value: null },
       uBuildings: { value: prev?.uBuildings.value ?? true },
     };
     const mat = new THREE.MeshStandardMaterial({ roughness: 0.93, metalness: 0 });
@@ -417,6 +498,7 @@ export class View {
         .replace("#include <common>", "#include <common>\n" + TERRAIN_FRAG)
         .replace("#include <color_fragment>", "#include <color_fragment>\nTerrainSample ts = terrainSample();\ndiffuseColor.rgb = ts.color;")
         .replace("#include <roughnessmap_fragment>", "#include <roughnessmap_fragment>\nif (ts.water) roughnessFactor = 0.62;")
+        .replace("#include <opaque_fragment>", "if (uBase == 2 && ts.water) outgoingLight = ts.color;\n#include <opaque_fragment>")
         .replace("#include <normal_fragment_begin>", "#include <normal_fragment_begin>\nnormal = normalize((viewMatrix * vec4(ts.normal, 0.0)).xyz);");
     };
     this.terrain = new THREE.Mesh(geo, mat);
@@ -427,18 +509,44 @@ export class View {
     this.fit();
   }
 
-  setLayers(l: Partial<Layers>) {
+  highlightGrid(cell: GridCell | null, ping = false) {
     const u = this.uniforms;
     if (!u) return;
-    if (l.base) u.uBase.value = l.base === "tactical" ? 1 : 0;
-    if (l.contours !== undefined) u.uContours.value = l.contours;
-    if (l.grid !== undefined) u.uGrid.value = l.grid;
-    if (l.buildings !== undefined) u.uBuildings.value = l.buildings;
+    const pos = u.uGridCell.value as THREE.Vector2;
+    const x = cell?.col ?? -1, y = cell?.row ?? -1;
+    if (pos.x === x && pos.y === y && u.uGridPing.value === ping) return;
+    pos.set(x, y);
+    u.uGridPing.value = ping;
     this.requestRender();
   }
 
+  setLayers(l: Partial<Layers>) {
+    const u = this.uniforms;
+    if (!u) return;
+    if (l.base) u.uBase.value = l.base === "brief" ? 2 : l.base === "tactical" ? 1 : 0;
+    if (l.contours !== undefined) u.uContours.value = l.contours;
+    if (l.grid !== undefined) u.uGrid.value = l.grid;
+    if (l.forest !== undefined) u.uForest.value = l.forest;
+    if (l.forest && this.hf && !u.uForestMask.value) {
+      // 按需建图，不能直接使用 uLC 的绿色通道，那里还混有半强度湿地。
+      const { landcover, info } = this.hf.data;
+      const mask = new Uint8Array(landcover.length);
+      for (let i = 0; i < mask.length; i++) if (landcover[i] === FOREST) mask[i] = 255;
+      const tex = new THREE.DataTexture(mask, info.landcover.w, info.landcover.h, THREE.RedFormat);
+      tex.generateMipmaps = true;
+      tex.minFilter = THREE.LinearMipmapLinearFilter;
+      tex.magFilter = THREE.NearestFilter;
+      tex.needsUpdate = true;
+      u.uForestMask.value = tex;
+    }
+    if (l.buildings !== undefined) u.uBuildings.value = l.buildings;
+    this.invalidateShadows();
+  }
+
   setExag(v: number) {
+    this.shadowCenter.y *= v / this.exag;
     this.exag = v;
+    this.invalidateShadows();
     if (this.terrain) this.terrain.scale.y = v;
     this.overlay.scale.y = v;
     if (this.uniforms) this.uniforms.uExag.value = v;
@@ -469,6 +577,10 @@ export class View {
     this.camGoal = s;
     if (instant) this.stepCam(1);
     this.requestRender();
+  }
+
+  stopFlight() {
+    this.camGoal = null;
   }
 
   private stepCam(k: number) {
@@ -538,17 +650,26 @@ export class View {
     if (this.mode === "2d") {
       this.controls.target.set(cx, 0, cz);
     } else {
-      const gy = this.hf.ground(cx, cz) * this.exag;
-      const d = Math.max(this.hf.W, this.hf.H) * 0.9;
-      this.controls.target.set(cx, gy, cz);
-      this.persp.position.set(cx, gy + d * Math.cos(0.85), cz + d * Math.sin(0.85));
+      const { W, H } = this.hf;
+      const frame = overviewCamera(W, H, this.persp.aspect, this.persp.fov);
+      const gy = this.hf.ground(cx, frame.targetZ) * this.exag;
+      this.controls.maxDistance = Math.max(Math.max(W, H) * 1.6, frame.distance * 1.05);
+      this.controls.target.set(cx, gy, frame.targetZ);
+      this.persp.position.set(cx, gy + frame.dy, frame.targetZ + frame.dz);
     }
     this.controls.update();
+    this.atFit = true;
     this.requestRender();
   }
 
   setMode(mode: ViewMode) {
     if (mode === this.mode || !this.hf) return;
+    if (this.atFit) {
+      this.mode = mode;
+      this.makeControls();
+      this.fit();
+      return;
+    }
     const t = this.controls.target.clone();
     const hf = this.hf;
     if (mode === "3d") {

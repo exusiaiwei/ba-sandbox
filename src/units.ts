@@ -1,6 +1,6 @@
 // 单位库、改装解析与射程。数据见 scripts/build_units.py；距离都是引擎单位（和地图坐标一致），显示时乘 UI_SCALE。
 import type { HeightField } from "./heightfield";
-import { DATA_VER } from "./maps";
+import { assetUrl } from "./assets";
 
 export interface Weapon {
   n: string;
@@ -151,7 +151,7 @@ export let SPECS: Spec[] = [];
 
 export async function loadUnits(): Promise<UnitDef[]> {
   if (defs) return list;
-  const r = await fetch(`${import.meta.env.BASE_URL}units.json?v=${DATA_VER}`);
+  const r = await fetch(assetUrl("units.json"));
   if (!r.ok) throw new Error(`单位数据加载失败：${r.status}`);
   const d: { specs: Spec[]; units: UnitDef[] } = await r.json();
   list = d.units;
