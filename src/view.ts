@@ -36,7 +36,7 @@ uniform sampler2D uH;      // r = 视线高度，g = 建筑高度
 uniform sampler2D uLC;     // 地物分类拆成四个通道：r 水 g 林 b 路 a 建筑，线性采样得到平滑边界
 uniform sampler2D uTac;    // 战术图
 uniform vec2 uSize, uTexel, uDisp;
-uniform vec2 uGridCell;
+uniform vec2 uGridCell, uGridSub;
 uniform bool uGridPing;
 uniform float uPx, uExag, uGridStep;
 uniform int uBase;         // 0 地形 1 战术图 2 深色模式
@@ -165,13 +165,33 @@ TerrainSample terrainSample() {
   if (uGridCell.x >= 0. && (uGrid || uGridPing)) {
     vec2 lo = uGridCell * uGridStep;
     vec2 hi = min(lo + uGridStep, uSize);
-    vec2 d = min(vXZ - lo, hi - vXZ) / max(fwidth(vXZ), vec2(.001));
+    vec2 px = max(fwidth(vXZ), vec2(.001));
+    vec2 d = min(vXZ - lo, hi - vXZ) / px;
     float edge = min(d.x, d.y);
     float corner = 1. - smoothstep(5., 8., max(d.x, d.y));
     float line = 1. - smoothstep(.3, 1.4, abs(edge) - corner);
     float guide = 1. - smoothstep(.0, 1.1, min(abs(d.x), abs(d.y)));
     float fill = smoothstep(-.5, .5, edge);
     float alpha = max(uGrid ? guide * .26 : 0., max(line * (.72 + .28 * corner), fill * .065));
+    // 仅展开当前格。细线随缩放淡出，远景仍能看见选中小格。
+    if (uGridSub.x >= 0.) {
+      vec2 stepSize = (hi - lo) / 3.;
+      vec2 cellPx = stepSize / px;
+      float detail = smoothstep(7., 27., min(cellPx.x, cellPx.y));
+      vec2 divs = abs(abs(vXZ - (lo + hi) * .5) - stepSize * .5) / px;
+      float thin = 1. - smoothstep(.1, 1., min(divs.x, divs.y));
+      float cross = 1. - smoothstep(2., 4., max(divs.x, divs.y));
+      vec2 c = lo + (uGridSub + .5) * stepSize;
+      vec2 inside = (stepSize * .5 - abs(vXZ - c)) / px;
+      float inner = min(inside.x, inside.y);
+      float rim = 1. - smoothstep(.52, 1.55, abs(inner));
+      // 日间浅色地形给选中区细线衬一道深边。
+      float ink = (1. - smoothstep(1.3, 2.45, abs(inner))) * detail;
+      col *= 1. - ink * .49;
+      float wash = smoothstep(-.5, .5, inner);
+      alpha = max(alpha * .78, thin * fill * detail * (.68 + .32 * cross));
+      alpha = max(alpha, max(rim * .97, wash * .22));
+    }
     col = mix(col, vec3(1.,.84,.46), min(1.,alpha * (uGridPing ? 1.6 : 1.)));
   }
   ts.color = pow(col, vec3(2.2));
@@ -479,6 +499,7 @@ export class View {
       uExag: { value: this.exag },
       uGridStep: { value: GRID_STEP },
       uGridCell: { value: new THREE.Vector2(-1, -1) },
+      uGridSub: { value: new THREE.Vector2(-1, -1) },
       uGridPing: { value: false },
       uBase: { value: prev?.uBase.value ?? 0 },
       uContours: { value: prev?.uContours.value ?? false },
@@ -514,7 +535,10 @@ export class View {
     if (!u) return;
     const pos = u.uGridCell.value as THREE.Vector2;
     const x = cell?.col ?? -1, y = cell?.row ?? -1;
-    if (pos.x === x && pos.y === y && u.uGridPing.value === ping) return;
+    const part = u.uGridSub.value as THREE.Vector2;
+    const sub = cell?.sub ?? -1, sx = sub % 3, sy = Math.floor(sub / 3);
+    if (pos.x === x && pos.y === y && part.x === sx && part.y === sy && u.uGridPing.value === ping) return;
+    part.set(sx, sy);
     pos.set(x, y);
     u.uGridPing.value = ping;
     this.requestRender();

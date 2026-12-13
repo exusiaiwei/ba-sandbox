@@ -13,7 +13,7 @@ import { ReplayPlayer } from "./replay-view";
 import { COLORS, Store, type Mark, type MarkColor } from "./store";
 import { TOOLS, Tools, type Tool } from "./tools";
 import { TOOL_ICONS } from "./ui-icons";
-import { gridAt } from "./grid";
+import type { GridCell } from "./grid";
 import { GridUI } from "./grid-ui";
 import { View, type Layers, type ViewMode } from "./view";
 
@@ -250,14 +250,14 @@ unitUI.snap = (u, p) => {
   return { p: [b.x, b.y], roof: Math.max(0, Math.round(b.standH * 10) / 10) };
 };
 
-function showStatus(p: [number, number] | null) {
-  if (!p || !hf || !hf.inside(p[0], p[1])) {
+function showStatus(p: [number, number] | null, cell: GridCell | null) {
+  if (!p || !hf || !cell) {
     $("stGrid").textContent = "";
     $("stXY").textContent = $("stH").textContent = $("stCover").textContent = "";
     return;
   }
   const [x, y] = p;
-  $("stGrid").textContent = gridAt(p, hf.data.info.size)!.code;
+  $("stGrid").textContent = cell.code;
   $("stXY").textContent = `x ${Math.round(x)}  y ${Math.round(y)}`;
   $("stH").textContent = `高程 ${hf.ground(x, y).toFixed(1)} m`;
   const b = hf.building(x, y);
@@ -734,7 +734,7 @@ addEventListener("keydown", (e) => {
     else grid.open();
     return;
   }
-  if (k === "y" && readySlug) return grid.report();
+  if (k === "y" && readySlug) return grid.report(e.shiftKey);
   if (k === "delete" || k === "backspace") {
     if (unitUI.deleteSelected()) e.preventDefault();
     return;

@@ -1,4 +1,4 @@
-import { gridAt, gridMessage, parseGrid, GRID_STEP, type GridCell } from "./grid";
+import { gridAt, gridMessage, parseGrid, GRID_STEP, KEYPAD, type GridCell } from "./grid";
 import type { RoomChat } from "./chat";
 import type { View } from "./view";
 
@@ -7,19 +7,22 @@ const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getEleme
 // 本机悬停、临时房间报点和定位共用一个地面高亮。报点不进入标绘或撤销历史。
 export class GridUI {
   private cursor = $("gridCursor");
+  private cursorText = this.cursor.querySelector("b")!;
+  private pad = $("gridPad");
   private marker = $("gridMarker");
   private notice = $<HTMLButtonElement>("gridNotice");
   private input = $<HTMLInputElement>("gridInput");
   private enabled = $<HTMLInputElement>("lyGrid");
   private pointer: [number, number] | null = null;
   private active: GridCell | null = null;
+  private markerPos: { x: number; y: number } | null = null;
   private cell: GridCell | null = null;
   private timer = 0;
   private hoverTimer = 0;
 
   constructor(private view: View, private chat: RoomChat, private inRoom: () => boolean,
               private detach: () => void, private close: () => void,
-              private status: (p: [number, number] | null) => void) {
+              private status: (p: [number, number] | null, cell: GridCell | null) => void) {
     chat.formatGrid = text => {
       const map = view.hf?.data.info;
       const cell = map && parseGrid(text, map.size);
@@ -66,18 +69,34 @@ export class GridUI {
       if (this.active) {
         const p = view.project(...this.active.center);
         this.marker.hidden = !p.visible || p.x < 0 || p.y < 0 || p.x > innerWidth || p.y > innerHeight;
+        this.markerPos = this.marker.hidden ? null : p;
         this.marker.style.left = p.x + "px";
         this.marker.style.top = p.y + "px";
       }
       if (this.pointer && !this.hoverTimer) this.hover();
     });
+    for (const [i, digit] of KEYPAD.entries()) {
+      const key = document.createElement("button");
+      key.type = "button";
+      key.textContent = String(digit);
+      key.onclick = () => {
+        const size = view.hf?.data.info.size;
+        const cell = size && parseGrid(this.input.value, size);
+        if (!cell) return;
+        this.input.value = cell.sub === i ? cell.main : cell.main + "-" + digit;
+        this.syncPad();
+        this.input.focus();
+      };
+      this.pad.append(key);
+    }
+    this.input.oninput = () => this.syncPad();
     $("gridForm").onsubmit = e => {
       e.preventDefault();
       const map = view.hf?.data.info;
       if (!map) return;
       const cell = parseGrid(this.input.value, map.size);
       if (!cell) {
-        $("gridRange").textContent = "坐标无效，请输入 A1 至 " + gridAt(map.size, map.size)!.code;
+        $("gridRange").textContent = "请输入 A1 至 " + gridAt(map.size, map.size)!.code + "，小格编号 1–9";
         this.input.select();
         return;
       }
@@ -91,19 +110,28 @@ export class GridUI {
     };
   }
 
-  open() {
+  private syncPad() {
     const size = this.view.hf?.data.info.size;
     if (!size) return;
+    const cell = parseGrid(this.input.value, size);
     $("gridRange").textContent = "本图 A1 至 " + gridAt(size, size)!.code;
+    this.pad.querySelectorAll("button").forEach((key, i) => {
+      key.disabled = !cell;
+      key.setAttribute("aria-pressed", String(cell?.sub === i));
+    });
+  }
+
+  open() {
     $("gridSend").hidden = $("gridRoomHelp").hidden = !this.inRoom();
     this.input.value = "";
+    this.syncPad();
     this.input.focus();
   }
 
   updatePoint(p: [number, number] | null) {
     const size = this.view.hf?.data.info.size;
-    this.cell = p && size ? gridAt(p, size) : null;
-    this.status(p);
+    this.cell = p && size ? gridAt(p, size, true) : null;
+    this.status(p, this.cell);
   }
 
   private repick() {
@@ -117,9 +145,21 @@ export class GridUI {
     if (!cell || !this.pointer || this.cursor.hidden) return;
     const [x, y] = this.pointer;
     const label = cell.code + (this.inRoom() ? "   Y 报点" : "");
-    if (this.cursor.textContent !== label) this.cursor.textContent = label;
-    this.cursor.style.left = (x > innerWidth - 116 ? x - 106 : x + 17) + "px";
-    this.cursor.style.top = (y > innerHeight - 80 ? y - 40 : y + 18) + "px";
+    if (this.cursorText.textContent !== label) {
+      this.cursorText.textContent = label;
+      const sub = cell.sub!;
+      this.cursor.style.setProperty("--gx", String(sub % 3));
+      this.cursor.style.setProperty("--gy", String(Math.floor(sub / 3)));
+    }
+    const left = x > innerWidth - 148 ? x - 140 : x + 17;
+    let top = y > innerHeight - 80 ? y - 45 : y + 18;
+    // 经过短时报点时，提示移到标记另一侧，保留两个格号。
+    const m = this.markerPos;
+    if (m && m.x > left - 40 && m.x < left + 166 && m.y > top && m.y < top + 74) {
+      top = m.y > 105 ? m.y - 78 : m.y + 8;
+    }
+    this.cursor.style.left = left + "px";
+    this.cursor.style.top = top + "px";
   }
 
   private leave() {
@@ -131,13 +171,14 @@ export class GridUI {
     if (!this.active) this.view.highlightGrid(null);
   }
 
-  report() {
+  report(whole: boolean) {
     this.repick();
     const cell = this.cell;
     const map = this.view.hf?.data.info;
     if (!cell || !map) return this.showNotice("请把鼠标移到地图上的格子内");
-    if (this.inRoom()) this.chat.sendGrid(gridMessage(cell, map.nameZh));
-    else this.showNotice("本地标亮  ·  " + cell.code, cell);
+    const target = whole ? parseGrid(cell.main, map.size)! : cell;
+    if (this.inRoom()) this.chat.sendGrid(gridMessage(target, map.nameZh));
+    else this.showNotice("本地标亮  ·  " + target.code, target);
   }
 
   private locate(cell: GridCell) {
@@ -145,9 +186,9 @@ export class GridUI {
     this.detach();
     const cam = this.view.getCam();
     cam.t = cell.center;
-    // 全图时靠近，近景时让整格留在画面内，保留原来的朝向。
+    // 定位小格时再靠近一级，保留原来的镜头朝向。
     const height = this.view.metersPerPixel() * this.view.canvas.clientHeight;
-    const span = GRID_STEP * Math.max(1, innerHeight / innerWidth);
+    const span = (cell.sub === null ? GRID_STEP : GRID_STEP / 2) * Math.max(1, innerHeight / innerWidth);
     const scale = Math.max(1.7 * span, Math.min(3.2 * span, height)) / height;
     if (cam.o) cam.o = [cam.o[0] * scale, cam.o[1] * scale, cam.o[2] * scale];
     if (cam.h) cam.h *= scale;
@@ -158,6 +199,7 @@ export class GridUI {
   private showNotice(text: string, cell: GridCell | null = null) {
     clearTimeout(this.timer);
     this.active = cell;
+    this.markerPos = null;
     this.cursor.hidden = this.marker.hidden = true;
     this.notice.hidden = !text;
     this.notice.textContent = text;
@@ -174,6 +216,7 @@ export class GridUI {
   reset() {
     clearTimeout(this.timer);
     this.active = null;
+    this.markerPos = null;
     this.marker.hidden = this.notice.hidden = true;
     this.notice.onclick = null;
     this.view.highlightGrid(null);

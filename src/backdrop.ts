@@ -163,12 +163,12 @@ function frameTopTexture(along: number, labels: string[], offset: number, innerA
     line(.975, .025, "#1c1815");
     const spacing = W * GRID_STEP / along;
     const start = W * offset / along - .5 * spacing;
-    for (let i = 0; i <= labels.length * 5; i++) {
-      const x = start + i * spacing / 5;
-      const major = i % 5 === 0;
+    for (let i = 0; i <= labels.length * 3; i++) {
+      const x = start + i * spacing / 3;
+      const major = i % 3 === 0;
       g.fillStyle = major ? "#e4c28a" : "#9c927c";
       const w = Math.max(1.7, H * (major ? .037 : .019));
-      g.fillRect(x - w / 2, H * .08, w, H * (major ? .23 : .085));
+      g.fillRect(x - w / 2, H * .08, w, H * (major ? .23 : .12));
     }
     g.restore();
     g.fillStyle = "#f3dfb4";

@@ -2083,3 +2083,24 @@ body.brief {
 body.replay-mode #gridBtn { bottom: 72px; right: 12px; }
 body.replay-mode #gridPanel { bottom: 110px; }
 body.replay-mode #gridNotice { bottom: 80px; }
+#gridCursor { display: flex; align-items: center; gap: 7px; padding: 5px 8px; }
+#gridCursor i {
+  position: relative; width: 15px; height: 15px;
+  background: repeating-linear-gradient(90deg, transparent 0 4px, #202327 4px 5px),
+              repeating-linear-gradient(transparent 0 4px, #202327 4px 5px), #817661;
+}
+#gridCursor i::after {
+  content: ""; position: absolute; background: #ffe2a1; height: 4px; width: 4px;
+  left: calc(5px * var(--gx)); top: calc(5px * var(--gy));
+}
+.grid-detail {
+  display: flex; align-items: center; gap: 15px; margin-top: 10px;
+  border-top: 1px solid var(--line); padding-top: 12px; font-size: 12px;
+}
+.grid-detail b, #gridRoomHelp kbd { color: var(--accent); }
+.grid-detail p { margin: 4px 0 0; color: var(--muted); line-height: 1.5; }
+#gridPad { display: grid; grid-template-columns: repeat(3, 32px); gap: 3px; }
+#gridPad button { height: 31px; font-size: 13px; font-weight: 650; padding: 0; }
+#gridPad button[aria-pressed=true] { color: var(--accent-ink); background: var(--accent); }
+#gridPad button:disabled { opacity: .6; }
+#gridPanel { max-height: calc(100dvh - 120px); overflow-y: auto; }

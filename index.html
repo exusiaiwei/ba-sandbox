@@ -427,13 +427,18 @@
     <section id="gridPanel" class="popover" hidden aria-label="坐标定位">
       <div class="pop-head"><b>坐标定位</b><button type="button" class="icon pop-close" aria-label="关闭">×</button></div>
       <form id="gridForm">
-        <input id="gridInput" type="text" aria-label="地图格号" placeholder="如 A4" autocomplete="off" maxlength="10" aria-describedby="gridRange" />
+        <input id="gridInput" type="text" aria-label="地图格号" placeholder="A4 或 A4-7" autocomplete="off" maxlength="10" aria-describedby="gridRange" />
         <button type="submit">定位</button><button type="submit" id="gridSend">报点</button>
       </form>
       <div id="gridRange" role="status"></div>
-      <div id="gridRoomHelp">指向地图按 Y 报点，或在聊天里直接发送格号。</div>
+      <div class="grid-detail">
+        <div id="gridPad" role="group" aria-label="九宫格，地图北方朝上"></div>
+        <div><b>↑ 地图北方</b><p>先输入大格，再选小格。再次点击可选回整格。</p>
+          <div id="gridRoomHelp"><kbd>Y</kbd> 报小格<br><kbd>Shift + Y</kbd> 报整格</div>
+        </div>
+      </div>
     </section>
-    <div id="gridCursor" hidden></div>
+    <div id="gridCursor" hidden><i aria-hidden="true"></i><b></b></div>
     <div id="gridMarker" hidden></div>
     <button type="button" id="gridNotice" hidden></button>
 
@@ -449,7 +454,7 @@
         <kbd>滚轮</kbd><span>缩放镜头</span>
         <kbd>空格 / 右键</kbd><span>拖动平移（3D 下右键旋转）</span>
         <kbd>/</kbd><span>查找格号，回车定位</span>
-        <kbd>Y</kbd><span>指向格子报点（单人仅本地标亮）</span>
+        <kbd>Y / Shift + Y</kbd><span>报小格 / 整格（单人仅本地标亮）</span>
         <kbd>T / F</kbd><span>切换 2D/3D · 适配全图</span>
         <kbd>U / K / G / B / L</kbd><span>单位 · 烟幕 · 补给 · 拆楼 · 测距通视</span>
         <kbd>Q / P / C / R / M / E</kbd><span>箭头 · 画笔 · 区域 · 射程圈 · 标记 · 橡皮</span>
