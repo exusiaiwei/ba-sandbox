@@ -802,7 +802,9 @@ async function start() {
   for (const m of maps) {
     const o = document.createElement("option");
     o.value = m.slug;
-    o.textContent = `${m.nameZh}　${m.name}${m.caps ? "" : "（无占领点）"}`;
+    const campaign = !m.caps && (m.slug === "kronstadt" || m.slug === "vyborg");
+    const suffix = campaign ? "（战役图，无对战点位）" : m.caps ? "" : "（无占领点）";
+    o.textContent = `${m.nameZh}　${m.name}${suffix}`;
     sel.appendChild(o);
   }
   const h = readHash();

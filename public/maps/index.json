@@ -66,6 +66,28 @@
   "caps": 9
  },
  {
+  "slug": "kronstadt",
+  "name": "Kronstadt",
+  "nameZh": "喀琅施塔得",
+  "size": [
+   9000.0,
+   9000.0
+  ],
+  "scene": "Kronstadt",
+  "caps": 0
+ },
+ {
+  "slug": "tallinn-fortress",
+  "name": "Tallinn Fortress",
+  "nameZh": "塔林要塞",
+  "size": [
+   9000.0,
+   9000.0
+  ],
+  "scene": "Tallinn Fortress",
+  "caps": 9
+ },
+ {
   "slug": "chkalovsk-airbase",
   "name": "Chkalovsk Airbase",
   "nameZh": "契卡洛夫斯克空军基地",
@@ -86,6 +108,17 @@
   ],
   "scene": "Tallinn Harbour",
   "caps": 10
+ },
+ {
+  "slug": "nuclear-lenin",
+  "name": "Nuclear Lenin",
+  "nameZh": "核动力列宁号",
+  "size": [
+   9000.0,
+   9000.0
+  ],
+  "scene": "NuclearLenin",
+  "caps": 9
  },
  {
   "slug": "dead-center",
@@ -152,6 +185,17 @@
   ],
   "scene": "Narva",
   "caps": 10
+ },
+ {
+  "slug": "vyborg",
+  "name": "Vyborg",
+  "nameZh": "维堡",
+  "size": [
+   12000.0,
+   6000.0
+  ],
+  "scene": "Vyborg",
+  "caps": 0
  },
  {
   "slug": "the-dam",

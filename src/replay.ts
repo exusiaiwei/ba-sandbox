@@ -364,7 +364,7 @@ function quatYaw(qx: number, qy: number, qz: number, qw: number): number {
   return -Math.atan2(siny, cosy);
 }
 
-/** 内置全部 22 张对战地图 Unity 场景名 → slug 兜底表（即使客户端缓存了旧版不含 scene 字段的 maps/index.json 也能 100% 精准匹配） */
+/** 地图清单缺少 scene 时，按 Unity 场景名或地图别名匹配。 */
 const SCENE_TO_SLUG: Record<string, string> = {
   ignalinapowerplant: "ignalina-powerplant",
   klaipeda: "klaipeda-rift",
@@ -388,6 +388,9 @@ const SCENE_TO_SLUG: Record<string, string> = {
   parnu: "bay-of-winds",
   ruda: "ruda-forest",
   coast: "black-coast",
+  tallinnfortress: "tallinn-fortress",
+  nuclearlenin: "nuclear-lenin",
+  leninpowerplant: "nuclear-lenin",
 };
 
 /** 根据 metadata.json 匹配沙盘里的地图 slug */

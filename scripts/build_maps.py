@@ -11,7 +11,7 @@
                  B = 建筑高出地面的高度（0.25 m 一级，最多 63.75 m）；A 恒为 255
   landcover.png  灰度：0 开阔 1 水 2 林 3 路 4 建筑 5 湿地/浅水 6 硬化地面（3 m，来自 bake 地形类型码；
                  没有 bake 的图用小地图分类，7.5 m 或 10 m，只有 0–4）
-  tactical.png   游戏小地图风格底图
+  tactical.png   游戏小地图风格底图，缺图时按地物分类生成
   buildings.bin  float32 × 8 / 栋：x, y, 底部高度, yaw, 缩放 x, 缩放 y, 缩放 z, 种类序号（种类和体块在 map.json 的 buildings.types）
   trees.bin      8 字节 / 棵：uint16 x, uint16 y（按地图尺寸量化到 0–65535）, uint8 宽缩放×100, uint8 高缩放×100, uint8 树种, uint8 0
                  树的底部高度在网页里按地面算；树种表在 map.json 的 trees.types
@@ -141,6 +141,15 @@ def build(slug):
     tac = PROJ / "whiteboard/maps" / slug / "tactical.png"
     if tac.exists():
         shutil.copy(tac, out / "tactical.png")
+    elif lc_file:
+        # 维堡只有预览图。按与高程对齐的地物栅格生成底图，保留原始长宽比。
+        palette = np.array([
+            (14, 16, 18), (8, 5, 130), (95, 123, 49), (181, 171, 161),
+            (136, 140, 126), (5, 130, 116), (115, 110, 106),
+        ], dtype=np.uint8)
+        image = Image.fromarray(palette[cls])
+        image.thumbnail((1600, 1600), Image.Resampling.BOX)
+        image.save(out / "tactical.png", optimize=True)
 
     buildings, trees = build_instances(src, out, W, H)
     # 占领区和部署区：优先用游戏任务文件导出的官方数据（tools/export_objectives.py），否则退回白板的第三方数据
@@ -155,7 +164,7 @@ def build(slug):
                    "min": round(float(los.min()), 2), "max": round(float(los.max()), 2),
                    "display": [round(float(np.percentile(land, 1)), 2), round(float(np.percentile(land, 99.5)), 2)]},
         "landcover": {"w": int(cls.shape[1]), "h": int(cls.shape[0]), "px": W / cls.shape[1]},
-        "tactical": tac.exists(),
+        "tactical": tac.exists() or lc_file is not None,
         "caps": obj.get("caps", []), "spawns": obj.get("spawns", []), "playable": obj.get("playable"),
         "objectivesSource": "game" if official.exists() else "brokenarrowstats" if obj else None,
         "buildings": buildings, "trees": trees,
