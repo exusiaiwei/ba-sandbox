@@ -2,7 +2,7 @@
 import type { AirLaunch } from "./cruise";
 import type { FlightAmmo } from "./flight";
 import type { HeightField } from "./heightfield";
-import { assetUrl } from "./assets";
+import { assetUrl } from "./assets.ts";
 
 export interface Weapon {
   n: string;
@@ -88,7 +88,7 @@ export interface UnitDef {
   label?: string;
   /** 未叠加默认标牌覆盖时的原始底盘标牌名 */
   baseLabel?: string;
-  /** 是否为 ReplaceUnitId 衍生子单位（保留供 ID 反查，不在单位库列表重复展示） */
+  /** 改装子单位或无可选专精的记录，保留供旧方案和回放按 ID 查询。 */
   hidden?: boolean;
 }
 
@@ -152,12 +152,23 @@ const SPEC_FULL_FALLBACK: Record<number, string> = {
 let defs: Map<number, UnitDef> | null = null;
 let list: UnitDef[] = [];
 export let SPECS: Spec[] = [];
+export let unitGameVersion = "";
+type SmokeAmmo = Record<number, { r: number; durMs: number; speed: number }>;
+let artillerySmoke: SmokeAmmo = {};
+
+/** 1.3 正式服炮击烟幕统一持续 60 秒，1.5 起按弹种计时。 */
+export function replaySmokeAmmo(clientVersion?: string, current = artillerySmoke): SmokeAmmo {
+  if (!/^1\.3\.0(?:\.\d+)?$/.test(clientVersion ?? "")) return current;
+  return Object.fromEntries(Object.entries(current).map(([id, a]) => [id, { ...a, durMs: 60000 }]));
+}
 
 export async function loadUnits(): Promise<UnitDef[]> {
   if (defs) return list;
   const r = await fetch(assetUrl("units.json"));
   if (!r.ok) throw new Error(`单位数据加载失败：${r.status}`);
-  const d: { specs: Spec[]; units: UnitDef[] } = await r.json();
+  const d: { gameVersion: string; specs: Spec[]; units: UnitDef[]; artillerySmoke: SmokeAmmo } = await r.json();
+  unitGameVersion = d.gameVersion;
+  artillerySmoke = d.artillerySmoke;
   list = d.units;
   SPECS = d.specs.map((s) => ({
     ...s,

@@ -66,7 +66,8 @@ npm run build      # 输出 dist/，纯静态，可直接放 GitHub Pages 或任
 - 按 `L` 从发射点拖到目标点。默认显示距离和直线通视。选中发射单位和弹种后，同一条线上可以换弹比较单发飞行时间。选择仅在本地生效，单位列表含可选挂载。
 - 火炮、迫击炮、火箭炮和弹道导弹按地图平距与两端地面高差计算。红绿线显示直线通视。
 - 选「空射巡航」时，从导弹离开载机的位置起算，机头默认正对目标。高低空、平飞或加力、机头朝向都会改变用时。点角度按钮恢复正向。大角度掉头时，若不同模拟步长的结果相差至少半秒，显示用时范围。
-- 武器和飞行预设来自 BA-Units 1.2.0.3，飞行规则及参数参考客户端 1.5.0.1。空射巡航收录固定翼贴地巡航弹，暂未收录 Kh-32、匕首等采用独立爬升高度的弹种。
+- 武器、挂载和飞行预设与单位库来自同一份游戏客户端数据，版本号显示在单位库标题旁。飞行规则参考客户端 1.5.0.1。空射巡航收录固定翼贴地巡航弹，暂未收录 Kh-32、匕首等采用独立爬升高度的弹种。
+- 单位库列出有专精或运输编制的单位。改装子型号随配置切换，回放可按 ID 直接识别。旧回放的单位属性按当前库显示。炮击烟幕根据回放里的客户端版本区分，1.3.0 系列保留 60 秒，其余版本或缺少版本号时使用当前库的弹种时长。
 
 ## 机动规划与射程圈
 
@@ -129,7 +130,9 @@ DEPLOY_HOST=你的ssh主机别名 DEPLOY_DIR=/srv/ba-sandbox npm run deploy   # 
 ../.venv/bin/python ../tools/export_map.py all        # 高程、地物分类、小地图
 ../.venv/bin/python ../tools/export_instances.py all  # 建筑和树木的摆放位置、外形包围盒
 ../.venv/bin/python ../tools/export_objectives.py     # 官方占领区和部署区
-../.venv/bin/python scripts/build_units.py           # 单位库（来自 ../data/guide/units.json）
+# 更新单位库时单独运行以下两步。第一步需要上级项目中的本机导出工具。
+../.venv/bin/python ../tools/extract_game_data.py     # 读取游戏当前数据库、版本号和本地化
+../.venv/bin/python scripts/build_units.py            # 从 ../data/game 生成 public/units.json
 npm run maps                                          # 打包成网页格式（scripts/build_maps.py 顶部有格式说明）
 # 更新地图后，从本机游戏道路图生成 roads.bin（需 protoc、Python protobuf、numpy、Pillow）
 ../.venv/bin/python scripts/build_navigation.py "$GAME/BrokenArrow_Data/StreamingAssets/Navigation"

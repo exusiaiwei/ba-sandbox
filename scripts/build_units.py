@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""把上级项目的 data/guide/units.json 与 data/bau/database.json 编译成沙盘用的 public/units.json。
+"""从当前客户端导出的 data/game 编译沙盘单位库 public/units.json。
+
+  ../.venv/bin/python ../tools/extract_game_data.py
 
   ../.venv/bin/python scripts/build_units.py
 
@@ -12,18 +14,50 @@
   baseW?: 固定底座武器（不受任何改装槽位替换的机炮/副武器，供前端动态拼装改装武器）
   mods?: [{id, slot, def, opts: [{id, n, c, sfx?, rn?, lbl?, vis?, spd?, stl?, arm?, ab?, w?, rep?}]}]
   specs: [专精 id]
-顶层：{"specs": [{id, nation, name, nameZh, shortZh}], "units": [...]}
+顶层：gameVersion、specs、units、artillerySmoke（回放的间射烟幕弹参数）
 """
+import hashlib
 import json
 import pathlib
 import re
 
 HERE = pathlib.Path(__file__).resolve().parent.parent
-SRC = HERE.parent / "data/guide/units.json"
-BAU = HERE.parent / "data/bau"
 GAME = HERE.parent / "data/game"
 OUT = HERE / "public/units.json"
-NATION = {"Russia": "ru", "USA": "us"}
+# 沙盘使用的兵种和角色名称。键为客户端枚举值。
+CATEGORY = {0: "Recon", 1: "Infantry", 2: "Combat", 3: "Support", 5: "Helicopters", 6: "Air"}
+UNIT_TYPE = {2: "Infantry", 4: "Vehicle", 8: "Helicopter", 16: "Plane"}
+ROLE = {
+    0: "Misc/Crew",
+    10: "IFV",
+    11: "Main Battle Tank",
+    12: "APC/Transport",
+    13: "Tank Destroyer",
+    14: "Supply Truck",
+    15: "Long-range SAM",
+    16: "SHORAD AA",
+    30: "Line Infantry",
+    31: "Assault Infantry",
+    32: "Recon Infantry",
+    33: "Snipers",
+    34: "MANPADS",
+    35: "ATGM Infantry",
+    36: "Special Forces",
+    70: "Scout Helicopter",
+    71: "Utility Helicopter",
+    72: "Transport Helicopter",
+    73: "Attack Helicopter",
+    100: "UAV/Drone",
+    130: "MLRS",
+    131: "Mortar Carrier",
+    132: "Ballistic Missile",
+    133: "Self-Propelled Artillery",
+    160: "CAS Aircraft",
+    161: "Strike Aircraft",
+    162: "Strategic Bomber",
+    163: "Transport Aircraft",
+    164: "Fighter",
+}
 
 # 规范化的专精全称修正与简称表
 SPEC_FULL_OVERRIDE = {
@@ -96,7 +130,7 @@ OPT_ZH = {
 }
 
 
-def clean_opt_name(opt: dict, guide_name: str | None, chi_lo: dict[str, str]) -> str:
+def clean_opt_name(opt: dict, chi_lo: dict[str, str]) -> str:
     ui = (opt.get("UIName") or "").strip()
     if ui in OPT_ZH:
         return OPT_ZH[ui]
@@ -104,15 +138,12 @@ def clean_opt_name(opt: dict, guide_name: str | None, chi_lo: dict[str, str]) ->
         loc = chi_lo.get(ui.lower())
         if loc and loc.strip():
             return loc.strip()
-        if not ui.startswith(("Custom_Option_", "dlc_3_Custom_Option_", "dlc_2_Custom_Option_")):
+        if not re.match(r"^(?:dlc_\d+_)?Custom_Option_", ui):
             return ui
-    if guide_name and not guide_name.startswith(("MainTurret ", "Armor ", "Loadout ", "Weapons ", "Option ")):
-        return guide_name
-    if ui:
         s = re.sub(r"^(?:dlc_\d+_)?Custom_Option_", "", ui)
         s = s.replace("_", " ").strip()
         return s or opt.get("Name") or f"#{opt['Id']}"
-    return guide_name or opt.get("Name") or f"#{opt['Id']}"
+    return opt.get("Name") or f"#{opt['Id']}"
 
 
 def format_abilities(ab_ids: list[int], abilities: dict[int, dict]) -> list[str]:
@@ -169,15 +200,14 @@ def dedup_weapons(ws: list[dict]) -> list[dict]:
 
 
 def main():
-    guide_units = json.loads(SRC.read_text())
-    db = json.loads((BAU / "database.json").read_text())
-    if (GAME / "database.json").exists():
-        g = json.loads((GAME / "database.json").read_text())
-        for t in ("Specializations", "SpecializationAvailabilities", "TransportAvailabilities"):
-            have = {r["Id"] for r in db[t]}
-            db[t] = db[t] + [r for r in g.get(t, []) if r["Id"] not in have]
-        print("专精和可用性：BA-Units 并上本机游戏数据", json.loads((GAME / "manifest.json").read_text()).get("game_version"))
-    chi = json.loads((BAU / "localization/chi.json").read_text())
+    manifest = json.loads((GAME / "manifest.json").read_text())
+    raw = (GAME / "database.json").read_bytes()
+    if not manifest.get("game_version") or manifest.get("database_sha256") != hashlib.sha256(raw).hexdigest():
+        raise ValueError("单位库与版本清单不一致，请先运行 tools/extract_game_data.py")
+    db = json.loads(raw)
+    if {t: len(rows) for t, rows in db.items()} != manifest["row_counts"]:
+        raise ValueError("客户端数据库不完整")
+    chi = json.loads((GAME / "localization/chi.json").read_text())
     chi_lo = {k.lower(): v for k, v in chi.items() if isinstance(v, str)}
     nation_of = {1: "ru", 2: "us"}
     specs = []
@@ -185,7 +215,7 @@ def main():
         if s["CountryId"] not in nation_of or not s.get("ShowInHangar", True):
             continue
         sid = s["Id"]
-        full_zh = SPEC_FULL_OVERRIDE.get(sid, chi.get(s["UIName"], s["Name"]))
+        full_zh = SPEC_FULL_OVERRIDE.get(sid, chi_lo.get(s["UIName"].lower(), s["Name"]))
         specs.append({
             "id": sid,
             "nation": nation_of[s["CountryId"]],
@@ -222,12 +252,10 @@ def main():
     for r in db["TurretWeapons"]:
         tw_by_t.setdefault(r["TurretId"], []).append(r)
     wa_by_uw: dict[tuple[int, int], list[dict]] = {}
-    wa_by_w: dict[int, list[dict]] = {}
     flight_ids: dict[int, set[int]] = {}
     for r in db["WeaponAmmunitions"]:
         flight_ids.setdefault(r["UnitId"], set()).add(r["AmmunitionId"])
         wa_by_uw.setdefault((r["UnitId"], r["WeaponId"]), []).append(r)
-        wa_by_w.setdefault(r["WeaponId"], []).append(r)
     su_by_u: dict[int, list[dict]] = {}
     for r in db["SensorUnits"]:
         su_by_u.setdefault(r["UnitId"], []).append(r)
@@ -259,15 +287,8 @@ def main():
         if not w:
             return []
         wname = (w.get("HUDName") or w.get("Name") or "").strip()
-        was = wa_by_uw.get((uid, wid))
-        if not was:
-            # 某些嵌套炮塔或改型炮塔未在主单位下重复挂载弹药，取同武器首个弹药集合
-            raw = wa_by_w.get(wid, [])
-            if raw:
-                first_uid = raw[0]["UnitId"]
-                was = [x for x in raw if x["UnitId"] == first_uid]
-            else:
-                was = []
+        # 同一武器装在不同载具上可以使用不同的弹药，只采用该单位明确的挂载。
+        was = wa_by_uw.get((uid, wid), [])
         res = []
         for wa in sorted(was, key=lambda x: x.get("Order", 0)):
             a = ammos.get(wa["AmmunitionId"])
@@ -332,25 +353,21 @@ def main():
             int(round(max(s.get("OpticsHighAltitude") or 0 for s in defs))),
         ]
 
-    def unit_armor_vec(uid: int, fallback: dict | None = None) -> list[int] | None:
+    def unit_armor_vec(uid: int) -> list[int] | None:
         al = [armors[a["ArmorId"]] for a in ua_by_u.get(uid, []) if a["ArmorId"] in armors]
         chosen = next((a for a in al if a.get("IsDefault")), al[0] if al else None)
         if chosen:
             return [int(chosen.get("MaxHealthPoints") or 0), int(chosen.get("KinArmorFront") or 0), int(chosen.get("HeatArmorFront") or 0)]
-        if fallback:
-            return [int(fallback.get("hp") or 0), int((fallback.get("kinetic") or {}).get("front") or 0), int((fallback.get("heat") or {}).get("front") or 0)]
         return None
 
     def default_mobility(uid: int) -> dict | None:
         ml = [mobs[p["MobilityId"]] for p in up_by_u.get(uid, []) if p.get("MobilityId") in mobs]
         return next((m for m in ml if m.get("IsDefault")), ml[0] if ml else None)
 
-    def unit_speed_vec(uid: int, fallback: dict | None = None) -> list[int]:
+    def unit_speed_vec(uid: int) -> list[int]:
         chosen = default_mobility(uid)
         if chosen:
             return [int(round(chosen.get("MaxSpeedRoad") or 0)), int(round(chosen.get("MaxCrossCountrySpeed") or 0))]
-        if fallback:
-            return [int(round(fallback.get("roadSpeed") or 0)), int(round(fallback.get("crossCountrySpeed") or 0))]
         return [0, 0]
 
     def unit_default_weapons_raw(uid: int) -> list[dict]:
@@ -371,31 +388,30 @@ def main():
     mod_slot_count = 0
     mod_opt_count = 0
 
-    for gu in guide_units:
-        uid = gu["id"]
-        du = db_units.get(uid, {})
-        base_vision = [
-            int(round((gu.get("vision") or {}).get("ground") or 0)),
-            int(round((gu.get("vision") or {}).get("lowAlt") or 0)),
-            int(round((gu.get("vision") or {}).get("highAlt") or 0)),
-        ]
-        base_speed = [
-            int(round((gu.get("mobility") or {}).get("roadSpeed") or 0)),
-            int(round((gu.get("mobility") or {}).get("crossCountrySpeed") or 0)),
-        ]
-        base_arm = unit_armor_vec(uid, gu.get("armor"))
-        base_stealth = gu.get("stealth")
-        base_cost = int(du.get("Cost") if du.get("Cost") is not None else (gu.get("cost") or 0))
-        base_hud = (du.get("HUDName") or gu["name"] or "").strip()
-        base_label = du.get("ThumbnailFileName")
-        is_mod_child = bool(du.get("IsUnitModification"))
-
-        # 建立 guide 中选项显示名索引（按选项内部名映射）
-        guide_opt_names: dict[str, str] = {}
-        for c in gu.get("customizations") or []:
-            for ch in c.get("choices") or []:
-                if ch.get("name") and ch.get("displayName"):
-                    guide_opt_names[ch["name"]] = ch["displayName"]
+    # 可用专精和运输配置决定常规编制。保留军械库及改装子单位的 ID，供旧方案、回放反查。
+    # 剧情、训练靶和编辑器对象不作为可部署的单位。
+    for uid, du in db_units.items():
+        if not (du["DisplayInArmory"] or du["IsUnitModification"] or uid in unit_specs):
+            continue
+        if du["CountryId"] not in nation_of or du["CategoryType"] == 4:
+            if uid in unit_specs:
+                raise ValueError(f"尚未支持的编制单位 {uid}: {du['HUDName']}")
+            continue
+        base_vision = unit_sensor_vec(uid)
+        base_speed = unit_speed_vec(uid)
+        base_arm = unit_armor_vec(uid)
+        base_stealth = du["Stealth"]
+        base_cost = int(du["Cost"])
+        base_hud = (du["HUDName"] or du["Name"]).strip()
+        base_label = du["ThumbnailFileName"]
+        common = {
+            "id": uid, "nation": nation_of[du["CountryId"]],
+            "cat": CATEGORY[du["CategoryType"]], "role": ROLE[du["Role"]], "type": UNIT_TYPE[du["Type"]],
+            "h": du["Height"], "len": du["Length"], "wid": du["Width"],
+            "specs": sorted(set(unit_specs.get(uid, []))),
+        }
+        if du["IsUnitModification"] or not common["specs"]:
+            common["hidden"] = True
 
         raw_mods = sorted(mods_by_u.get(uid, []), key=lambda x: (x.get("Order", 0), x["Id"]))
         # 过滤无效单选项或测试槽位
@@ -405,31 +421,12 @@ def main():
         allowed_tids = {tu["TurretId"] for tu in tus}
 
         if not raw_mods:
-            # 无改装单位：优先用 database.json 提取精确武器，缺省回退 guide
             ws = unit_default_weapons_raw(uid)
-            if not ws:
-                tmp = []
-                for w in gu.get("weapons") or []:
-                    r = [int(round(w.get("groundRange") or 0)), int(round(w.get("lowAltRange") or 0)), int(round(w.get("highAltRange") or 0))]
-                    if not any(r):
-                        continue
-                    tmp.append({
-                        "n": w.get("weapon"), "a": w.get("ammo"), "r": r,
-                        "min": int(round(w.get("minRange") or 0)), "pen": int(round(w.get("penetrationMin") or 0)),
-                        "g": bool(w.get("guided")), "at": bool(w.get("topAttack")),
-                    })
-                ws = dedup_weapons(tmp)
             ab_tags = format_abilities(uab_by_u.get(uid, []), abilities)
             rec = {
-                "id": uid, "name": base_hud, "nation": NATION.get(gu.get("nation"), gu.get("nation")),
-                "cat": gu.get("category"), "role": gu.get("role"), "type": gu.get("type"), "cost": base_cost,
-                "stealth": base_stealth, "h": (gu.get("dimensions") or {}).get("height"),
-                "len": (gu.get("dimensions") or {}).get("length"), "wid": (gu.get("dimensions") or {}).get("width"),
-                "vision": base_vision, "speed": base_speed, "weapons": ws,
-                "specs": sorted(set(unit_specs.get(uid, []))), "label": base_label,
+                **common, "name": base_hud, "label": base_label, "cost": base_cost,
+                "stealth": base_stealth, "vision": base_vision, "speed": base_speed, "weapons": ws,
             }
-            if is_mod_child:
-                rec["hidden"] = True
             if base_arm:
                 rec["arm"] = base_arm
             if ab_tags:
@@ -492,7 +489,7 @@ def main():
             for o in ol:
                 o_entry: dict = {
                     "id": o["Id"],
-                    "n": clean_opt_name(o, guide_opt_names.get(o.get("Name") or ""), chi_lo),
+                    "n": clean_opt_name(o, chi_lo),
                     "c": int(o.get("Cost") or 0),
                 }
                 if o.get("ConcatenateWithUnitName"):
@@ -628,20 +625,14 @@ def main():
                 def_name += sfx
 
         rec = {
-            "id": uid, "name": def_name, "nation": NATION.get(gu.get("nation"), gu.get("nation")),
-            "cat": gu.get("category"), "role": gu.get("role"), "type": gu.get("type"), "cost": def_cost,
-            "stealth": def_stl, "h": (gu.get("dimensions") or {}).get("height"),
-            "len": (gu.get("dimensions") or {}).get("length"), "wid": (gu.get("dimensions") or {}).get("width"),
-            "vision": def_vis, "speed": def_spd, "weapons": def_ws,
-            "specs": sorted(set(unit_specs.get(uid, []))), "label": def_label,
+            **common, "name": def_name, "label": def_label, "cost": def_cost,
+            "stealth": def_stl, "vision": def_vis, "speed": def_spd, "weapons": def_ws,
             "mods": mods_out,
         }
         if def_name != base_hud:
             rec["baseName"] = base_hud
         if base_label and def_label != base_label:
             rec["baseLabel"] = base_label
-        if is_mod_child:
-            rec["hidden"] = True
         if fixed_ws:
             rec["baseW"] = fixed_ws
         if fixed_ab:
@@ -690,9 +681,21 @@ def main():
             unit["flight"] = flight
 
     out.sort(key=lambda x: (x["nation"] or "", x["cat"] or "", x["cost"] or 0, x["name"]))
-    OUT.write_text(json.dumps({"specs": specs, "units": out}, ensure_ascii=False, separators=(",", ":")))
-    nospec = sum(1 for u in out if not u["specs"])
-    print(f"{len(out)} 个单位（{mod_unit_count} 个支持改装 / {mod_slot_count} 槽位 / {mod_opt_count} 选项）、{len(specs)} 个专精 → {OUT.relative_to(HERE)}（{OUT.stat().st_size // 1024} KB），不属于任何专精的 {nospec} 个")
+    visible_ids = {u["id"] for u in out if not u.get("hidden")}
+    if not visible_ids or visible_ids != set(unit_specs):
+        raise ValueError(f"可用编制与单位清单不一致：{visible_ids ^ set(unit_specs)}")
+    # 回放中的射击事件记录弹药 ID。烟幕弹不能共用一个持续时间。
+    smoke = {
+        aid: {"r": a["SmokeRadius"], "durMs": round(a["SmokeDuration"] * 1000),
+              "speed": a["MaxSpeed"] or a["MuzzleVelocity"]}
+        for aid, a in ammos.items()
+        if a["GenerateSmoke"] and a["TrajectoryType"] in (20, 30, 40)
+    }
+    version = manifest["game_version"]
+    data = {"gameVersion": version, "specs": specs, "units": out, "artillerySmoke": smoke}
+    OUT.write_text(json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")))
+    print(f"客户端 {version} · {len(visible_ids)} 个可选单位 / {len(out)} 条记录 / {len(specs)} 个专精")
+    print(f"{mod_unit_count} 个可改装单位 / {mod_slot_count} 槽位 / {mod_opt_count} 选项 → {OUT.relative_to(HERE)}")
 
 
 if __name__ == "__main__":

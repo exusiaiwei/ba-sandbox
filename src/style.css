@@ -509,6 +509,7 @@ button:disabled { opacity: 0.36; cursor: default; }
 .uhead { padding: 10px 12px; border-bottom: 1px solid var(--line); display: grid; grid-template-columns: minmax(0, 1fr); gap: 7px; }
 .utitle { display: flex; align-items: center; gap: 8px; }
 .utitle b { flex: 1; font-size: 13px; font-weight: 600; }
+.utitle small { color: var(--muted); font-weight: 400; font-size: 11px; }
 .utitle button.icon { width: 24px; height: 24px; font-size: 16px; background: transparent; border-color: transparent; color: var(--muted); }
 .utitle button.icon:hover { background: var(--surface-2); color: var(--text); }
 .uhead input:not([type="checkbox"]) {

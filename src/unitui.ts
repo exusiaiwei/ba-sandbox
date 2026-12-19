@@ -3,7 +3,7 @@ import { formatDist, VIEWSHED_PRESETS, type Overlay, type ViewshedPreset } from 
 import { COLORS, type Mark, type MarkColor, type Store } from "./store";
 import type { Tools } from "./tools";
 import { unitIcon } from "./icons";
-import { CAT_ORDER, CAT_ZH, eyeHeight, hasCustomMods, loadUnits, NATION_ZH, observer, resolveUnit, SPECS, specName, unitDef, type UnitDef } from "./units";
+import { CAT_ORDER, CAT_ZH, eyeHeight, hasCustomMods, loadUnits, NATION_ZH, observer, resolveUnit, SPECS, specName, unitDef, unitGameVersion, type UnitDef } from "./units";
 import { altitudeOf } from "./minis";
 import type { BuildingHit } from "./scenery";
 import { UI_ICONS } from "./ui-icons";
@@ -35,6 +35,7 @@ export class UnitUI {
 
   async init() {
     this.units = await loadUnits();
+    $("unitVersion").textContent = unitGameVersion;
     const haveCats = new Set(this.units.map((u) => u.cat));
     for (const c of CAT_ORDER) {
       if (!haveCats.has(c)) continue;
@@ -221,7 +222,6 @@ export class UnitUI {
     const rows = this.units.filter((u) => !u.hidden && (!nation || u.nation === nation) && (!cat || u.cat === cat) && (!spec || u.specs.includes(spec))
       && (!q || u.name.toLowerCase().includes(q) || (u.baseName?.toLowerCase().includes(q) ?? false)));
     $("unitList").innerHTML = rows
-      .slice(0, 400)
       .map((u) => `<div class="uitem${u.id === this.pending ? " on" : ""}" data-id="${u.id}">
         <span class="g">${unitIcon(u, "own", 18)}</span>
         <span>${esc(u.name)}<small>${NATION_ZH[u.nation] ?? ""} · ${CAT_ZH[u.cat] ?? u.cat} · ${u.specs.map(specName).join(" / ")}</small></span>

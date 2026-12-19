@@ -14,7 +14,11 @@ function release(id, options = {}) {
 
 test("武器库保留同射程的多种挂载，区间端点可测，射程外不给时间", () => {
   const himars = units.find(u => u.id === 11);
-  for (const id of [15, 38, 34, 427]) assert.ok(himars.flight.some(a => a.id === id));
+  // 1.5.0.1 中 M142 与 M270A2 使用不同的 227 mm 弹药记录。
+  const mlrs = units.find(u => u.id === 190);
+  const ids = u => u.flight.map(a => a.id).sort((a, b) => a - b);
+  assert.deepEqual(ids(himars), [34, 427, 928, 929]);
+  assert.deepEqual(ids(mlrs), [15, 34, 38, 903]);
   for (const a of ammo.values()) {
     assert.equal(flightTime(a, a.min - 0.1, 0).status, "short");
     assert.equal(flightTime(a, a.max + 0.1, 0).status, "long");

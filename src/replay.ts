@@ -3,10 +3,11 @@
 import { FOREST, MIN_DETECT_DIST, type HeightField, type RubbleFootprint } from "./heightfield";
 import type { Cap, MapEntry } from "./maps";
 import type { Scenery } from "./scenery";
-import { CAT_ORDER, optionIdsToMods, resolveUnit, SPEC_SHORT, unitDef, type UnitDef } from "./units";
+import { CAT_ORDER, optionIdsToMods, replaySmokeAmmo, resolveUnit, SPEC_SHORT, unitDef, type UnitDef } from "./units";
 import { ZipReader } from "./zip";
 
 export interface ReplayHeader {
+  clientVersion?: string;
   fightId: number;
   mapSceneName: string;
   mapName: string;
@@ -21,25 +22,6 @@ export interface ReplayHeader {
 
 /** 游戏内全部可玩专精 ID → 规范中文简写（统一复用 units.ts 的 SPEC_SHORT） */
 export const SPEC_ZH: Record<number, string> = SPEC_SHORT;
-
-/** 全部间接火力烟幕弹药 ID（迫击炮 / 榴弹炮 / 火箭炮烟幕弹，来源：database.json Ammunitions GenerateSmoke=true） */
-const ARTY_SMOKE_AMMO: Record<number, { r: number; durMs: number; speed: number }> = {
-  68: { r: 50, durMs: 60000, speed: 300 },  // 152mm 2A64 M1 SMK
-  73: { r: 30, durMs: 60000, speed: 280 },  // 122mm Grad SMK
-  87: { r: 50, durMs: 60000, speed: 400 },  // 120mm M121 SMK
-  132: { r: 50, durMs: 60000, speed: 300 }, // 81mm M252 SMK
-  136: { r: 50, durMs: 60000, speed: 300 }, // 82mm Obus SMK
-  149: { r: 50, durMs: 60000, speed: 300 }, // 155mm M109A6 SMK
-  152: { r: 50, durMs: 60000, speed: 300 }, // 155mm M109A7 SMK
-  192: { r: 50, durMs: 60000, speed: 400 }, // 120mm 2A51 SMK
-  193: { r: 50, durMs: 60000, speed: 400 }, // 120mm 2A51M SMK
-  237: { r: 50, durMs: 60000, speed: 300 }, // 152mm 2A33 SMK
-  349: { r: 50, durMs: 60000, speed: 300 }, // 152mm 2A64 M2 SMK
-  414: { r: 50, durMs: 60000, speed: 400 }, // 120mm 2A80 Vena SMK
-  420: { r: 50, durMs: 60000, speed: 405 }, // 105mm M20 SMK
-  606: { r: 50, durMs: 60000, speed: 300 }, // 155mm M109A5O SMK
-  612: { r: 50, durMs: 60000, speed: 300 }, // 155mm K9EST SMK
-};
 
 export interface ReplayPlayer {
   id: number;
@@ -429,6 +411,7 @@ interface RawPlayers {
 }
 
 interface RawModel {
+  ClientVersion?: string;
   Id?: number;
   MapId?: number;
   Duration?: number;
@@ -471,6 +454,7 @@ export async function peekReplayZip(buf: ArrayBuffer): Promise<{ zip: ZipReader;
   const meta = zip.has("metadata.json") ? await zip.readJSON<RawMeta>("metadata.json") : {};
   const model = zip.has("replay_model.json") ? await zip.readJSON<RawModel>("replay_model.json") : {};
   const header: ReplayHeader = {
+    clientVersion: model.ClientVersion,
     fightId: meta.fightId ?? model.Id ?? 0,
     mapSceneName: meta.mapSceneName ?? meta.mapName ?? "",
     mapName: meta.mapName ?? meta.mapSceneName ?? "",
@@ -563,6 +547,7 @@ function pointInPoly(x: number, y: number, poly: [number, number][]): boolean {
 
 /** 第二阶段：完整解码 stream/session.bin，按当前地图高度 mapH 将 Unity (x, z) 转换为沙盘 (x, mapH - z) */
 export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, mapH: number, caps: Cap[] = []): Promise<ParsedReplay> {
+  const artillerySmoke = replaySmokeAmmo(header.clientVersion);
   const playersJson = zip.has("players.json") ? await zip.readJSON<RawPlayers>("players.json") : {};
   const model = zip.has("replay_model.json") ? await zip.readJSON<RawModel>("replay_model.json") : {};
   const sb = await zip.readBytes("stream/session.bin");
@@ -986,7 +971,7 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
               shots.push({ t: tMs, shooterNetId: netId, targetNetId, gx, gy, weaponSlot });
             }
             // 识别迫击炮/榴弹炮/火箭炮烟幕弹（fn3 = Ammunition.Id），按射程与仰角估算落地时刻生成完整炮击烟幕墙
-            const smSpec = ARTY_SMOKE_AMMO[weaponSlot];
+            const smSpec = artillerySmoke[weaponSlot];
             if (smSpec && gx !== 0 && gy !== 0) {
               const u = unitsMap.get(netId);
               if (u) {
