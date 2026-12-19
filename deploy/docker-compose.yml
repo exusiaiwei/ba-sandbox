@@ -2,7 +2,7 @@
 #   web  — nginx，提供 site/ 里的静态文件，并把 /ws/ 转给 sync
 #   sync — 房间同步服务（server/，y-websocket 协议），房间数据存在 ./data
 # 默认只绑定本机 127.0.0.1:8080，由 VPS 上已有的网关 / 反向代理转发进来；需要直接对外时改 BIND。
-# 配置项见 .env.example，部署步骤见 DEPLOY.md。
+# 配置项见 .env.example。
 services:
   web:
     image: nginx:1.27-alpine
