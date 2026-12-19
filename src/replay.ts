@@ -1,6 +1,6 @@
-// 《断箭》1.3+ .replay.zip 二进制流解析器、时间轴采样引擎与可疑直瞄射击审计。
+// 《断箭》1.3+ .replay.zip 二进制流解析器、时间轴采样与战报统计。
 // 协议由 GameAssembly.dll / GalaxyCoreCommon + fight_*.replay.zip 实测验证。
-import { FOREST, FOREST_HEIGHT, MIN_DETECT_DIST, type HeightField, type LosResult, type RubbleFootprint, type SmokePuff } from "./heightfield";
+import { FOREST, MIN_DETECT_DIST, type HeightField, type RubbleFootprint } from "./heightfield";
 import type { Cap, MapEntry } from "./maps";
 import type { Scenery } from "./scenery";
 import { CAT_ORDER, optionIdsToMods, resolveUnit, SPEC_SHORT, unitDef, type UnitDef } from "./units";
@@ -184,25 +184,6 @@ export interface ReplayPlayerEcon {
   pts: Float32Array;
   /** 每秒净收入 */
   inc: Float32Array;
-}
-
-export interface ReplayAnomaly {
-  id: number;
-  t: number;
-  kind: "smoke" | "forest";
-  shooterNetId: number;
-  targetNetId: number;
-  shooterPos: [number, number];
-  targetPos: [number, number];
-  shooterEye: number;
-  targetEye: number;
-  dist: number;
-  smokeMeters: number;
-  forestMeters: number;
-  requiredOptics: number;
-  shooterOptics: number;
-  shotCount: number;
-  los: LosResult;
 }
 
 export interface SampledUnit {
@@ -1677,160 +1658,6 @@ export function computeLiveKD(replay: ParsedReplay, tMs: number): LiveKDSummary 
     }
   }
   return { alphaKillPts, bravoKillPts, alphaKills, bravoKills, byPlayer };
-}
-
-/**
- * 异常射击审计（基于逆向确认的 IsTargetShootable 规则）：
- * 游戏正常规则下，若射手自身未看见目标，即使有队友点亮，穿过烟幕（>0.5 m）或超过 45 引擎米（界面 90 m）树林也禁止直瞄射击；
- * 若外挂拉高视野上限使 TargetVisible 恒为真，就会绕过这两个检查，产生「穿烟直瞄」或「超深林直瞄」。
- */
-export function scanReplayAnomalies(replay: ParsedReplay, hf: HeightField, scenery: Scenery): ReplayAnomaly[] {
-  const isIndirectRole = (u: UnitDef | undefined) => {
-    if (!u) return true;
-    if (u.type === "Plane" || u.type === "Helicopter") return true;
-    const r = (u.role ?? "").toLowerCase();
-    return r.includes("artillery") || r.includes("mortar") || r.includes("mlrs") || r.includes("air defense") || r.includes("aa") || u.cat === "Support";
-  };
-
-  // 按 (shooter, target, 10s 时间窗) 聚类，避免连射机炮刷屏
-  const grouped = new Map<string, ReplayAnomaly>();
-  let nextId = 1;
-  let smStart = 0;
-
-  for (const s of replay.shots) {
-    if (s.targetNetId <= 0) continue;
-    while (smStart < replay.smokes.length && replay.smokes[smStart].endT - 3000 < s.t) smStart++;
-    const shooter = replay.unitByNetId.get(s.shooterNetId);
-    const target = replay.unitByNetId.get(s.targetNetId);
-    if (!shooter || !target || shooter.team === target.team) continue;
-
-    const uS = trackUnitDef(shooter);
-    const uT = trackUnitDef(target);
-    if (isIndirectRole(uS)) continue;
-    if (uT && (uT.type === "Plane" || uT.type === "Helicopter")) continue;
-
-    const sp = sampleUnitAt(shooter, s.t);
-    const tp = sampleUnitAt(target, s.t);
-    if (!sp || !tp) continue;
-    if (sp.inTransport || tp.inTransport) continue;
-    if (!hf.inside(sp.x, sp.y) || !hf.inside(tp.x, tp.y)) continue;
-
-    const dist = Math.hypot(tp.x - sp.x, tp.y - sp.y);
-    if (dist <= MIN_DETECT_DIST + 10) continue;
-
-    // 同步该时刻场上已完全展开的活跃烟幕（载具自烟跳过展开前 4s / 消散前 3s 并缩 7m；炮击烟幕因存在弹道散布，采用更保守的核心半径与 6s 落地窗口防误报）
-    const puffs: SmokePuff[] = [];
-    for (let si = smStart; si < replay.smokes.length; si++) {
-      const sm = replay.smokes[si];
-      const padStart = sm.source === "arty" ? 6000 : 4000;
-      const padEnd = sm.source === "arty" ? 4000 : 3000;
-      if (sm.t + 4000 > s.t) break;
-      if (s.t < sm.t + padStart || s.t > sm.endT - padEnd) continue;
-      const dS = Math.hypot(sm.x - sp.x, sm.y - sp.y);
-      const dT = Math.hypot(sm.x - tp.x, sm.y - tp.y);
-      // 目标或射手紧贴烟心（如刚倒车进自烟/烟边）时不计入“隔烟穿射”
-      if (dS <= sm.r + 4 || dT <= sm.r + 4) continue;
-      const effR = sm.source === "arty" ? Math.max(14, sm.r * 0.62) : Math.max(10, sm.r - 7);
-      puffs.push({ x: sm.x, y: sm.y, r: effR });
-    }
-    hf.setSmokes(puffs);
-
-    // 估算双方真实眼高（驻楼取真实 ShootPosition，并附带所在建筑精确足迹避免大型建筑自遮挡）
-    let eyeS = Math.max(1.8, uS?.h ?? 2.2);
-    let bS = null;
-    if (sp.inBuilding) {
-      bS = scenery.garrisonAt(sp.x, sp.y);
-      if (bS && bS.intactEye > eyeS) eyeS = bS.intactEye;
-    } else if (sp.elev - hf.ground(sp.x, sp.y) > FOREST_HEIGHT) {
-      eyeS = sp.elev - hf.ground(sp.x, sp.y);
-    }
-    let eyeT = Math.max(1.8, uT?.h ?? 2.0);
-    let bT = null;
-    if (tp.inBuilding) {
-      bT = scenery.garrisonAt(tp.x, tp.y);
-      if (bT && bT.intactEye > eyeT) eyeT = bT.intactEye;
-    }
-
-    const losOpts = {
-      clearA: sp.inBuilding ? 30 : 10,
-      clearB: tp.inBuilding ? 30 : 10,
-      ignoreA: bS?.footprints,
-      ignoreB: bT?.footprints,
-    };
-    const los = hf.lineOfSight([sp.x, sp.y], [tp.x, tp.y], eyeS, eyeT, losOpts);
-
-    // 留足改装观瞄升级（最高约 ×1.25）与目标开火暴露（MAX_ANTI_VISIBLE = ×1.5）的合法上界：×1.875 → 取 ×2.05 作为高置信度异常线
-    const shooterOptics = uS?.vision[0] ?? 1200;
-    const legalCap = shooterOptics * 2.05;
-    let kind: "smoke" | "forest" | null = null;
-    if (los.smokeMeters >= 14 && los.requiredOptics > legalCap && los.physicalVisible) {
-      kind = "smoke";
-    } else if (los.forestMeters >= 72 && los.requiredOptics > legalCap && los.physicalVisible) {
-      kind = "forest";
-    }
-    if (!kind) continue;
-
-    // 二次保守复核 1：林缘 / 烟边擦边校验（在车体与瞄准容差 ±10 m 内若存在合法通视线，说明只是擦林角/烟边，不报异常）
-    const nx = -(tp.y - sp.y) / dist;
-    const ny = (tp.x - sp.x) / dist;
-    const jitterChecks: [[number, number], [number, number]][] = [
-      [[sp.x, sp.y], [tp.x + nx * 10, tp.y + ny * 10]],
-      [[sp.x, sp.y], [tp.x - nx * 10, tp.y - ny * 10]],
-      [[sp.x + nx * 7, sp.y + ny * 7], [tp.x, tp.y]],
-      [[sp.x - nx * 7, sp.y - ny * 7], [tp.x, tp.y]],
-    ];
-    let grazingOk = false;
-    for (const [ja, jb] of jitterChecks) {
-      if (!hf.inside(ja[0], ja[1]) || !hf.inside(jb[0], jb[1])) continue;
-      const jl = hf.lineOfSight(ja, jb, eyeS, eyeT, losOpts);
-      if (kind === "forest" && (jl.forestMeters <= 45 || jl.requiredOptics <= legalCap * 0.9)) {
-        grazingOk = true;
-        break;
-      }
-      if (kind === "smoke" && (jl.smokeMeters <= 4 || jl.requiredOptics <= legalCap * 0.9)) {
-        grazingOk = true;
-        break;
-      }
-    }
-    if (grazingOk) continue;
-
-    // 二次保守复核 2：瞄准惯性窗口（检查开火前 1.5 s 双方位置，若刚入林/入烟时延续连射，不报异常）
-    const spPrev = sampleUnitAt(shooter, s.t - 1500);
-    const tpPrev = sampleUnitAt(target, s.t - 1500);
-    if (spPrev && tpPrev && hf.inside(spPrev.x, spPrev.y) && hf.inside(tpPrev.x, tpPrev.y)) {
-      const prevLos = hf.lineOfSight([spPrev.x, spPrev.y], [tpPrev.x, tpPrev.y], eyeS, eyeT, losOpts);
-      if (kind === "forest" && (prevLos.forestMeters <= 45 || prevLos.requiredOptics <= legalCap * 0.9)) continue;
-      if (kind === "smoke" && (prevLos.smokeMeters <= 4 || prevLos.requiredOptics <= legalCap * 0.9)) continue;
-    }
-
-    const bucket = `${kind}:${shooter.netId}:${target.netId}:${Math.floor(s.t / 10000)}`;
-    const exist = grouped.get(bucket);
-    if (exist) {
-      exist.shotCount++;
-    } else {
-      grouped.set(bucket, {
-        id: nextId++,
-        t: s.t,
-        kind,
-        shooterNetId: shooter.netId,
-        targetNetId: target.netId,
-        shooterPos: [sp.x, sp.y],
-        targetPos: [tp.x, tp.y],
-        shooterEye: eyeS,
-        targetEye: eyeT,
-        dist,
-        smokeMeters: los.smokeMeters,
-        forestMeters: los.forestMeters,
-        requiredOptics: los.requiredOptics,
-        shooterOptics,
-        shotCount: 1,
-        los,
-      });
-    }
-  }
-
-  hf.setSmokes([]);
-  return [...grouped.values()].sort((a, b) => a.t - b.t);
 }
 
 // ---------- 出勤统计（按兵种与具体改装单位汇总） ----------

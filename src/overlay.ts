@@ -6,6 +6,7 @@ import { LineMaterial } from "three/examples/jsm/lines/LineMaterial.js";
 import type { HeightField, LosResult, RubbleFootprint, SmokePuff, ViewshedOptions } from "./heightfield";
 import type { Cap, MapInfo } from "./maps";
 import type { BuildingHit } from "./scenery";
+import { coversMap, estimateRoute, routeTime } from "./route";
 import { COLORS, type Mark } from "./store";
 import { observer, resolveUnit, RING_COLORS, unitDef, unitRings } from "./units";
 import { teamColor, type Team } from "./replay-colors";
@@ -431,6 +432,11 @@ export class Overlay {
         const p = this.view.project(l.x, l.y, l.lift ? l.lift() / this.view.exag : LIFT);
         const on = p.visible && p.x > -50 && p.y > -50 && p.x < w + 50 && p.y < h + 50;
         l.el.style.display = on ? "" : "none";
+        if (on && l.el.classList.contains("routeEta")) {
+          // 终点贴近顶栏或右边框时，把时间牌放到另一侧。
+          l.el.style.translate = (p.x > w - 225 ? "calc(-100% - 12px)" : "12px")
+            + (p.y < 115 ? " 8px" : " calc(-100% - 6px)");
+        }
         if (on) l.el.style.transform = `translate(${p.x.toFixed(1)}px, ${p.y.toFixed(1)}px)`;
       }
   }
@@ -547,8 +553,27 @@ export class Overlay {
         this.line(key, m.pts, col, 3);
         break;
       case "arrow":
-        this.line(key, m.pts, col, 4);
+        this.line(key, m.pts, col, m.route ? 3 : 4, key === "preview" ? 0.65 : 1, key === "preview");
         if (m.pts.length >= 2) this.arrowHead(key, m.pts, col);
+        if (m.route) {
+          const plan = m.route;
+          const result = estimateRoute(m.pts, plan);
+          if (!result) break;
+          this.label(key, ...p0, "", "waypoint start", col);
+          result.stops.forEach(({ end }, i) => {
+            const last = i === result.stops.length - 1;
+            const warn = plan.legs[i].check;
+            const pos = m.pts[end];
+            if (!last || key === "draft") {
+              this.label(key, ...pos, String(i + 1), "waypoint", warn ? "#ffc278" : col);
+            }
+            if (last) {
+              const name = typeof plan.vehicle === "string" ? escapeHtml(plan.vehicle) : plan.speed.join("/") + " km/h";
+              const mode = plan.mode === "fast" ? "快速移动 · " : plan.mode === "move" ? "移动 · " : "";
+              this.label(key, ...pos, `<small>${mode}${name}${result.check ? " · 请检查通行" : ""}</small>${formatDist(result.road + result.off)} · 约 ${routeTime(result.seconds)}`, "routeEta", col);
+            }
+          });
+        }
         break;
       case "area":
         if (m.r) {
@@ -557,9 +582,12 @@ export class Overlay {
         }
         break;
       case "ring":
-        if (m.r) {
-          this.line(key, circlePts(p0, m.r, 128), col, 2, key === "preview" ? 0.55 : 0.9, true);
-          this.label(key, p0[0], p0[1] - m.r, formatDist(m.r), "ring", col);
+        if (m.r && Number.isFinite(m.r) && m.r > 0) {
+          const full = coversMap(p0, m.r, this.hf!.W, this.hf!.H);
+          if (!full) this.line(key, circlePts(p0, m.r, 192), col, 2, key === "preview" ? 0.55 : 0.9, true);
+          const range = (m.r * UI_SCALE) % 10 === 0 ? formatDist(m.r) : (m.r * UI_SCALE) + " m";
+          this.label(key, ...p0, "", "ringCenter", col);
+          this.label(key, p0[0], p0[1] - (p0[1] >= m.r ? m.r : 0), range + (full ? " · 覆盖全图" : ""), "ring", col);
         }
         break;
       case "smoke": {
@@ -797,9 +825,14 @@ export class Overlay {
     this.view.requestRender();
   }
 
+  measureFlight?: (distance: number | null, heightDelta: number, ground?: (x: number, y: number) => number) => string;
+
   setMeasure(seg: { a: [number, number]; b: [number, number]; los: LosResult } | null) {
     this.clear("measure");
-    if (!seg || !this.hf) return this.view.requestRender();
+    if (!seg || !this.hf) {
+      this.measureFlight?.(null, 0);
+      return this.view.requestRender();
+    }
     const { a, b, los } = seg;
     const hf = this.hf;
     const dist = Math.hypot(b[0] - a[0], b[1] - a[1]);
@@ -832,6 +865,11 @@ export class Overlay {
     } else {
       lines.push(`<span class="ok">完全通视</span>`);
     }
+    // 以测距线为巡航弹的局部坐标轴，转弯后仍沿实际航线采样地形。
+    const ux = dist ? (b[0] - a[0]) / dist : 0, uy = dist ? (b[1] - a[1]) / dist : 0;
+    const flight = this.measureFlight?.(dist, dh, (x, y) =>
+      hf.ground(a[0] + x * ux - y * uy, a[1] + x * uy + y * ux));
+    if (flight) lines.push(`<span class="warn">${escapeHtml(flight)}</span>`);
     this.label("measure", b[0], b[1], lines.join("<br>"), "measure");
     this.view.requestRender();
   }

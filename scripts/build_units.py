@@ -7,6 +7,7 @@
 每个单位：
   id, name, nation（ru/us）, cat（类别）, role, type, cost（默认改装后总费用）, stealth, h / len / wid
   vision: [对地, 低空, 高空], speed: [公路, 越野], arm: [HP, 正面动能, 正面破甲], ab?: 能力标签
+  flight?: 全部改装的间射弹药和固定翼空射巡航弹，不随当前默认改装去重
   weapons: 默认配置下的武器列表（修复此前把所有改装武器混在一起的问题）
   baseW?: 固定底座武器（不受任何改装槽位替换的机炮/副武器，供前端动态拼装改装武器）
   mods?: [{id, slot, def, opts: [{id, n, c, sfx?, rn?, lbl?, vis?, spd?, stl?, arm?, ab?, w?, rep?}]}]
@@ -222,7 +223,9 @@ def main():
         tw_by_t.setdefault(r["TurretId"], []).append(r)
     wa_by_uw: dict[tuple[int, int], list[dict]] = {}
     wa_by_w: dict[int, list[dict]] = {}
+    flight_ids: dict[int, set[int]] = {}
     for r in db["WeaponAmmunitions"]:
+        flight_ids.setdefault(r["UnitId"], set()).add(r["AmmunitionId"])
         wa_by_uw.setdefault((r["UnitId"], r["WeaponId"]), []).append(r)
         wa_by_w.setdefault(r["WeaponId"], []).append(r)
     su_by_u: dict[int, list[dict]] = {}
@@ -338,9 +341,12 @@ def main():
             return [int(fallback.get("hp") or 0), int((fallback.get("kinetic") or {}).get("front") or 0), int((fallback.get("heat") or {}).get("front") or 0)]
         return None
 
-    def unit_speed_vec(uid: int, fallback: dict | None = None) -> list[int]:
+    def default_mobility(uid: int) -> dict | None:
         ml = [mobs[p["MobilityId"]] for p in up_by_u.get(uid, []) if p.get("MobilityId") in mobs]
-        chosen = next((m for m in ml if m.get("IsDefault")), ml[0] if ml else None)
+        return next((m for m in ml if m.get("IsDefault")), ml[0] if ml else None)
+
+    def unit_speed_vec(uid: int, fallback: dict | None = None) -> list[int]:
+        chosen = default_mobility(uid)
         if chosen:
             return [int(round(chosen.get("MaxSpeedRoad") or 0)), int(round(chosen.get("MaxCrossCountrySpeed") or 0))]
         if fallback:
@@ -646,6 +652,42 @@ def main():
             rec["ab"] = def_ab
         out.append(rec)
         mod_unit_count += 1
+
+    # 武器卡按射程合并，测距尺需保留同射程的不同弹种。仅使用明确的单位挂载关系。
+    presets = {p["Id"]: p for p in db["PlaneFlyPresets"]}
+    for unit in out:
+        flight = []
+        mobility = (default_mobility(unit["id"]) or {}) if unit["type"] == "Plane" else {}
+        preset = presets.get(mobility.get("FlyPresetId"))
+        for aid in sorted(flight_ids.get(unit["id"], set())):
+            a = ammos.get(aid)
+            if not a or aid in (466, 467, 558):  # 工程扫雷弹
+                continue
+            kind = a["TrajectoryType"]
+            if kind not in (20, 30, 40, 200, 300):
+                continue
+            item = dict(id=aid, name=(a["HUDName"] or a["Name"]).strip(), kind=kind,
+                        min=a["MinimalRange"], max=a["GroundRange"], velocity=a["MuzzleVelocity"])
+            if kind == 200:
+                # 这里只接固定翼的贴地巡航。Kh-32、匕首等有独立爬升高度。
+                if not preset or a["LoftHeight"] or a["LoftAngle"] or a["PreEgnitionRotationSpeed"]:
+                    continue
+                item.update(top=a["MaxSpeed"], accel=a["Acceleration"], burn=a["BurnTime"],
+                            ignition=a["MainEngineIgnitionDelay"], guidance=a["AimStartDelay"],
+                            turn=a["RotationSpeed"], margin=a["LaunchMarginAngle"])
+                unit["airLaunch"] = dict(speed=preset["MaxSpeed"],
+                                         boost=preset["AfterburnSpeed"] if mobility["IsAfterburner"] else 0,
+                                         highRatio=preset["OverrideAltitideRatio"] if preset["OverrideAltitude"] else 0)
+            elif kind in (40, 300):
+                # 此模型只覆盖立即点火且在燃尽前达到限速的型号。
+                if a["MainEngineIgnitionDelay"] or a["Acceleration"] <= 0 or not (
+                    0 <= a["MaxSpeed"] - item["velocity"] <= a["Acceleration"] * a["BurnTime"]
+                ):
+                    continue
+                item.update(top=a["MaxSpeed"], accel=a["Acceleration"])
+            flight.append(item)
+        if flight:
+            unit["flight"] = flight
 
     out.sort(key=lambda x: (x["nation"] or "", x["cat"] or "", x["cost"] or 0, x["name"]))
     OUT.write_text(json.dumps({"specs": specs, "units": out}, ensure_ascii=False, separators=(",", ":")))

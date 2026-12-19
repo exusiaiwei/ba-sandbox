@@ -20,6 +20,13 @@ test("地图清单与场景、地形及实例文件一致", () => {
       const png = readFileSync(new URL(`${slug}/${layer}.png`, root));
       assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [w, h], slug);
     }
+    const patch = readFileSync(new URL(`${slug}/roads.bin`, root));
+    assert.ok(patch.length && patch.length % 4 === 0, slug);
+    for (let i = 0; i < patch.length; i += 4) {
+      const index = patch.readUInt32LE(i);
+      assert.ok(index < map.landcover.w * map.landcover.h, slug);
+      if (i) assert.ok(index > patch.readUInt32LE(i - 4), slug);
+    }
     if (map.tactical) assert.ok(statSync(new URL(`${slug}/tactical.png`, root)).size, slug);
     for (const [layer, stride] of [["buildings", 32], ["trees", 8]]) {
       const bytes = statSync(new URL(`${slug}/${layer}.bin`, root)).size;

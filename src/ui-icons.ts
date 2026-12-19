@@ -11,6 +11,7 @@ export const TOOL_ICONS: Record<Tool, string> = {
   supply: svg(`<path d="M4 8l8-4 8 4v8l-8 4-8-4V8z"/><path d="M4 8l8 4 8-4"/><path d="M12 12v8"/><path d="M8.5 6l7 3.5" opacity=".55"/>`),
   demolish: svg(`<path d="M4 21h16"/><path d="M6 21V9l4-2 2 3 3-4 3 2v13"/><path d="M11 13l2 2-1.5 2"/><path d="M9 4l1.5 2"/><path d="M15 3l-1 2.5"/>`),
   measure: svg(`<path d="M16.2 3.8l4 4L7.8 20.2l-4-4L16.2 3.8z"/><path d="M13 7l2 2"/><path d="M10 10l2 2"/><path d="M7 13l2 2"/>`),
+  route: svg(`<circle cx="5" cy="18" r="2"/><path d="M7 18h10a3 3 0 0 0 0-6H7a3 3 0 0 1 0-6h13m-4-4 4 4-4 4"/>`),
   arrow: svg(`<path d="M5 19L19 5"/><path d="M10 5h9v9"/>`),
   pen: svg(`<path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4L16.5 3.5z"/>`),
   area: svg(`<circle cx="12" cy="12" r="8" stroke-dasharray="3.5 3"/>`),

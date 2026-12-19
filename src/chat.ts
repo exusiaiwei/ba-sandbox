@@ -67,13 +67,6 @@ export class RoomChat {
       this.send(this.input.value);
       this.input.focus();
     };
-    addEventListener("keydown", e => {
-      if (e.key === "Enter" && !e.isComposing && !e.repeat && this.store.room &&
-          (e.target === document.body || e.target instanceof HTMLCanvasElement)) {
-        e.preventDefault();
-        this.toggle(true);
-      }
-    });
     store.onDocChange(() => this.attach());
     store.onStatus(status => {
       if (status !== "connected") this.offline();
@@ -167,6 +160,8 @@ export class RoomChat {
       this.renderReplies();
     });
   }
+
+  open() { this.toggle(true); }
 
   private toggle(open: boolean) {
     this.panel.hidden = !open;

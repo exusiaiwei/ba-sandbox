@@ -183,9 +183,40 @@
       <div id="toolBtns"></div>
       <div class="divider"></div>
       <div id="colorBtns" role="group" aria-label="标注颜色"></div>
+      <div id="flightOpts" hidden>
+        <div class="routeHead"><b>飞行时间</b><span class="routeNote">实验</span></div>
+        <select id="flightKind" aria-label="飞行时间类别">
+          <option value="">仅测距与通视</option>
+          <option value="20">火炮</option>
+          <option value="30">迫击炮</option>
+          <option value="40">火箭炮</option>
+          <option value="300">弹道导弹</option>
+          <option value="200">空射巡航</option>
+        </select>
+        <div id="flightDetail" hidden>
+          <select id="flightUnit" aria-label="发射单位"></select>
+          <select id="flightAmmo" aria-label="弹种"></select>
+          <div id="flightAir" hidden>
+            <div class="flightLaunch">
+              <select id="flightAlt" aria-label="发射高度">
+                <option value="high">高空</option>
+                <option value="low">低空</option>
+              </select>
+              <select id="flightSpeed" aria-label="载机速度"></select>
+            </div>
+            <div class="flightHeading">
+              <label for="flightYaw">机头朝向</label>
+              <button type="button" id="flightForward" title="恢复正对目标"></button>
+            </div>
+            <input id="flightYaw" type="range" min="-180" max="180" step="1" value="0" />
+          </div>
+          <div class="routeNote" id="flightRange"></div>
+          <div id="flightResult"></div>
+        </div>
+      </div>
       <div id="ringOpts" hidden>
-        <div class="cap">射程圈半径（界面）</div>
-        <select id="ringSel" aria-label="射程圈半径">
+        <div class="cap">射程圈半径 · 米</div>
+        <select id="ringSel" aria-label="射程圈预设">
           <option value="500">500 m</option>
           <option value="1000">1.0 km</option>
           <option value="1500">1.5 km</option>
@@ -195,7 +226,39 @@
           <option value="4000">4.0 km</option>
           <option value="5000">5.0 km</option>
           <option value="6000">6.0 km</option>
+          <option value="8000">8.0 km</option>
+          <option value="10000">10 km</option>
+          <option value="12000">12 km</option>
+          <option value="15000">15 km</option>
+          <option value="20000">20 km</option>
+          <option value="">自定义</option>
         </select>
+        <input id="ringMeters" type="number" aria-label="射程圈半径（米）" min="1" max="100000" required value="2000" />
+        <small id="ringError" hidden>请输入 1 至 100000 的整数</small>
+      </div>
+      <div id="routeOpts" hidden>
+        <div class="routeHead"><b>机动规划</b><button type="button" class="icon" id="routeClose" title="取消（Esc）" aria-label="取消规划">×</button></div>
+        <div id="routeModes" role="group" aria-label="移动命令">
+          <button type="button" data-move="move" aria-pressed="true" title="尽量少绕路，避开水面与建筑">移动<small></small></button>
+          <button type="button" data-move="fast" aria-pressed="false" title="按车速和林地减速择路，自动上下公路">快速移动<small></small></button>
+        </div>
+        <label class="chk routeGraphOption" title="使用游戏主导航图和公路图。取消勾选可用原地表算法对比同一组途经点。"><input id="routeGraph" type="checkbox" />游戏导航图 <small>实验</small></label>
+        <select id="routeVehicle" aria-label="载具速度预设"><option value="">自定义速度</option></select>
+        <div class="routeSpeeds">
+          <label>公路<input id="routeRoad" type="number" min="1" max="500" step="any" value="80" required /></label>
+          <label>越野<input id="routeOff" type="number" min="1" max="500" step="any" value="40" required /></label>
+          <span>km/h</span>
+        </div>
+        <div class="routeSummary"><b id="routeDistance"></b><b id="routeTime"></b></div>
+        <div id="routeSplit"></div>
+        <div id="routeForest" hidden></div>
+        <div id="routeLegs"></div>
+        <div id="routeAlert" role="status" hidden></div>
+        <div class="routeNote">按静态地形估算，未计坡度、拥堵和加减速。路况下拉框只修正计时。</div>
+        <div class="routeActions">
+          <button type="button" id="routeUndo">退一点</button>
+          <button type="button" id="routeSave">保存路线 ↵</button>
+        </div>
       </div>
     </aside>
 
@@ -221,8 +284,8 @@
     <!-- 右侧单位详情卡 -->
     <aside id="unitCard" hidden aria-label="选中单位详情"></aside>
 
-    <!-- 回放模式：左侧战报 / 击杀 / 出勤 / 异常直瞄审计抽屉 -->
-    <aside id="replayDrawer" hidden aria-label="回放战报与审计">
+    <!-- 回放模式：左侧战报 / 击杀 / 出勤抽屉 -->
+    <aside id="replayDrawer" hidden aria-label="回放战报">
       <div class="rp-colors" id="rpColors" role="group" aria-label="本机回放配色" title="仅调整本机配色，不改变观察视角或其他人的画面">
         <span>我方</span>
         <div class="rp-side">
@@ -245,7 +308,6 @@
         <button type="button" role="tab" data-tab="overview" class="on">战报</button>
         <button type="button" role="tab" data-tab="kills">击杀</button>
         <button type="button" role="tab" data-tab="sorties">出勤</button>
-        <button type="button" role="tab" data-tab="audit">审计</button>
       </div>
       <div class="rp-catbar" id="rpCatBar" role="group" aria-label="兵种筛选">
         <button type="button" data-cat="all" class="on">全部</button>
@@ -308,7 +370,7 @@
             <path d="M4 7V5h16v2" /><path d="M12 5v14" /><path d="M9 19h6" />
           </svg>
         </button>
-        <button type="button" id="rpDrawerBtn" class="icon on" aria-label="战报抽屉" title="展开/收起左侧战报与审计抽屉">
+        <button type="button" id="rpDrawerBtn" class="icon on" aria-label="战报抽屉" title="展开/收起左侧战报抽屉">
           <svg class="ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="3" y="4" width="18" height="16" rx="2" /><path d="M9 4v16" />
           </svg>
@@ -457,6 +519,7 @@
         <kbd>Y / Shift + Y</kbd><span>报小格 / 整格（单人仅本地标亮）</span>
         <kbd>T / F</kbd><span>切换 2D/3D · 适配全图</span>
         <kbd>U / K / G / B / L</kbd><span>单位 · 烟幕 · 补给 · 拆楼 · 测距通视</span>
+        <kbd>N</kbd><span>机动规划 · 逐点点击或 Shift 连点，退格撤点，回车保存</span>
         <kbd>Q / P / C / R / M / E</kbd><span>箭头 · 画笔 · 区域 · 射程圈 · 标记 · 橡皮</span>
         <kbd>1 – 5</kbd><span>切换红蓝阵营色</span>
         <kbd>Z / X / Del</kbd><span>选中单位转向 / 删除</span>

@@ -1,4 +1,6 @@
 // 单位库、改装解析与射程。数据见 scripts/build_units.py；距离都是引擎单位（和地图坐标一致），显示时乘 UI_SCALE。
+import type { AirLaunch } from "./cruise";
+import type { FlightAmmo } from "./flight";
 import type { HeightField } from "./heightfield";
 import { assetUrl } from "./assets";
 
@@ -49,6 +51,8 @@ export interface UnitMod {
 }
 
 export interface UnitDef {
+  flight?: FlightAmmo[];
+  airLaunch?: AirLaunch;
   id: number;
   name: string;
   /** 未叠加默认改型名时的原始底盘 HUDName（仅当默认配置改名时存在） */

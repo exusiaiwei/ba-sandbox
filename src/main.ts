@@ -11,6 +11,8 @@ import { iconMode, initIcons, setIconMode, type IconMode } from "./icons";
 import { DEFAULT_SMOKE_R, formatDist, Overlay, smokePuffs, UI_SCALE } from "./overlay";
 import { ReplayPlayer } from "./replay-view";
 import { COLORS, Store, type Mark, type MarkColor } from "./store";
+import { initFlight } from "./flight-ui";
+import { RouteUI } from "./route-ui";
 import { TOOLS, Tools, type Tool } from "./tools";
 import { TOOL_ICONS } from "./ui-icons";
 import type { GridCell } from "./grid";
@@ -70,6 +72,7 @@ let readySlug = "";
 const tools = new Tools(view, overlay, store, {
   map: () => slug,
   author: () => room?.name || "我",
+  routePoint: p => route.add(p),
   hover: (p) => {
     grid.updatePoint(p);
     room.cursor(p);
@@ -123,9 +126,16 @@ const tools = new Tools(view, overlay, store, {
       });
   },
 });
+const route: RouteUI = new RouteUI(view, overlay, store, () => ({
+  map: slug, color: tools.color, by: room?.name || "我",
+}), () => setTool("pan"));
+route.onChange = updateUndoButtons;
+store.onDocChange(() => { if (tools.tool === "route") setTool("pan"); });
+
 const unitUI = new UnitUI(view, overlay, store, tools, () => slug);
 unitUI.onPendingChange = () => tools.syncInput();
 unitUI.onExit = () => setTool("pan");
+unitUI.onRoute = () => setTool("route");
 const garrisonInfo = (m: Mark) => scenery.garrisonAt(m.pts[0][0], m.pts[0][1]);
 const standHeight = (m: Mark) => {
   const b = garrisonInfo(m);
@@ -305,7 +315,10 @@ function redrawMarks() {
     overlay.setMarks(list);
     tools.redrawMeasure();
   }
-  $<HTMLButtonElement>("undoBtn").disabled = !store.undo.canUndo();
+  updateUndoButtons();
+}
+function updateUndoButtons() {
+  $<HTMLButtonElement>("undoBtn").disabled = !route.last && !store.undo.canUndo();
   $<HTMLButtonElement>("redoBtn").disabled = !store.undo.canRedo();
 }
 store.onChange(redrawMarks);
@@ -326,6 +339,7 @@ async function loadScene(s: string, byFollow: boolean) {
   if (!entry) return;
   grid.reset();
   if (!$("gridPanel").hidden) closePopovers();
+  if (tools.tool === "route") setTool("pan");
   const seq = ++loadSeq;
   readySlug = "";
   $("loading").hidden = false;
@@ -369,6 +383,7 @@ function setMode(m: ViewMode, byFollow = false) {
   for (const b of $("viewSeg").querySelectorAll<HTMLButtonElement>("button")) b.classList.toggle("on", b.dataset.v === m);
   $("northBtn").hidden = m !== "3d";
   overlay.refresh();
+  route.render();
   tools.redrawMeasure();
   replay.refresh3D();
   savePrefs({ view: m });
@@ -466,8 +481,18 @@ function setTool(t: Tool) {
   closePopovers();
   if (t !== "unit") unitUI.clearPending();
   else if (replay.active) replay.setDrawerOpen(false);
+  if (tools.tool === "route") {
+    if (t === "route") return;
+    route.close();
+  }
   tools.setTool(t);
+  if (t === "route") {
+    const id = overlay.selectedId;
+    route.open(id ? store.marks.get(id) : undefined);
+    unitUI.select(null);
+  }
   for (const b of $("toolBtns").querySelectorAll<HTMLButtonElement>("button")) b.classList.toggle("on", b.dataset.t === t);
+  $("flightOpts").hidden = t !== "measure";
   $("ringOpts").hidden = t !== "ring";
   unitUI.setPanel(t === "unit");
   const def = TOOLS.find((x) => x.id === t);
@@ -497,6 +522,7 @@ function cancelAction() {
 
 function setColor(c: MarkColor) {
   tools.color = c;
+  route.render();
   for (const b of $("colorBtns").querySelectorAll<HTMLButtonElement>("button")) b.classList.toggle("on", b.dataset.c === c);
   tools.syncInput();
   savePrefs({ color: c });
@@ -537,10 +563,30 @@ for (const t of TOOLS) {
   };
   $("colorBtns").appendChild(b);
 });
-$<HTMLSelectElement>("ringSel").onchange = (e) => {
-  tools.ringR = Number((e.target as HTMLSelectElement).value);
+const ringSel = $<HTMLSelectElement>("ringSel");
+const ringMeters = $<HTMLInputElement>("ringMeters");
+function updateRing() {
+  const valid = ringMeters.validity.valid;
+  tools.ringR = valid ? ringMeters.valueAsNumber : 0;
+  $("ringError").hidden = valid;
+  ringSel.value = Array.from(ringSel.options).some(o => o.value === String(tools.ringR)) ? String(tools.ringR) : "";
   tools.syncInput();
-  savePrefs({ ringR: tools.ringR });
+  if (valid) savePrefs({ ringR: tools.ringR });
+}
+ringSel.onchange = () => {
+  if (!ringSel.value) {
+    ringMeters.focus();
+    ringMeters.select();
+    return;
+  }
+  ringMeters.value = ringSel.value;
+  ringSel.blur();
+  updateRing();
+};
+ringMeters.oninput = updateRing;
+ringMeters.onkeydown = e => {
+  if (e.key === "Enter") ringMeters.blur();
+  if (e.key === "Escape") cancelAction();
 };
 // 防止点击顶栏按钮后残留焦点，导致按空格平移时误触按钮
 $("bar").addEventListener("click", (e) => {
@@ -617,7 +663,7 @@ $<HTMLInputElement>("exag").oninput = (e) => {
   savePrefs({ exag: v });
 };
 
-$("undoBtn").onclick = () => store.undo.undo();
+$("undoBtn").onclick = () => route.last ? route.back() : store.undo.undo();
 $("redoBtn").onclick = () => store.undo.redo();
 $("clearBtn").onclick = () => {
   closePopovers();
@@ -692,6 +738,20 @@ addEventListener("drop", (e) => {
 addEventListener("keydown", (e) => {
   if ((e.target as HTMLElement | null)?.closest?.("input, select, textarea")) return;
   const k = e.key.toLowerCase();
+  if (tools.tool === "route" && !e.isComposing && !e.altKey) {
+    if ((k === "enter" && !(e.target instanceof HTMLButtonElement)) || k === "backspace" || k === "delete" ||
+        (route.last && (e.ctrlKey || e.metaKey) && !e.shiftKey && k === "z")) {
+      e.preventDefault();
+      if (k === "enter") route.save();
+      else route.back();
+      return;
+    }
+  }
+  if (k === "enter" && !e.isComposing && !e.repeat && store.room &&
+      (e.target === document.body || e.target instanceof HTMLCanvasElement)) {
+    e.preventDefault();
+    return chat.open();
+  }
   // 回放模式快捷键：Space 播放/暂停，←/→ 快退/快进 10 s（Shift 30 s），[/] 降速/加速
   if (replay.active && !e.ctrlKey && !e.metaKey && !e.altKey) {
     if (e.code === "Space") {
@@ -771,8 +831,9 @@ async function start() {
   if (l.shadows !== undefined) $<HTMLInputElement>("lyShadows").checked = l.shadows;
   if (l.objectives !== undefined) $<HTMLInputElement>("lyObjectives").checked = l.objectives;
   if (prefs.ringR) {
-    tools.ringR = prefs.ringR;
-    $<HTMLSelectElement>("ringSel").value = String(prefs.ringR);
+    ringMeters.value = String(prefs.ringR);
+    if (!ringMeters.validity.valid) ringMeters.value = "2000";
+    updateRing();
   }
   setTool("pan");
   setColor(prefs.color ?? "own");
@@ -784,6 +845,7 @@ async function start() {
 
   $("loading").hidden = false;
   const [idx, , , hasLabels] = await Promise.all([loadIndex(), store.ready, unitUI.init(), initIcons()]);
+  await Promise.all([route.init(), initFlight(overlay, () => tools.redrawMeasure())]);
   maps = idx;
   // 有游戏标牌（自己部署的版本）才显示切换；公开版本只有军标
   const iconSel = $<HTMLSelectElement>("iconSel");

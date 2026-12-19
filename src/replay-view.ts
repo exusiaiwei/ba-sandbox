@@ -1,4 +1,4 @@
-// 回放播放器视图层：60fps 3D 单位/弹道/烟幕/补给渲染、同队玩家分色、对象池军标、房间同步回放与战报/击杀/审计抽屉。
+// 回放播放器视图层：60fps 3D 单位/弹道/烟幕/补给渲染、同队玩家分色、对象池军标、房间同步回放与战报/击杀/出勤抽屉。
 import * as THREE from "three";
 import type * as Y from "yjs";
 import { MIN_DETECT_DIST, SMOKE_HEIGHT, type RubbleFootprint, type SmokePuff } from "./heightfield";
@@ -18,10 +18,8 @@ import {
   samplePlayerEcon,
   sampleReplayFrame,
   sampleUnitAt,
-  scanReplayAnomalies,
   trackUnitDef,
   type ParsedReplay,
-  type ReplayAnomaly,
   type ReplayFrame,
   type ReplayUnitTrack,
   type SampledUnit,
@@ -115,7 +113,6 @@ export class ReplayPlayer {
 
   private replay: ParsedReplay | null = null;
   private frame: ReplayFrame | null = null;
-  private anomalies: ReplayAnomaly[] | null = null;
   private resolvedBuildings: { t: number; idx: number }[] = [];
   private lastRubbleCount = -1;
   private tMs = 0;
@@ -137,7 +134,7 @@ export class ReplayPlayer {
   private spottedSupplies = new Set<number>();
   private lastFogSync = 0;
   private drawerOpen = true;
-  private activeTab: "overview" | "kills" | "sorties" | "audit" = "overview";
+  private activeTab: "overview" | "kills" | "sorties" = "overview";
   private kdScope: "live" | "full" = "live";
   private killHighOnly = false;
   private killFollowPlayer = true;
@@ -896,7 +893,6 @@ export class ReplayPlayer {
     this.initColors(parsed);
     this.loadedFileId = fileId;
     this.loadedFileName = fileName;
-    this.anomalies = null;
     this.filterPlayerId = null;
     this.selectedNetId = null;
     this.followSelected = false;
@@ -1063,7 +1059,6 @@ export class ReplayPlayer {
     document.documentElement.style.removeProperty("--team-0");
     document.documentElement.style.removeProperty("--team-1");
     this.frame = null;
-    this.anomalies = null;
     this.resolvedBuildings = [];
     this.lastRubbleCount = -1;
     this.selectedNetId = null;
@@ -1768,7 +1763,7 @@ export class ReplayPlayer {
     this.view.flyTo({ mode: this.view.mode, t: [x, y], h: h2d, o: [0, 750, 750] });
   }
 
-  // ---------- 底部时间轴 & 左侧战报/击杀/审计抽屉 ----------
+  // ---------- 底部时间轴 & 左侧战报/击杀/出勤抽屉 ----------
 
   private syncPlayBtn() {
     const b = $("rpPlay");
@@ -2153,54 +2148,7 @@ export class ReplayPlayer {
           this.flyToPoint(pos.x, pos.y, 1200);
         };
       });
-      return;
     }
-
-    // 审计 tab：穿烟直瞄 / 超深林直瞄异常扫描
-    const listHtml = this.anomalies === null
-      ? `<div class="rp-audit-intro">
-          <p>依据《断箭》<code>IsTargetShootable</code> 规则，筛查「隔完整烟墙」或「深度穿林 (&gt;144 m 界面)」且排除改装观瞄、开火暴露、擦林缘和连射惯性后仍远超视野上限的直瞄射击。</p>
-          <p>提示：正常对局中偶发 0–2 条边缘交火属模型误差；若同一名玩家在多处反复出现，才值得重点复盘。</p>
-          <button type="button" class="primary" id="rpRunAudit">扫描全场异常直瞄（${r.shots.length} 次射击）</button>
-        </div>`
-      : this.anomalies.length === 0
-        ? `<div class="rp-empty">全场 ${r.shots.length} 次射击中未检出高可疑穿烟或超深林直瞄（已排除林缘擦边、烟幕展开与连射惯性）。</div>`
-        : `<div class="rp-audit-head">筛出 <b>${this.anomalies.length}</b> 处待核查直瞄（已排除擦边与连射惯性，点击跳帧复核）</div>
-           <div class="rp-klist">${this.anomalies.map((a, idx) => {
-             const su = r.unitByNetId.get(a.shooterNetId);
-             const tu = r.unitByNetId.get(a.targetNetId);
-             const sd = trackUnitDef(su);
-             const td = trackUnitDef(tu);
-             const sp = su && r.players.get(su.clientId);
-             const sc = su ? this.colors.player(su.clientId, su.team) : "#a3a198";
-             const badge = a.kind === "smoke" ? `<span class="badge bad">穿烟 ${formatDist(a.smokeMeters)}</span>` : `<span class="badge warn">深林 ${formatDist(a.forestMeters)}</span>`;
-             return `<button type="button" class="rp-arow" data-aidx="${idx}">
-               <div class="ra-top"><span class="kt">${fmtTime(a.t)}</span>${badge}<span class="ra-cnt">×${a.shotCount}</span></div>
-               <div class="ra-main"><b style="color:color-mix(in srgb, ${sc}, white 48%)">${esc(sp?.name ?? "")} · ${esc(sd?.name ?? `#${a.shooterNetId}`)}</b> → ${esc(td?.name ?? `#${a.targetNetId}`)}</div>
-               <div class="ra-sub">距 ${formatDist(a.dist)} · 需视野 ${formatDist(a.requiredOptics)}（单位视野 ${formatDist(a.shooterOptics)}）</div>
-             </button>`;
-           }).join("")}</div>`;
-    body.innerHTML = listHtml;
-    body.querySelector("#rpRunAudit")?.addEventListener("click", () => {
-      if (!this.replay || !this.view.hf) return;
-      this.anomalies = scanReplayAnomalies(this.replay, this.view.hf, this.scenery);
-      // 恢复当前帧的烟幕状态
-      this.lastSmokeSig = "";
-      this.sync3D();
-      this.renderDrawer();
-    });
-    body.querySelectorAll<HTMLButtonElement>(".rp-arow").forEach((b) => {
-      b.onclick = () => {
-        const a = this.anomalies?.[Number(b.dataset.aidx)];
-        if (!a || this.store.watchingLecture) return;
-        this.playing = false;
-        this.syncPlayBtn();
-        this.seek(a.t, true, false, true);
-        this.selectUnit(a.shooterNetId);
-        this.overlay.setMeasure({ a: a.shooterPos, b: a.targetPos, los: a.los });
-        this.flyToPoint((a.shooterPos[0] + a.targetPos[0]) / 2, (a.shooterPos[1] + a.targetPos[1]) / 2, Math.max(900, a.dist * 2.2));
-      };
-    });
   }
 
   private bindUI() {
@@ -2311,8 +2259,9 @@ export class ReplayPlayer {
     });
     $("rpTabs").addEventListener("click", (e) => {
       const b = (e.target as HTMLElement).closest<HTMLButtonElement>("button[data-tab]");
-      if (!b) return;
-      this.activeTab = b.dataset.tab as "overview" | "kills" | "sorties" | "audit";
+      const tab = b?.dataset.tab;
+      if (tab !== "overview" && tab !== "kills" && tab !== "sorties") return;
+      this.activeTab = tab;
       this.renderDrawer();
     });
     $("rpCatBar").addEventListener("click", (e) => {

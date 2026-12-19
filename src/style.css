@@ -328,20 +328,88 @@ button:disabled { opacity: 0.36; cursor: default; }
 .swatch.on { border-color: var(--accent); background: var(--accent-soft); }
 .swatch i { display: block; width: 13px; height: 13px; border-radius: 50%; box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.35); }
 
-/* 射程圈半径：向右飞出，不撑高左侧工具坞 */
-#ringOpts {
+#ringOpts, #routeOpts, #flightOpts {
   position: absolute;
   left: calc(100% + 8px);
-  bottom: 8px;
-  padding: 8px 10px;
+  padding: 10px 12px;
   background: var(--surface-solid);
   border: 1px solid var(--line-strong);
-  border-radius: var(--r-md);
+  border-radius: var(--r-lg);
   box-shadow: var(--shadow-pop);
-  white-space: nowrap;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
 }
-#ringOpts .cap { color: var(--muted); font-size: 11px; margin-bottom: 5px; }
-#ringSel { width: 108px; height: 28px; font-size: 12px; font-variant-numeric: tabular-nums; }
+#ringOpts { bottom: 8px; width: 150px; }
+#ringOpts .cap, .routeNote, #routeSplit, .routeSpeeds { color: var(--muted); }
+#ringOpts select, #ringOpts input, #routeVehicle { width: 100%; margin-top: 6px; }
+#ringOpts input, #routeOpts input[type="number"] {
+  height: 28px; padding: 0 6px; background: var(--bg);
+  border: 1px solid var(--line-strong); border-radius: var(--r-sm);
+}
+#ringOpts input:invalid, #routeOpts input:invalid { border-color: var(--danger); }
+#flightOpts {
+  top: 50%; transform: translateY(-50%);
+  width: min(238px, 100vw - 106px); max-height: calc(100dvh - 180px); overflow-y: auto;
+}
+#flightOpts select { width: 100%; margin-top: 6px; }
+#flightOpts .routeNote { line-height: 1.55; margin: 6px 0 0; }
+#flightOpts .routeHead span { margin: 0; }
+.flightLaunch { display: grid; grid-template-columns: 72px 1fr; gap: 6px; }
+.flightLaunch select { min-width: 0; padding: 0 5px; }
+#flightSpeed:disabled { opacity: 1; cursor: default; }
+.flightHeading { margin-top: 8px; display: flex; justify-content: space-between; align-items: center; }
+#flightForward { color: var(--accent); height: 24px; padding: 0 6px; }
+#flightYaw { display: block; width: 100%; margin: 4px 0; accent-color: var(--accent); cursor: pointer; }
+#flightResult { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); font-size: 15px; color: var(--accent); }
+#routeOpts {
+  top: 50%; transform: translateY(-50%);
+  width: min(282px, 100vw - 106px); max-height: calc(100dvh - 180px); overflow-y: auto;
+}
+.routeHead, .routeSpeeds, .routeSummary, .routeActions {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+}
+#routeModes { display: flex; gap: 4px; margin: 8px 0 2px; }
+#routeModes button { transition: none; flex: 1; height: 45px; font-size: 13px; font-weight: 600; }
+#routeModes button[aria-pressed="true"] { color: var(--accent); background: var(--accent-soft); border-color: var(--accent); }
+#routeModes small { display: block; font-size: 11px; font-weight: 400; opacity: .85; }
+.routeGraphOption { margin: 7px 0; }
+.routeGraphOption small { color: var(--accent); }
+.routeHead b { font-size: 14px; }
+.routeHead button.icon { height: 23px; width: 23px; }
+.routeSpeeds { margin: 8px 0 12px; }
+.routeSpeeds label { display: flex; align-items: center; gap: 5px; white-space: nowrap; }
+.routeSpeeds input { width: 58px; color: var(--text); }
+.routeSummary { padding-top: 8px; border-top: 1px solid var(--line); font-size: 16px; }
+#routeTime { color: var(--accent); }
+#routeSplit { margin: 3px 0 8px; }
+#routeForest { margin: -5px 0 8px; color: var(--accent); font-size: 11px; }
+#routeLegs { max-height: min(22vh, 185px); overflow: auto; }
+#routeLegs > div {
+  display: grid; grid-template-columns: 19px 84px 1fr auto; align-items: center;
+  gap: 4px; padding: 3px 0; font-size: 11px;
+}
+#routeLegs select { padding: 0 2px; height: 25px; }
+#routeLegs b { text-align: center; }
+#routeLegs span { text-align: right; white-space: nowrap; }
+#routeLegs span:last-child { padding-left: 6px; color: var(--accent); }
+#routeLegs .check, #routeAlert, #ringError { color: #ffc278; }
+#routeAlert { margin: 5px 0; }
+.routeNote { font-size: 11px; margin: 8px 0 10px; }
+.routeActions button { flex: 1; }
+.uc-route { width: 100%; color: var(--accent); margin-bottom: 8px; font-size: 12px; }
+#routeSave { background: var(--accent); color: var(--accent-ink); font-weight: 700; }
+.lbl.waypoint, .lbl.ringCenter {
+  translate: -50% -50%; border-radius: 50%; width: 18px; height: 18px;
+  display: grid; place-items: center; background: #101413; color: white; font-size: 11px;
+  box-shadow: 0 0 0 1px #1119; border: 2px solid var(--c);
+}
+.lbl.waypoint.start, .lbl.ringCenter { width: 10px; height: 10px; }
+.lbl.routeEta {
+  padding: 4px 8px; border-left: 3px solid var(--c);
+  border-radius: 4px; background: #101413ed; font-size: 12px; font-weight: 650;
+  box-shadow: var(--shadow-hud); font-variant-numeric: tabular-nums;
+}
+.lbl.routeEta small { display: block; color: #d3d8d6; font-size: 11px; font-weight: 500; }
 
 /* ---------- 通用悬浮弹层（图层 / 方案 / 房间 / 快捷键） ---------- */
 .popover {
@@ -983,7 +1051,7 @@ button:disabled { opacity: 0.36; cursor: default; }
   font-size: 11px; font-weight: 600; color: #111; background: var(--c);
 }
 
-/* ---------- 回放播放器悬浮 HUD（底部时间轴 + 左侧战报/击杀/直瞄审计 + 军标对象池） ---------- */
+/* ---------- 回放播放器悬浮 HUD（底部时间轴 + 左侧战报/击杀/出勤 + 军标对象池） ---------- */
 #replayLabels {
   position: absolute;
   inset: 0;
@@ -1244,7 +1312,7 @@ body.replay-mode #hintBtn { bottom: 19px; }
 .t1, .lbl.cap.c1 { --team: var(--team-1); }
 .t0, .t1 { color: color-mix(in srgb, var(--team), white 52%); }
 
-/* 左侧战报 / 击杀 / 异常直瞄审计抽屉（紧贴绘图工具坞右侧，暂停时可直接圈点勾画） */
+/* 左侧战报 / 击杀 / 出勤抽屉（紧贴绘图工具坞右侧，暂停时可直接圈点勾画） */
 #replayDrawer {
   position: fixed;
   top: 62px;
@@ -1357,7 +1425,7 @@ body.replay-mode #hintBtn { bottom: 19px; }
 }
 .rp-tabs {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(3, 1fr);
   gap: 4px;
   padding: 6px;
   border-bottom: 1px solid var(--line);
@@ -1787,8 +1855,7 @@ body.replay-mode #hintBtn { bottom: 19px; }
   font-variant-numeric: tabular-nums;
 }
 .rp-klist { display: grid; gap: 4px; }
-.rp-krow,
-.rp-arow {
+.rp-krow {
   height: auto;
   padding: 7px 8px;
   text-align: left;
@@ -1804,8 +1871,7 @@ body.replay-mode #hintBtn { bottom: 19px; }
   gap: 8px;
   align-items: start;
 }
-.rp-krow:hover,
-.rp-arow:hover { background: var(--surface-3); border-color: var(--line-strong); }
+.rp-krow:hover { background: var(--surface-3); border-color: var(--line-strong); }
 .kt {
   color: var(--muted);
   font-size: 11px;
@@ -1827,42 +1893,6 @@ body.replay-mode #hintBtn { bottom: 19px; }
 .rp-krow .km em { font-style: normal; color: var(--muted); margin: 0 4px; }
 .rp-krow .km small { display: block; flex: 1; min-width: 0; color: var(--muted); font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-.rp-audit-intro { display: grid; gap: 10px; }
-.rp-audit-intro p { margin: 0; color: var(--muted); font-size: 11.5px; line-height: 1.55; }
-.rp-audit-intro code {
-  padding: 1px 4px;
-  border-radius: 3px;
-  background: var(--surface-2);
-  border: 1px solid var(--line);
-  color: var(--text);
-  font-size: 11px;
-}
-.rp-audit-intro .primary {
-  height: 34px;
-  background: var(--accent);
-  color: var(--accent-ink);
-  border-color: var(--accent);
-  font-weight: 600;
-}
-.rp-audit-intro .primary:hover { background: #facc15; border-color: #facc15; }
-.rp-audit-head { color: var(--muted); font-size: 11.5px; margin-bottom: 8px; line-height: 1.45; }
-.rp-audit-head b { color: var(--accent); }
-.rp-arow { display: grid; gap: 3px; }
-.ra-top { display: flex; align-items: center; gap: 6px; }
-.ra-cnt { margin-left: auto; color: var(--muted); font-size: 10.5px; font-variant-numeric: tabular-nums; }
-.ra-main { font-size: 11.5px; line-height: 1.35; }
-.ra-sub { color: var(--muted); font-size: 10.5px; font-variant-numeric: tabular-nums; }
-.badge {
-  display: inline-flex;
-  align-items: center;
-  padding: 1px 6px;
-  border-radius: 4px;
-  font-size: 10.5px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-}
-.badge.bad { background: rgba(239, 68, 68, 0.18); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.45); }
-.badge.warn { background: rgba(250, 204, 21, 0.14); color: #fde047; border: 1px solid rgba(250, 204, 21, 0.42); }
 .rp-empty {
   padding: 18px 10px;
   text-align: center;

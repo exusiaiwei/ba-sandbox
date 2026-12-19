@@ -29,6 +29,7 @@ export class UnitUI {
   onPendingChange: (() => void) | null = null;
   /** 单次放完单位后退出放置工具（或关闭面板） */
   onExit: (() => void) | null = null;
+  onRoute?: () => void;
 
   constructor(private view: View, private overlay: Overlay, private store: Store, private tools: Tools, private slug: () => string) {}
 
@@ -324,6 +325,7 @@ export class UnitUI {
       </div>
       ${armHtml}
       ${obs ? `<div class="${eyeClass}"><span class="lbl-k">观察高度</span><b>离地 ${obs.eye.toFixed(1)} m</b>${eyeNote ? `<span class="eye-note">${esc(eyeNote.replace(/^（|）$/g, ""))}</span>` : ""}</div>` : ""}
+      ${u.type === "Vehicle" && u.speed.every(v => v > 0) ? '<button type="button" class="uc-route" data-act="route">从这里规划路线（N）</button>' : ""}
       ${modsHtml}
       <table>${weapons || `<tr><td class="sub">无武器</td></tr>`}</table>
       <div class="opts">
@@ -336,6 +338,7 @@ export class UnitUI {
       ${canView && this.opts.viewshed ? `<div class="vsrow"><span>视野目标</span><select data-opt="preset">${presetOpts}</select></div>` : ""}
       <div class="btns">${colors}<span class="grow"></span><button type="button" data-act="dup" title="复制（Ctrl+D）">${UI_ICONS.copy}复制</button><button type="button" data-act="del" class="danger" title="删除（Delete）">${UI_ICONS.trash}删除</button></div>
       <div class="note">${esc(presetInfo.desc)}。林地前 42 m（界面）无额外衰减、之后二次递增；驻楼取游戏实测 ShootPosition/碰撞盒中点，高楼塌成残骸后观察点同步下降。</div>`;
+    card.querySelector<HTMLButtonElement>('[data-act="route"]')?.addEventListener("click", () => this.onRoute?.());
     card.querySelector<HTMLButtonElement>('[data-act="close"]')?.addEventListener("click", () => this.select(null));
     card.querySelector<HTMLButtonElement>('[data-act="resetMods"]')?.addEventListener("click", () => {
       this.store.update(id!, { mods: undefined });

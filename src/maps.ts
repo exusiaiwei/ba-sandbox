@@ -45,6 +45,7 @@ export interface MapData {
   building: Float32Array;
   /** 地物分类：0 开阔 1 水 2 林 3 路 4 建筑 */
   landcover: Uint8Array;
+  roadPatches: Uint32Array;
   tactical: ImageBitmap | null;
 }
 
@@ -75,10 +76,17 @@ export async function loadMap(slug: string): Promise<MapData> {
   const response = await fetch(url("map.json"));
   if (!response.ok) throw new Error(`地图信息加载失败（HTTP ${response.status}）`);
   const info: MapInfo = await response.json();
-  const [hImg, lcImg, tac] = await Promise.all([
+  const [hImg, lcImg, tac, roadPatches] = await Promise.all([
     bitmap(url("height.png")),
     bitmap(url("landcover.png")),
     info.tactical ? bitmap(url("tactical.png")) : Promise.resolve(null),
+    fetch(url("roads.bin")).then(async r => {
+      if (!r.ok) throw new Error("公路补充数据加载失败");
+      return new Uint32Array(await r.arrayBuffer());
+    }).catch(err => {
+      console.warn(err);
+      return new Uint32Array();
+    }),
   ]);
   const hp = pixels(hImg);
   const n = info.height.w * info.height.h;
@@ -93,5 +101,5 @@ export async function loadMap(slug: string): Promise<MapData> {
   for (let i = 0; i < landcover.length; i++) landcover[i] = lp[i * 4];
   hImg.close();
   lcImg.close();
-  return { info, height, building, landcover, tactical: tac };
+  return { info, height, building, landcover, roadPatches, tactical: tac };
 }

@@ -1,4 +1,5 @@
 // 标注存储（本地方案 / 房间），见 Store 注释。
+import type { RoutePlan } from "./route";
 import * as Y from "yjs";
 import { readVarUint } from "lib0/decoding";
 import { IndexeddbPersistence } from "y-indexeddb";
@@ -17,6 +18,8 @@ export interface Mark {
   /** area / ring / smoke 的半径（米） */
   r?: number;
   label?: string;
+  /** 机动路线沿用箭头，保存采样结果与速度，旧客户端仍可显示折线。 */
+  route?: RoutePlan;
   /** type = unit 时的单位 id（对应 public/units.json） */
   unitId?: number;
   /** 单位武器/装备改装（modId -> optionId，仅存非默认覆盖项，Yjs 房间同步） */

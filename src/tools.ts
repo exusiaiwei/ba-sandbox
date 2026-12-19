@@ -3,7 +3,7 @@ import { DEFAULT_SMOKE_R, DEFAULT_SUPPLY_R, pathLength, smokePuffs, UI_SCALE, ty
 import type { Mark, MarkColor, Store } from "./store";
 import type { View } from "./view";
 
-export type Tool = "pan" | "pen" | "arrow" | "area" | "ring" | "mark" | "unit" | "smoke" | "supply" | "demolish" | "measure" | "eraser";
+export type Tool = "pan" | "pen" | "arrow" | "area" | "ring" | "mark" | "unit" | "smoke" | "supply" | "demolish" | "measure" | "route" | "eraser";
 
 export type ToolGroup = "nav" | "tactical" | "draw";
 
@@ -13,11 +13,12 @@ export const TOOLS: { id: Tool; name: string; hint: string; key: string; group: 
   { id: "smoke", name: "烟幕", hint: "点击放单团烟幕 · 拖动拉连续烟墙", key: "K", group: "tactical" },
   { id: "supply", name: "补给", hint: "点击放置显式补给点（含 100 m 界面补给圈，双击改名）", key: "G", group: "tactical" },
   { id: "demolish", name: "拆楼", hint: "点击建筑摧毁成真实残骸或再次点击复原", key: "B", group: "tactical" },
-  { id: "measure", name: "测距与通视", hint: "拖拽两点测算精确距离、穿林衰减与 90 m 隔林可射性", key: "L", group: "tactical" },
+  { id: "measure", name: "测距与通视", hint: "拖拽测距、查看穿林和通视，选弹种可估算飞行时间", key: "L", group: "tactical" },
+  { id: "route", name: "机动规划", hint: "逐点点击或 Shift 连点 · 退格撤点 · 回车保存", key: "N", group: "tactical" },
   { id: "arrow", name: "箭头", hint: "拖拽绘制进攻/机动路线箭头", key: "Q", group: "draw" },
   { id: "pen", name: "画笔", hint: "自由绘制战线与手绘标注", key: "P", group: "draw" },
   { id: "area", name: "区域", hint: "拖拽绘制圆形控制/火力覆盖区", key: "C", group: "draw" },
-  { id: "ring", name: "射程圈", hint: "点击放置固定界面半径参考圈", key: "R", group: "draw" },
+  { id: "ring", name: "射程圈", hint: "输入半径后点击放置 · 可擦圆心或圆周", key: "R", group: "draw" },
   { id: "mark", name: "标记", hint: "点击地图放置文字坐标标记", key: "M", group: "draw" },
   { id: "eraser", name: "橡皮", hint: "点击或拖过标注/单位/烟幕/补给/废墟删除", key: "E", group: "draw" },
 ];
@@ -46,6 +47,7 @@ function segDist(p: P, a: P, b: P): number {
 export interface ToolHost {
   map(): string;
   author(): string;
+  routePoint(p: P): void;
   hover(p: P | null): void;
   askLabel(sx: number, sy: number, initial: string): Promise<string | null>;
   /** 单位工具当前要放置的单位 id */
@@ -118,7 +120,7 @@ export class Tools {
   /** 根据当前工具、待放单位和临时平移键同步左键行为、光标、名牌穿透与预览 */
   syncInput() {
     const hasPending = this.tool !== "unit" || this.host.pendingUnit() !== null;
-    const canPan = this.tool === "pan" || this.shift || this.space || !hasPending;
+    const canPan = this.tool === "pan" || this.shiftPan || this.space || !hasPending;
     this.view.setLeftPan(canPan);
     this.view.canvas.dataset.tool = canPan ? "pan" : this.tool;
     const drawing = this.tool !== "pan" && this.tool !== "eraser" && hasPending;
@@ -143,8 +145,12 @@ export class Tools {
     return this.view.pick(e.clientX - r.left, e.clientY - r.top);
   }
 
+  private get shiftPan() {
+    return this.shift && this.tool !== "route";
+  }
+
   private active(e: PointerEvent) {
-    return e.button === 0 && !this.shift && !this.space && this.tool !== "pan"
+    return e.button === 0 && !this.shiftPan && !this.space && this.tool !== "pan"
       && (this.tool !== "unit" || this.host.pendingUnit() !== null);
   }
 
@@ -153,7 +159,7 @@ export class Tools {
   }
 
   private updatePreview(p: P | null) {
-    if (!p || this.drag || this.erasing || this.shift || this.space) {
+    if (!p || this.drag || this.erasing || this.shiftPan || this.space) {
       this.overlay.setPreview(null);
       return;
     }
@@ -162,8 +168,12 @@ export class Tools {
       if (uid === null) return this.overlay.setPreview(null);
       const q = this.host.snapUnit(uid, p);
       this.overlay.setPreview({ id: "preview", map: this.host.map(), type: "unit", color: this.color, pts: [q.p], unitId: uid, roof: q.roof, at: 0 });
+    } else if (this.tool === "route") {
+      // 只提示目标点，实际路径由后台计算，避免用直线预告一条不可走的路。
+      this.overlay.setPreview(this.draft("mark", [p]));
     } else if (this.tool === "ring") {
-      this.overlay.setPreview({ id: "preview", map: this.host.map(), type: "ring", color: this.color, pts: [p], r: Math.round(this.ringR / UI_SCALE), at: 0 });
+      if (!this.ringR) return this.overlay.setPreview(null);
+      this.overlay.setPreview({ id: "preview", map: this.host.map(), type: "ring", color: this.color, pts: [p], r: this.ringR / UI_SCALE, at: 0 });
     } else if (this.tool === "mark") {
       this.overlay.setPreview({ id: "preview", map: this.host.map(), type: "mark", color: this.color, pts: [p], at: 0 });
     } else if (this.tool === "smoke") {
@@ -184,6 +194,9 @@ export class Tools {
     }
     if (!this.active(e)) return;
     e.preventDefault(); // 阻止随后的 mousedown 改变焦点（标记文字框要立刻拿到焦点）
+    if (this.tool === "route" || this.tool === "ring") {
+      (document.activeElement as HTMLElement | null)?.blur();
+    }
     const p = this.at(e);
     if (!p) return;
     switch (this.tool) {
@@ -205,6 +218,7 @@ export class Tools {
         break;
       case "measure":
         this.view.canvas.setPointerCapture(e.pointerId);
+        this.clearMeasure();
         this.measure = { a: p, b: p };
         this.drag = { pts: [p], start: p };
         break;
@@ -213,9 +227,13 @@ export class Tools {
         this.erasing = true;
         this.eraseAt(p);
         break;
+      case "route":
+        this.host.routePoint(round(p));
+        break;
       case "ring":
+        if (!this.ringR) break;
         // ringR 是界面距离，换回引擎单位存储
-        this.store.add({ map: this.host.map(), type: "ring", color: this.color, pts: [round(p)], r: Math.round(this.ringR / UI_SCALE), by: this.host.author() });
+        this.store.add({ map: this.host.map(), type: "ring", color: this.color, pts: [round(p)], r: this.ringR / UI_SCALE, by: this.host.author() });
         this.host.afterPlace(e.altKey);
         break;
       case "supply":
@@ -348,7 +366,7 @@ export class Tools {
       if (m.type === "pen" || m.type === "arrow") {
         for (let i = 1; i < m.pts.length; i++) s = Math.min(s, segDist(p, m.pts[i - 1], m.pts[i]));
         if (m.pts.length === 1) s = dc;
-      } else if (m.type === "ring") s = Math.abs(dc - (m.r ?? 0));
+      } else if (m.type === "ring") s = Math.min(dc, Math.abs(dc - (m.r ?? 0)));
       else if (m.type === "area") s = dc <= (m.r ?? 0) ? tol * 0.8 : dc - (m.r ?? 0);
       else if (m.type === "smoke") {
         for (const pf of smokePuffs(m.pts, m.r ?? DEFAULT_SMOKE_R)) {
@@ -369,6 +387,7 @@ export class Tools {
   }
 
   private async editLabel(e: MouseEvent) {
+    if (this.tool === "route") return;
     const p = this.at(e);
     if (!p) return;
     const m = this.hit(p);
