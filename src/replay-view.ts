@@ -2,6 +2,7 @@
 import * as THREE from "three";
 import type * as Y from "yjs";
 import { SMOKE_HEIGHT, type RubbleFootprint, type SmokePuff } from "./heightfield";
+import { helicopterEye } from "./helicopter";
 import { activityBins } from "./replay-activity";
 import { downloadReplay } from "./replay-sync";
 import { ReplayColors, teamColor, type Team } from "./replay-colors";
@@ -1386,7 +1387,6 @@ export class ReplayPlayer {
       const pHex = this.colors.player(u.track.clientId, u.track.team);
       const g = hf.meshHeight(u.x, u.y) * e;
       const alt = Math.max(0, u.elev - hf.ground(u.x, u.y));
-      const y3 = g + (alt > 8 ? alt : 2.2);
       if (uIdx < MAX_UNITS) {
         dummy.position.set(u.x, g + 2.2, u.y);
         dummy.rotation.set(0, 0, 0);
@@ -1398,9 +1398,9 @@ export class ReplayPlayer {
         this.unitMesh.setColorAt(uIdx, col);
         uIdx++;
       }
-      if (alt > 12) {
+      if (alt > 12 || (alt > 2.2 && trackUnitDef(u.track)?.type === "Helicopter")) {
         const c = col.set(pHex);
-        pushLine(u.x, g + 1, u.y, u.x, y3, u.y, c.r * 0.4, c.g * 0.4, c.b * 0.4, c.r, c.g, c.b);
+        pushLine(u.x, g + 1, u.y, u.x, g + alt, u.y, c.r * 0.4, c.g * 0.4, c.b * 0.4, c.r, c.g, c.b);
       }
     }
     this.unitMesh.count = uIdx;
@@ -1468,7 +1468,8 @@ export class ReplayPlayer {
       if (visState === "hide") continue;
       const nid = u.track.netId;
       const alt = Math.max(0, u.elev - hf.ground(u.x, u.y));
-      const p = this.view.project(u.x, u.y, alt > 6 ? alt / this.view.exag + 6 : 6);
+      const raised = alt > 6 || (alt > 0 && trackUnitDef(u.track)?.type === "Helicopter");
+      const p = this.view.project(u.x, u.y, raised ? alt / this.view.exag + 6 : 6);
       const on = p.visible && p.x > -40 && p.y > -40 && p.x < w + 40 && p.y < h + 40;
       if (!on) continue;
 
@@ -1572,11 +1573,12 @@ export class ReplayPlayer {
   } {
     const hf = this.view.hf;
     const def = trackUnitDef(u.track);
-    const base = def?.type === "Helicopter" ? 40 : Math.max(1.8, def?.h ?? 2);
+    const base = Math.max(1.8, def?.h ?? 2);
     if (!hf) return { eye: base, inBuilding: false, bldNote: "" };
     const alt = Math.max(0, u.elev - hf.ground(u.x, u.y));
     if (def?.type === "Plane" || def?.type === "Helicopter") {
-      return { eye: Math.max(base, alt), inBuilding: false, bldNote: `实时飞行高度 ${alt.toFixed(0)} m` };
+      const eye = def.type === "Helicopter" ? helicopterEye(alt, def.h) : Math.max(base, alt);
+      return { eye, inBuilding: false, bldNote: `实时飞行高度 ${alt.toFixed(1)} m` };
     }
     if (u.inBuilding) {
       const b = this.scenery.garrisonAt(u.x, u.y);
@@ -1657,7 +1659,7 @@ export class ReplayPlayer {
     const colKey = this.colors.key(track.team);
     const km = (v: number) => (v > 0 ? formatDist(v) : "—");
     const presetOpts = VIEWSHED_PRESETS
-      .map((p) => `<option value="${p.id}"${this.inspectOpts.preset === p.id ? " selected" : ""}>${esc(p.label)}</option>`)
+      .map((p) => `<option value="${p.id}" title="${esc(p.desc)}"${this.inspectOpts.preset === p.id ? " selected" : ""}>${esc(p.label)}</option>`)
       .join("");
     const lifeTxt = track.deathReason === 2
       ? `阵亡 @ ${fmtTime(track.despawnMs)}`
@@ -1692,7 +1694,7 @@ export class ReplayPlayer {
         <button type="button" class="icon uc-close" data-act="close" aria-label="关闭">${UI_ICONS.close}</button>
       </div>
       <div class="uc-stats">
-        <div class="uc-stat"><span>基础隐蔽</span><b>${def.stealth}</b><small>林/楼 ×2</small></div>
+        <div class="uc-stat"><span>基础隐蔽</span><b>${def.stealth}</b>${def.type === "Helicopter" || def.type === "Plane" ? "" : "<small>林/楼 ×2</small>"}</div>
         <div class="uc-stat"><span>对地视野</span><b>${km(def.vision[0])}</b><small>低 ${km(def.vision[1])}</small></div>
         <div class="uc-stat"><span>生命值</span><b>${hpVal ?? "—"}</b><small>Net #${track.netId}</small></div>
       </div>

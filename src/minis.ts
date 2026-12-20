@@ -6,15 +6,13 @@ import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { MeshoptDecoder } from "three/examples/jsm/libs/meshopt_decoder.module.js";
 import type { HeightField } from "./heightfield";
+import { HELICOPTER_ALTITUDE } from "./helicopter";
 import { COLORS, type Mark } from "./store";
 import { unitDef, type UnitDef } from "./units";
 import type { View } from "./view";
 
-/**
- * 飞行高度（米，引擎单位）：数据里没有具体值。为了在沙盘上看得清，固定翼最多比直升机高一倍。
- * 单位卡片里可切换低空/高空。
- */
-export const ALTITUDE = { heli: { low: 40, high: 60 }, plane: { low: 80, high: 120 } };
+/** 开阔地飞行高度（引擎米），固定翼为展示预设。 */
+export const ALTITUDE = { heli: HELICOPTER_ALTITUDE, plane: { low: 80, high: 120 } };
 
 interface ModelInfo {
   file: string;
@@ -37,8 +35,11 @@ export function modelKey(u: UnitDef): string {
   return `ifv_${n}`;
 }
 
-export function altitudeOf(u: UnitDef, m: Mark): number {
-  if (u.type === "Helicopter") return ALTITUDE.heli[m.alt ?? "low"];
+export function altitudeOf(u: UnitDef, m: Mark, hf: HeightField | null): number {
+  if (u.type === "Helicopter") {
+    const mode = m.alt ?? "low";
+    return hf?.helicopterAltitude(...m.pts[0], mode) ?? ALTITUDE.heli[mode];
+  }
   if (u.type === "Plane") return ALTITUDE.plane[m.alt ?? "high"];
   return 0;
 }
@@ -215,7 +216,7 @@ export class Minis {
       // 固定大小：真实车长 × 放大倍数，不随镜头远近变化
       const s = mini.len * this.scale;
       const g = hf.meshHeight(x, y) * e;
-      const alt = altitudeOf(u, m);
+      const alt = altitudeOf(u, m, hf);
       let top = g;
       const roof = this.effectiveRoof ? this.effectiveRoof(m) : (m.roof ?? 0);
       if (u.type === "Infantry" && (m.garrison ?? true)) top += roof;
@@ -246,10 +247,8 @@ export class Minis {
     if (!u || !hf) return 0;
     const mini = this.minis.get(m.id);
     const s = (mini?.len ?? 6) * this.scale;
-    const [x, y] = m.pts[0];
     const r = this.effectiveRoof ? this.effectiveRoof(m) : (m.roof ?? 0);
     const roof = u.type === "Infantry" && (m.garrison ?? true) ? r : 0;
-    void x; void y;
-    return altitudeOf(u, m) + roof + s * 0.45;
+    return altitudeOf(u, m, hf) + roof + s * 0.45;
   }
 }

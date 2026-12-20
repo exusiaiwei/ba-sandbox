@@ -257,7 +257,8 @@ export class UnitUI {
       .map((c) => `<button class="swatch${m.color === c ? " on" : ""}" data-color="${c}" title="${COLORS[c].name}"><i style="background:${COLORS[c].hex}"></i></button>`)
       .join("");
     const canView = eyeHeight(u) !== null;
-    const air = altitudeOf(u, m);
+    const air = altitudeOf(u, m, this.view.hf);
+    const heli = u.type === "Helicopter";
     const bld = u.type === "Infantry" ? (this.garrisonInfo?.(m) ?? null) : null;
     const gEye = bld ? (bld.canEnterNow ? bld.eye : 0) : (m.roof && m.roof > 2 ? m.roof : 0);
     const demolishedWreck = u.type === "Infantry" && !!bld && bld.destroyed && !bld.canEnterNow;
@@ -280,6 +281,8 @@ export class UnitUI {
       eyeNote = "（驻楼观察）";
     } else if (demolishedWreck) {
       eyeNote = "（所在建筑彻底塌毁，已降回地面）";
+    } else if (heli) {
+      eyeNote = `（${curAlt === "low" ? "降高" : "升高"} · 飞行高度 ${air.toFixed(1)} m）`;
     } else if (air) {
       eyeNote = `（${curAlt === "low" ? "低空" : "高空"}飞行）`;
     }
@@ -320,7 +323,7 @@ export class UnitUI {
       </div>
       <div class="uc-stats">
         <div class="uc-stat"><span>机动速度</span><b>${u.speed[0]} / ${u.speed[1]}</b><small>公路 / 越野</small></div>
-        <div class="uc-stat"><span>基础隐蔽</span><b>${u.stealth}</b><small>林/楼 ×2</small></div>
+        <div class="uc-stat"><span>基础隐蔽</span><b>${u.stealth}</b>${air ? "" : "<small>林/楼 ×2</small>"}</div>
         <div class="uc-stat"><span>对地视野</span><b>${km(u.vision[0])}</b>${airVis}</div>
       </div>
       ${armHtml}
@@ -332,12 +335,12 @@ export class UnitUI {
         <label class="chk"><input type="checkbox" data-opt="rings" ${this.opts.rings ? "checked" : ""}/>射程圈</label>
         <label class="chk"><input type="checkbox" data-opt="viewshed" ${this.opts.viewshed ? "checked" : ""} ${canView ? "" : "disabled"}/>真实视野</label>
         ${inB ? `<label class="chk"><input type="checkbox" data-opt="garrison" ${m.garrison ?? true ? "checked" : ""}/>${bld?.destroyed ? "残骸驻守" : "驻楼观察"}</label>` : ""}
-        ${air ? `<span class="seg"><button type="button" data-alt="low" class="${curAlt === "low" ? "on" : ""}">低空</button><button type="button" data-alt="high" class="${curAlt === "high" ? "on" : ""}">高空</button></span>` : ""}
+        ${air ? `<span class="seg"><button type="button" data-alt="low" class="${curAlt === "low" ? "on" : ""}">${heli ? "降高" : "低空"}</button><button type="button" data-alt="high" class="${curAlt === "high" ? "on" : ""}">${heli ? "升高" : "高空"}</button></span>` : ""}
         <span class="seg"><button type="button" data-rot="1" aria-label="逆时针转向" title="逆时针转 15°（Z）">${UI_ICONS.rotateCcw}</button><button type="button" data-rot="-1" aria-label="顺时针转向" title="顺时针转 15°（X）">${UI_ICONS.rotateCw}</button></span>
       </div>
       ${canView && this.opts.viewshed ? `<div class="vsrow"><span>视野目标</span><select data-opt="preset">${presetOpts}</select></div>` : ""}
       <div class="btns">${colors}<span class="grow"></span><button type="button" data-act="dup" title="复制（Ctrl+D）">${UI_ICONS.copy}复制</button><button type="button" data-act="del" class="danger" title="删除（Delete）">${UI_ICONS.trash}删除</button></div>
-      <div class="note">${esc(presetInfo.desc)}。对地观察时，两点相距 90 m 以内免穿林衰减。更远时沿整条视线累计林厚，超过 42 m 后衰减递增。驻楼观察高度取自建筑数据，楼塌后随之降低。</div>`;
+      <div class="note">${esc(presetInfo.desc)}。两点相距 90 m 以内免穿林衰减。更远时沿整条视线累计林厚，超过 42 m 后衰减递增。${inB ? "驻楼观察高度取自建筑数据，楼塌后随之降低。" : ""}</div>`;
     card.querySelector<HTMLButtonElement>('[data-act="route"]')?.addEventListener("click", () => this.onRoute?.());
     card.querySelector<HTMLButtonElement>('[data-act="close"]')?.addEventListener("click", () => this.select(null));
     card.querySelector<HTMLButtonElement>('[data-act="resetMods"]')?.addEventListener("click", () => {

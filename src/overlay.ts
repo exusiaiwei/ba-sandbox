@@ -24,7 +24,7 @@ export const DEFAULT_SMOKE_R = 45;
 /** 默认补给点半径（引擎 m，对应游戏 database.json ResupplyRadius = 50 m，界面 100 m） */
 export const DEFAULT_SUPPLY_R = 50;
 
-export type ViewshedPreset = "dual" | "veh_open" | "inf_open" | "inf_cover" | "recon_cover" | "firing" | "heli";
+export type ViewshedPreset = "dual" | "veh_open" | "inf_open" | "inf_cover" | "recon_cover" | "firing" | "heli" | "heli_high";
 
 export const VIEWSHED_PRESETS: { id: ViewshedPreset; label: string; desc: string }[] = [
   { id: "dual", label: "双圈（载具 / 隐蔽3）", desc: "外圈=隐蔽1开阔载具，内圈(偏绿)=隐蔽3侦察/狙击（同游戏 ALT 视野工具）" },
@@ -33,7 +33,8 @@ export const VIEWSHED_PRESETS: { id: ViewshedPreset; label: string; desc: string
   { id: "inf_cover", label: "林/楼步兵（×3.5）", desc: "探测树林或楼内步兵（隐蔽 1.75 × 掩体 2）" },
   { id: "recon_cover", label: "林/楼侦察（×6）", desc: "探测树林或楼内狙击/侦察（隐蔽 3 × 掩体 2）" },
   { id: "firing", label: "开火暴露（×1.5 上限）", desc: "目标开火暴露（反隐蔽倍率上限 ×1.5）" },
-  { id: "heli", label: "低空直升机（无视林地）", desc: "按低空视野对离地 40 m 直升机计算，林地不阻挡对空视线" },
+  { id: "heli", label: "直升机 · 降高", desc: "按低空视野观察降高直升机。空地离地 8 m，飞到林区或楼顶上方会抬升。按 3 m 机身中心估算，视线穿林会衰减" },
+  { id: "heli_high", label: "直升机 · 升高", desc: "升高直升机离地 40 m，仍使用低空视野。按 3 m 机身中心估算，视线越过树冠的部分不计林厚" },
 ];
 
 export interface DemolishPreview {
@@ -661,7 +662,7 @@ export class Overlay {
     if (!sel || !m || !u || !hf) return this.view.requestRender();
     const c = m.pts[0];
     if (sel.viewshed) {
-      const air = altitudeOf(u, m);
+      const air = altitudeOf(u, m, hf);
       const bld = u.type === "Infantry" ? (this.garrisonInfo?.(m) ?? null) : null;
       const gEye = bld
         ? (bld.canEnterNow ? bld.eye : 0)
@@ -711,7 +712,8 @@ export class Overlay {
       case "firing":
         return { optics: u.vision[0], opts: { ...base, targetH: 2, outerMul: 1 / 1.5 } };
       case "heli":
-        return { optics: u.vision[1] || u.vision[0], opts: { ...base, targetH: 40, ignoreForest: true, outerMul: 1 } };
+      case "heli_high":
+        return { optics: u.vision[1], opts: { ...base, helicopter: preset === "heli" ? "low" : "high", outerMul: 1 } };
     }
   }
 

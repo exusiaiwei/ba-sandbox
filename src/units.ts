@@ -3,6 +3,7 @@ import type { AirLaunch } from "./cruise";
 import type { FlightAmmo } from "./flight";
 import type { HeightField } from "./heightfield";
 import { assetUrl } from "./assets.ts";
+import { HELICOPTER_ALTITUDE, helicopterEye } from "./helicopter.ts";
 
 export interface Weapon {
   n: string;
@@ -368,13 +369,15 @@ export function unitRings(u: UnitDef): Ring[] {
  */
 export function observer(
   u: UnitDef,
-  _hf: HeightField,
-  _p: [number, number],
+  hf: HeightField,
+  p: [number, number],
   garrison = true,
   alt?: number,
   garrisonEye?: number,
 ): { eye: number; inBuilding: boolean } | null {
-  const base = alt ?? eyeHeight(u);
+  const base = u.type === "Helicopter"
+    ? helicopterEye(alt ?? hf.helicopterAltitude(...p, "low"), u.h)
+    : alt ?? eyeHeight(u);
   if (base === null) return null;
   if (u.type === "Infantry" && garrison && garrisonEye !== undefined && garrisonEye > 0) {
     return { eye: Math.max(base, garrisonEye), inBuilding: true };
@@ -385,6 +388,6 @@ export function observer(
 /** 视野计算用的眼高（米）：直升机按悬停高度算，飞机不算 */
 export function eyeHeight(u: UnitDef): number | null {
   if (u.type === "Plane") return null;
-  if (u.type === "Helicopter") return 40;
+  if (u.type === "Helicopter") return helicopterEye(HELICOPTER_ALTITUDE.low, u.h);
   return Math.max(1.6, u.h || 2);
 }

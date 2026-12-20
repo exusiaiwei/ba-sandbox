@@ -1,6 +1,7 @@
 // 高程场：高度采样、射线拾取、真实断箭视野/穿林/烟幕/废墟通视计算。
 // 坐标单位米（引擎单位，界面显示距离 × 2），x 向东，y 向南（原点地图左上角）。
 import type { MapData } from "./maps";
+import { helicopterAltitude, helicopterEye, type HelicopterMode } from "./helicopter.ts";
 
 export const WATER = 1, FOREST = 2, BUILDING = 4;
 
@@ -52,11 +53,13 @@ export interface RubbleFootprint {
 export interface ViewshedOptions {
   rays?: number;
   targetH?: number;
+  /** 直升机的目标高度随落点处的林区和屋顶变化，优先于固定 targetH。 */
+  helicopter?: HelicopterMode;
   /** 观察者是否驻楼：无精确足迹时退回 30 m 球形豁免，有 ignoreFootprints 时按本栋建筑精确外廓豁免 */
   inBuilding?: boolean;
   /** 驻楼观察者所在建筑的精确足迹（含多体块/旋转朝向），优先替代固定 30 m 豁免以彻底消除大型/高层建筑自遮挡 */
   ignoreFootprints?: readonly RubbleFootprint[];
-  /** 对空目标时无视林地遮挡（仅地形/建筑/烟幕生效） */
+  /** 固定翼等豁免林地衰减的目标 */
   ignoreForest?: boolean;
   /** 外圈目标隐蔽倍率 M = stealth * cover / reveal（默认 1.0 = 开阔载具） */
   outerMul?: number;
@@ -266,6 +269,10 @@ export class HeightField {
     return this.data.landcover[iy * this.lcw + ix];
   }
 
+  helicopterAltitude(x: number, y: number, mode: HelicopterMode): number {
+    return helicopterAltitude(mode, this.cover(x, y) === FOREST, this.building(x, y));
+  }
+
   smokeAt(x: number, y: number): boolean {
     const sm = this.smokes;
     for (let i = 0; i < sm.length; i++) {
@@ -355,7 +362,7 @@ export class HeightField {
 
     const ringStep = Math.max(opts.ringStep ?? this.px * 2, scanR / 180);
     const rings = Math.max(1, Math.ceil(scanR / ringStep));
-    const subStep = Math.max(this.px, opts.sampleStep ?? this.px);
+    const subStep = Math.max(opts.helicopter ? 1 : this.px, opts.sampleStep ?? 0);
     const sub = Math.max(1, Math.round(ringStep / subStep));
     const ds = ringStep / sub;
     const vis = new Uint8Array(rays * (rings + 1));
@@ -374,20 +381,16 @@ export class HeightField {
     const w = this.w, h = this.h, invPx = 1 / px;
     const lcw = this.lcw, lch = this.lch, invLcPx = 1 / this.lcpx;
 
-    // 预分配每条射线的林地/烟幕分段缓存，避免循环内 GC
+    // 分别记录每个采样点的顶部斜率。斜穿树冠时，合并相近斜率会多算已越过的林段。
     const startForest = !ignoreForest && eye <= FOREST_HEIGHT && this.cover(...p) === FOREST ? 1 : 0;
-    const maxSegs = rings * sub * (hasSmokes ? 2 : 1) + 4;
-    const segSlope = new Float32Array(maxSegs);
-    const segKind = new Uint8Array(maxSegs); // 1 = 林地, 2 = 烟幕
-    const segLen = new Float32Array(maxSegs);
+    const forestSlopes = new Float64Array(ignoreForest ? 0 : rings * sub);
+    const smokeSlopes = new Float64Array(hasSmokes ? rings * sub : 0);
 
     for (let i = 0; i < rays; i++) {
       const a = (i / rays) * Math.PI * 2, dx = Math.cos(a), dy = Math.sin(a);
       let maxSlope = -Infinity;
-      let nSeg = 0;
-      let minSegSlope = Infinity;
-      let allForest = 0;
-      let allSmoke = 0;
+      let nForest = 0, nSmoke = 0;
+      let minTopSlope = Infinity, maxTopSlope = -Infinity;
       const base = i * (rings + 1);
       vis[base] = innerBudget > 0 ? 2 : 1;
 
@@ -411,17 +414,9 @@ export class HeightField {
           // 近环本身可能免衰减，仍需为更远的目标保留从起点到当前环的全部林段和烟段。
           if (hasSmokes && this.smokeAt(x, y)) {
             const cs = (g + SMOKE_HEIGHT - z0) / d;
-            if (cs < minSegSlope) minSegSlope = cs;
-            allSmoke += ds;
-            if (nSeg > 0 && segKind[nSeg - 1] === 2 && Math.abs(cs - segSlope[nSeg - 1]) < 0.015) {
-              segLen[nSeg - 1] += ds;
-              if (cs > segSlope[nSeg - 1]) segSlope[nSeg - 1] = cs;
-            } else {
-              segSlope[nSeg] = cs;
-              segKind[nSeg] = 2;
-              segLen[nSeg] = ds;
-              nSeg++;
-            }
+            smokeSlopes[nSmoke++] = cs;
+            if (cs < minTopSlope) minTopSlope = cs;
+            if (cs > maxTopSlope) maxTopSlope = cs;
           }
           if (!ignoreForest) {
             let lix = (x * invLcPx) | 0, liy = (y * invLcPx) | 0;
@@ -429,45 +424,33 @@ export class HeightField {
             if (liy < 0) liy = 0; else if (liy >= lch) liy = lch - 1;
             if (LC[liy * lcw + lix] === FOREST) {
               const cs = (g + FOREST_HEIGHT - z0) / d;
-              if (cs < minSegSlope) minSegSlope = cs;
-              allForest += ds;
-              if (nSeg > 0 && segKind[nSeg - 1] === 1 && Math.abs(cs - segSlope[nSeg - 1]) < 0.015) {
-                segLen[nSeg - 1] += ds;
-                if (cs > segSlope[nSeg - 1]) segSlope[nSeg - 1] = cs;
-              } else {
-                segSlope[nSeg] = cs;
-                segKind[nSeg] = 1;
-                segLen[nSeg] = ds;
-                nSeg++;
-              }
+              forestSlopes[nForest++] = cs;
+              if (cs < minTopSlope) minTopSlope = cs;
+              if (cs > maxTopSlope) maxTopSlope = cs;
             }
           }
 
           if (s === sub) {
-            const dz = g + targetH - z0;
+            const target = opts.helicopter ? helicopterEye(this.helicopterAltitude(x, y, opts.helicopter)) : targetH;
+            const dz = g + target - z0;
             const st = dz / d;
             if (st >= maxSlope) {
               const distance = Math.sqrt(d * d + dz * dz);
-              let fM = 0, sM = 0;
-              if (nSeg > 0 && distance > MIN_DETECT_DIST) {
-                if (st <= minSegSlope) {
-                  // 常见情况：射线低于沿途所有林冠/烟顶，直接 O(1) 取累计值
-                  fM = allForest;
-                  sM = allSmoke;
+              let forest = 0, smoke = 0;
+              if (distance > MIN_DETECT_DIST && st <= maxTopSlope) {
+                if (st <= minTopSlope) {
+                  forest = nForest;
+                  smoke = nSmoke;
                 } else {
-                  // 高处俯视（楼顶/山顶/直升机）：只计入射线确实穿过的林冠/烟幕
-                  for (let m = 0; m < nSeg; m++) {
-                    if (st <= segSlope[m]) {
-                      if (segKind[m] === 1) fM += segLen[m];
-                      else sM += segLen[m];
-                    }
-                  }
+                  // 只计入视线确实穿过的林冠和烟幕。
+                  for (let m = 0; m < nForest; m++) if (st <= forestSlopes[m]) forest++;
+                  for (let m = 0; m < nSmoke; m++) if (st <= smokeSlopes[m]) smoke++;
                 }
               }
               // 环形网格按地面距离采样，将累计长度折回该目标的三维射线。
-              const scale = distance / d;
-              const forestSteps = startForest + Math.min(Math.floor(distance), Math.round(fM * scale));
-              const opacityDist = sightCost(distance, forestSteps, sM * scale);
+              const step3D = ds * distance / d;
+              const forestSteps = startForest + Math.min(Math.floor(distance), Math.round(forest * step3D));
+              const opacityDist = sightCost(distance, forestSteps, smoke * step3D);
               if (innerBudget > 0 && opacityDist <= innerBudget) seen = 2;
               else if (opacityDist <= outerBudget) seen = 1;
             }

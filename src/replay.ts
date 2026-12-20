@@ -1,6 +1,7 @@
 // 《断箭》1.3+ .replay.zip 二进制流解析器、时间轴采样与战报统计。
 // 协议由 GameAssembly.dll / GalaxyCoreCommon + fight_*.replay.zip 实测验证。
 import { FOREST, MIN_DETECT_DIST, type HeightField, type RubbleFootprint } from "./heightfield";
+import { helicopterEye } from "./helicopter";
 import type { Cap, MapEntry } from "./maps";
 import type { Scenery } from "./scenery";
 import { CAT_ORDER, optionIdsToMods, replaySmokeAmmo, resolveUnit, SPEC_SHORT, unitDef, type UnitDef } from "./units";
@@ -1789,10 +1790,12 @@ export function computeTeamSpotted(
     const vl = def.vision[1] || 0;
     const vh = def.vision[2] || 0;
     if (vg <= 0 && vl <= 0 && vh <= 0) continue;
-    let eye = def.type === "Helicopter" ? 40 : Math.max(1.8, def.h || 2);
+    let eye = Math.max(1.8, def.h || 2);
     let footprints: readonly RubbleFootprint[] | undefined;
     const alt = Math.max(0, u.elev - hf.ground(u.x, u.y));
-    if (def.type === "Plane" || def.type === "Helicopter") {
+    if (def.type === "Helicopter") {
+      eye = helicopterEye(alt, def.h);
+    } else if (def.type === "Plane") {
       eye = Math.max(eye, alt);
     } else if (u.inBuilding) {
       const b = scenery.garrisonAt(u.x, u.y);
@@ -1815,7 +1818,7 @@ export function computeTeamSpotted(
     const isHeli = def?.type === "Helicopter";
     const isAir = isPlane || isHeli;
     const alt = Math.max(0, e.elev - hf.ground(e.x, e.y));
-    let eyeE = isHeli ? Math.max(35, alt) : isPlane ? Math.max(60, alt) : Math.max(1.8, def?.h ?? 2);
+    let eyeE = isHeli ? helicopterEye(alt, def.h) : isPlane ? Math.max(60, alt) : Math.max(1.8, def?.h ?? 2);
     let eFootprints: readonly RubbleFootprint[] | undefined;
     if (!isAir && e.inBuilding) {
       const b = scenery.garrisonAt(e.x, e.y);
@@ -1830,7 +1833,7 @@ export function computeTeamSpotted(
     const mult = Math.max(1 / 1.5, (baseStealth * cover) / reveal);
 
     for (const f of observers) {
-      const optics = isPlane ? (alt > 65 ? f.vHigh || f.vLow : f.vLow || f.vHigh) : isHeli ? f.vLow || f.vGround : f.vGround;
+      const optics = isPlane ? (alt > 65 ? f.vHigh || f.vLow : f.vLow || f.vHigh) : isHeli ? f.vLow : f.vGround;
       if (optics <= 0) continue;
       const dist = Math.hypot(e.x - f.x, e.y - f.y);
       const maxR = Math.max(MIN_DETECT_DIST, optics / mult);
@@ -1840,7 +1843,7 @@ export function computeTeamSpotted(
         clearB: e.inBuilding ? 30 : 8,
         ignoreA: f.footprints,
         ignoreB: eFootprints,
-        ignoreForest: isAir,
+        ignoreForest: isPlane,
       });
       if (los.visible && los.requiredOptics <= maxR) {
         spottedUnits.add(e.track.netId);
