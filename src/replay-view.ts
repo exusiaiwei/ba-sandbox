@@ -1,7 +1,7 @@
 // 回放播放器视图层：60fps 3D 单位/弹道/烟幕/补给渲染、同队玩家分色、对象池军标、房间同步回放与战报/击杀/出勤抽屉。
 import * as THREE from "three";
 import type * as Y from "yjs";
-import { MIN_DETECT_DIST, SMOKE_HEIGHT, type RubbleFootprint, type SmokePuff } from "./heightfield";
+import { SMOKE_HEIGHT, type RubbleFootprint, type SmokePuff } from "./heightfield";
 import { activityBins } from "./replay-activity";
 import { downloadReplay } from "./replay-sync";
 import { ReplayColors, teamColor, type Team } from "./replay-colors";
@@ -488,12 +488,7 @@ export class ReplayPlayer {
       });
       const cx = u.x * sx;
       const cy = u.y * sy;
-      const baseR = Math.max(MIN_DETECT_DIST, vs.ringStep);
-      oCtx.moveTo(cx + baseR * sx, cy);
-      oCtx.ellipse(cx, cy, baseR * sx, baseR * sy, 0, 0, Math.PI * 2);
-      iCtx.moveTo(cx + baseR * sx, cy);
-      iCtx.ellipse(cx, cy, baseR * sx, baseR * sy, 0, 0, Math.PI * 2);
-
+      // 首个可见扇区可从圆心开始，不能用实心圆覆盖近距离的建筑和地形遮挡。
       const rings = vs.rings;
       const stride = rings + 1;
       const step = vs.ringStep;

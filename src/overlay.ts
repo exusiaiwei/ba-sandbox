@@ -858,10 +858,12 @@ export class Overlay {
     } else if (los.forestMeters > 0.5) {
       const cls = los.shootableWhenSpotted ? "ok" : "warn";
       lines.push(`<span class="${cls}">物理通视 · 穿林 ${formatDist(los.forestMeters)}</span>`);
-      lines.push(`穿林衰减 ${formatDist(los.forestExtraCost)} · 看穿需视野 ≥ ${formatDist(los.requiredOptics)}`);
-      lines.push(los.shootableWhenSpotted
+      // 门槛按界面米向上取整，避免公里显示舍入后给出偏低的最低视野。
+      lines.push(`穿林衰减 ${formatDist(los.forestExtraCost)} · 看穿需视野 ≥ ${Math.ceil(los.requiredOptics * UI_SCALE)} m`);
+      if (los.smokeMeters > 0.5) lines.push(`<span class="warn">穿过烟幕，不能借视野射击</span>`);
+      else lines.push(los.shootableWhenSpotted
         ? `<span class="ok">队友点亮可隔林射击（≤ 90 m 林线）</span>`
-        : `<span class="warn">超 90 m 林线：仅自身看见才可射（不可借视野）</span>`);
+        : `<span class="warn">林厚超过 90 m，需自行发现目标才能射击</span>`);
     } else {
       lines.push(`<span class="ok">完全通视</span>`);
     }

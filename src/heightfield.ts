@@ -92,7 +92,7 @@ export interface LosResult {
   /** 第一个遮挡点离起点的距离（引擎 m） */
   blockedAt: number | null;
   blockedBy: "地形" | "建筑" | "烟幕" | null;
-  /** 视线低于林冠 15 m 穿过林地的累计厚度（引擎 m） */
+  /** 视线在 15 m 林冠内的累计采样步数（每步 1 引擎 m，含起点） */
   forestMeters: number;
   /** 穿林产生的额外视野消耗（引擎 m，不含林地本身的物理距离） */
   forestExtraCost: number;
@@ -110,7 +110,15 @@ export function forestTotalCost(m: number): number {
   return 21 + 0.375 * ((m + 0.5) * (m + 0.5) - 21.5 * 21.5) - 15 * (m - 21);
 }
 
-/** 精确等价于 FilterCore 逐 1 m 累加 sum_{n=1..m} (1 + 3n) */
+/** 近距豁免由起终点三维距离一次判定。远处目标从观察点第 0 步算到 floor(距离)。 */
+function sightCost(distance: number, forestSteps: number, smokeMeters: number): number {
+  if (distance <= MIN_DETECT_DIST) return distance;
+  return Math.floor(distance) + 1
+    + (forestTotalCost(forestSteps) - forestSteps)
+    + (smokeTotalCost(smokeMeters) - smokeMeters);
+}
+
+/** 烟幕的累计视野成本，按每米 1 + 3n 估算。 */
 export function smokeTotalCost(m: number): number {
   if (m <= 0) return 0;
   return m + 1.5 * m * (m + 1);
@@ -367,7 +375,8 @@ export class HeightField {
     const lcw = this.lcw, lch = this.lch, invLcPx = 1 / this.lcpx;
 
     // 预分配每条射线的林地/烟幕分段缓存，避免循环内 GC
-    const maxSegs = rings * sub + 4;
+    const startForest = !ignoreForest && eye <= FOREST_HEIGHT && this.cover(...p) === FOREST ? 1 : 0;
+    const maxSegs = rings * sub * (hasSmokes ? 2 : 1) + 4;
     const segSlope = new Float32Array(maxSegs);
     const segKind = new Uint8Array(maxSegs); // 1 = 林地, 2 = 烟幕
     const segLen = new Float32Array(maxSegs);
@@ -399,11 +408,48 @@ export class HeightField {
           const g = (H[gi] * (1 - ax) + H[gi + 1] * ax) * (1 - ay)
             + (H[gi + w] * (1 - ax) + H[gi + w + 1] * ax) * ay;
 
+          // 近环本身可能免衰减，仍需为更远的目标保留从起点到当前环的全部林段和烟段。
+          if (hasSmokes && this.smokeAt(x, y)) {
+            const cs = (g + SMOKE_HEIGHT - z0) / d;
+            if (cs < minSegSlope) minSegSlope = cs;
+            allSmoke += ds;
+            if (nSeg > 0 && segKind[nSeg - 1] === 2 && Math.abs(cs - segSlope[nSeg - 1]) < 0.015) {
+              segLen[nSeg - 1] += ds;
+              if (cs > segSlope[nSeg - 1]) segSlope[nSeg - 1] = cs;
+            } else {
+              segSlope[nSeg] = cs;
+              segKind[nSeg] = 2;
+              segLen[nSeg] = ds;
+              nSeg++;
+            }
+          }
+          if (!ignoreForest) {
+            let lix = (x * invLcPx) | 0, liy = (y * invLcPx) | 0;
+            if (lix < 0) lix = 0; else if (lix >= lcw) lix = lcw - 1;
+            if (liy < 0) liy = 0; else if (liy >= lch) liy = lch - 1;
+            if (LC[liy * lcw + lix] === FOREST) {
+              const cs = (g + FOREST_HEIGHT - z0) / d;
+              if (cs < minSegSlope) minSegSlope = cs;
+              allForest += ds;
+              if (nSeg > 0 && segKind[nSeg - 1] === 1 && Math.abs(cs - segSlope[nSeg - 1]) < 0.015) {
+                segLen[nSeg - 1] += ds;
+                if (cs > segSlope[nSeg - 1]) segSlope[nSeg - 1] = cs;
+              } else {
+                segSlope[nSeg] = cs;
+                segKind[nSeg] = 1;
+                segLen[nSeg] = ds;
+                nSeg++;
+              }
+            }
+          }
+
           if (s === sub) {
-            const st = (g + targetH - z0) / d;
+            const dz = g + targetH - z0;
+            const st = dz / d;
             if (st >= maxSlope) {
+              const distance = Math.sqrt(d * d + dz * dz);
               let fM = 0, sM = 0;
-              if (nSeg > 0) {
+              if (nSeg > 0 && distance > MIN_DETECT_DIST) {
                 if (st <= minSegSlope) {
                   // 常见情况：射线低于沿途所有林冠/烟顶，直接 O(1) 取累计值
                   fM = allForest;
@@ -418,9 +464,10 @@ export class HeightField {
                   }
                 }
               }
-              const opacityDist = d
-                + (fM > 21 ? forestTotalCost(fM) - fM : 0)
-                + (sM > 0 ? smokeTotalCost(sM) - sM : 0);
+              // 环形网格按地面距离采样，将累计长度折回该目标的三维射线。
+              const scale = distance / d;
+              const forestSteps = startForest + Math.min(Math.floor(distance), Math.round(fM * scale));
+              const opacityDist = sightCost(distance, forestSteps, sM * scale);
               if (innerBudget > 0 && opacityDist <= innerBudget) seen = 2;
               else if (opacityDist <= outerBudget) seen = 1;
             }
@@ -451,42 +498,6 @@ export class HeightField {
               }
             }
           }
-
-          // 记录林地与烟幕阻光段（45 引擎米极近距离内不叠加额外衰减）
-          if (d > MIN_DETECT_DIST) {
-            if (hasSmokes && this.smokeAt(x, y)) {
-              const cs = (g + SMOKE_HEIGHT - z0) / d;
-              if (cs < minSegSlope) minSegSlope = cs;
-              allSmoke += ds;
-              if (nSeg > 0 && segKind[nSeg - 1] === 2 && Math.abs(cs - segSlope[nSeg - 1]) < 0.015) {
-                segLen[nSeg - 1] += ds;
-                if (cs > segSlope[nSeg - 1]) segSlope[nSeg - 1] = cs;
-              } else {
-                segSlope[nSeg] = cs;
-                segKind[nSeg] = 2;
-                segLen[nSeg] = ds;
-                nSeg++;
-              }
-            } else if (!ignoreForest) {
-              let lix = (x * invLcPx) | 0, liy = (y * invLcPx) | 0;
-              if (lix < 0) lix = 0; else if (lix >= lcw) lix = lcw - 1;
-              if (liy < 0) liy = 0; else if (liy >= lch) liy = lch - 1;
-              if (LC[liy * lcw + lix] === FOREST) {
-                const cs = (g + FOREST_HEIGHT - z0) / d;
-                if (cs < minSegSlope) minSegSlope = cs;
-                allForest += ds;
-                if (nSeg > 0 && segKind[nSeg - 1] === 1 && Math.abs(cs - segSlope[nSeg - 1]) < 0.015) {
-                  segLen[nSeg - 1] += ds;
-                  if (cs > segSlope[nSeg - 1]) segSlope[nSeg - 1] = cs;
-                } else {
-                  segSlope[nSeg] = cs;
-                  segKind[nSeg] = 1;
-                  segLen[nSeg] = ds;
-                  nSeg++;
-                }
-              }
-            }
-          }
         }
         vis[base + k] = seen;
       }
@@ -501,13 +512,14 @@ export class HeightField {
   lineOfSight(a: [number, number], b: [number, number], eyeA = 2, eyeB = 2, opts: LosOptions = {}): LosResult {
     const dx = b[0] - a[0], dy = b[1] - a[1];
     const dist = Math.hypot(dx, dy);
-    if (dist < 1e-3) {
+    const za = this.ground(a[0], a[1]) + eyeA, zb = this.ground(b[0], b[1]) + eyeB;
+    const distance = Math.sqrt(dx * dx + dy * dy + (zb - za) ** 2);
+    if (distance < 1e-3) {
       return {
         physicalVisible: true, visible: true, blockedAt: null, blockedBy: null,
         forestMeters: 0, forestExtraCost: 0, smokeMeters: 0, requiredOptics: 0, shootableWhenSpotted: true,
       };
     }
-    const za = this.ground(a[0], a[1]) + eyeA, zb = this.ground(b[0], b[1]) + eyeB;
     const ignoreA = opts.ignoreA && opts.ignoreA.length > 0 ? opts.ignoreA : null;
     const ignoreB = opts.ignoreB && opts.ignoreB.length > 0 ? opts.ignoreB : null;
     const clearA = ignoreA ? OPEN_CLEARANCE : (opts.clearA ?? OPEN_CLEARANCE);
@@ -521,24 +533,21 @@ export class HeightField {
     const ignoreForest = opts.ignoreForest ?? false;
     const hasSmokes = this.smokes.length > 0;
 
+    // 地形和建筑按相同的水平分段双向采样，保留原有的边缘容差和地图遮挡位置。
     const n = Math.max(2, Math.ceil(dist));
     const ds = dist / n;
-    let forestMeters = 0;
-    let forestCostMeters = 0;
     let smokeMeters = 0;
-    let smokeCostMeters = 0;
     let firstSmokeAt: number | null = null;
-
+    let blockedAt: number | null = null;
+    let blockedBy: LosResult["blockedBy"] = null;
     for (let k = 1; k < n; k++) {
       const t = k / n, x = a[0] + dx * t, y = a[1] + dy * t, s = dist * t;
       const ray = za + (zb - za) * t;
       const g = this.ground(x, y);
       if (s > 6 && dist - s > 6 && g - TERRAIN_OCCLUSION_THRESH > ray) {
-        return {
-          physicalVisible: false, visible: false, blockedAt: s, blockedBy: "地形",
-          forestMeters, forestExtraCost: forestTotalCost(forestCostMeters) - forestCostMeters,
-          smokeMeters, requiredOptics: Infinity, shootableWhenSpotted: false,
-        };
+        blockedAt = s;
+        blockedBy = "地形";
+        break;
       }
       if (s >= clearA && dist - s >= clearB) {
         const bix = Math.min(Math.max((x / px) | 0, 0), this.w - 1);
@@ -556,34 +565,46 @@ export class HeightField {
             }
           }
           if (!skip) {
-            return {
-              physicalVisible: false, visible: false, blockedAt: s, blockedBy: "建筑",
-              forestMeters, forestExtraCost: forestTotalCost(forestCostMeters) - forestCostMeters,
-              smokeMeters, requiredOptics: Infinity, shootableWhenSpotted: false,
-            };
+            blockedAt = s;
+            blockedBy = "建筑";
+            break;
           }
         }
       }
       if (hasSmokes && this.smokeAt(x, y) && g + SMOKE_HEIGHT > ray) {
         smokeMeters += ds;
-        if (s > MIN_DETECT_DIST) smokeCostMeters += ds;
         if (firstSmokeAt === null && smokeMeters > 0.5) firstSmokeAt = s;
-      } else if (!ignoreForest && this.cover(x, y) === FOREST && g + FOREST_HEIGHT > ray) {
-        forestMeters += ds;
-        if (s > MIN_DETECT_DIST) forestCostMeters += ds;
       }
     }
 
-    const forestExtraCost = Math.max(0, forestTotalCost(forestCostMeters) - forestCostMeters);
-    const smokeExtraCost = Math.max(0, smokeTotalCost(smokeCostMeters) - smokeCostMeters);
-    const requiredOptics = dist + forestExtraCost + smokeExtraCost;
-    const smokeBlocked = smokeMeters > 0.5 && dist > MIN_DETECT_DIST;
-    const shootableWhenSpotted = smokeMeters <= 0.5 && forestMeters <= MAX_SHOOTABLE_FOREST;
+    // FilterCore 从观察点沿三维单位向量逐米采样。分开的林段连续计数，
+    // 起点附近的林段也可能让远处目标超出观瞄预算。
+    let forestMeters = 0;
+    if (!ignoreForest) {
+      const steps = Math.floor(blockedAt === null ? distance : distance * blockedAt / dist);
+      const ux = dx / distance, uy = dy / distance, uz = (zb - za) / distance;
+      for (let k = 0; k <= steps; k++) {
+        const x = a[0] + ux * k, y = a[1] + uy * k;
+        if (this.cover(x, y) === FOREST && za + uz * k <= this.ground(x, y) + FOREST_HEIGHT) {
+          forestMeters++;
+        }
+      }
+    }
+
+    const near = distance <= MIN_DETECT_DIST;
+    const forestExtraCost = near ? 0 : forestTotalCost(forestMeters) - forestMeters;
+    const physicalVisible = blockedBy === null;
+    const requiredOptics = physicalVisible ? sightCost(distance, forestMeters, smokeMeters) : Infinity;
+    const shootableWhenSpotted = physicalVisible && smokeMeters <= 0.5 && forestMeters <= MAX_SHOOTABLE_FOREST;
+    if (physicalVisible && smokeMeters > 0.5 && !near) {
+      blockedBy = "烟幕";
+      blockedAt = firstSmokeAt;
+    }
     return {
-      physicalVisible: true,
-      visible: !smokeBlocked,
-      blockedAt: smokeBlocked ? firstSmokeAt : null,
-      blockedBy: smokeBlocked ? "烟幕" : null,
+      physicalVisible,
+      visible: blockedBy === null,
+      blockedAt,
+      blockedBy,
       forestMeters,
       forestExtraCost,
       smokeMeters,

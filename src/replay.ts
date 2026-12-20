@@ -1842,7 +1842,7 @@ export function computeTeamSpotted(
         ignoreB: eFootprints,
         ignoreForest: isAir,
       });
-      if (los.physicalVisible && (dist <= MIN_DETECT_DIST || (los.smokeMeters < 0.5 && los.requiredOptics * mult <= optics))) {
+      if (los.visible && los.requiredOptics <= maxR) {
         spottedUnits.add(e.track.netId);
         break;
       }
@@ -1856,13 +1856,14 @@ export function computeTeamSpotted(
     for (const f of observers) {
       if (f.vGround <= 0) continue;
       const dist = Math.hypot(s.x - f.x, s.y - f.y);
-      if (dist > Math.max(MIN_DETECT_DIST, f.vGround)) continue;
+      const maxR = Math.max(MIN_DETECT_DIST, f.vGround);
+      if (dist > maxR) continue;
       const los = hf.lineOfSight([f.x, f.y], [s.x, s.y], f.eye, 1.8, {
         clearA: f.inBuilding ? 30 : 8,
         clearB: 8,
         ignoreA: f.footprints,
       });
-      if (los.physicalVisible && (dist <= MIN_DETECT_DIST || (los.smokeMeters < 0.5 && los.requiredOptics <= f.vGround))) {
+      if (los.visible && los.requiredOptics <= maxR) {
         spottedSupplies.add(s.netId);
         break;
       }

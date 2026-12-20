@@ -337,7 +337,7 @@ export class UnitUI {
       </div>
       ${canView && this.opts.viewshed ? `<div class="vsrow"><span>视野目标</span><select data-opt="preset">${presetOpts}</select></div>` : ""}
       <div class="btns">${colors}<span class="grow"></span><button type="button" data-act="dup" title="复制（Ctrl+D）">${UI_ICONS.copy}复制</button><button type="button" data-act="del" class="danger" title="删除（Delete）">${UI_ICONS.trash}删除</button></div>
-      <div class="note">${esc(presetInfo.desc)}。林地前 42 m（界面）无额外衰减、之后二次递增；驻楼取游戏实测 ShootPosition/碰撞盒中点，高楼塌成残骸后观察点同步下降。</div>`;
+      <div class="note">${esc(presetInfo.desc)}。对地观察时，两点相距 90 m 以内免穿林衰减。更远时沿整条视线累计林厚，超过 42 m 后衰减递增。驻楼观察高度取自建筑数据，楼塌后随之降低。</div>`;
     card.querySelector<HTMLButtonElement>('[data-act="route"]')?.addEventListener("click", () => this.onRoute?.());
     card.querySelector<HTMLButtonElement>('[data-act="close"]')?.addEventListener("click", () => this.select(null));
     card.querySelector<HTMLButtonElement>('[data-act="resetMods"]')?.addEventListener("click", () => {
