@@ -81,3 +81,7 @@ npm start --prefix server
   <a href="#readme-top">回到顶部 ↑</a> ·
   <a href="https://basandbox.exusiaiwei.top/">打开沙盘 ↗</a>
 </p>
+
+## 许可
+
+沙盘的原创前端、服务端和计算工具采用 [MITNC-1.0](LICENSE)。地图、单位数据、模型和其他第三方素材不在这份许可范围内。素材来源和署名见 [CREDITS.md](CREDITS.md)。

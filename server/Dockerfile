@@ -2,7 +2,7 @@ FROM node:22-alpine
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
-COPY server.mjs ./
+COPY server.mjs LICENSE ./
 RUN mkdir -p /data && chown node:node /data
 ENV PORT=1234 DATA_DIR=/data NODE_ENV=production
 USER node

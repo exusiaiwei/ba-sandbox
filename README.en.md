@@ -85,3 +85,7 @@ The web interface, demo video, and full guides are in Chinese.
   <a href="#readme-top">Back to top ↑</a> ·
   <a href="https://basandbox.exusiaiwei.top/">Open Sandbox ↗</a>
 </p>
+
+## License
+
+The original client, server and calculation tools use [MITNC-1.0](LICENSE). Maps, unit data, models and other third-party assets are outside its scope. See [CREDITS.md](CREDITS.md) for asset credits.
