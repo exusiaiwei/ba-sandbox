@@ -13,7 +13,7 @@ export function activityBins(duration: number, kills: ReplayKill[], caps: Replay
   }));
   const bin = (t: number) => bins[Math.max(0, Math.min(count - 1, Math.floor(t / step)))];
   for (const k of kills) {
-    if (k.killerTeam !== k.victimTeam) bin(k.t).kills[k.killerTeam]++;
+    if (k.killerTeam !== null && k.killerTeam !== k.victimTeam) bin(k.t).kills[k.killerTeam]++;
   }
   for (const change of caps) bin(change.t).changes.push(change);
   return bins;

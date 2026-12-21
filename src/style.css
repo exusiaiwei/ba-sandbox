@@ -1562,7 +1562,7 @@ body.replay-mode #hintBtn { bottom: 19px; }
 .rp-meta b { color: var(--accent); }
 .rp-meta .sub { color: var(--muted); font-size: 10.5px; margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-/* 实时战损 K/D 占比势能卡 */
+/* 全局战况 */
 .rp-kd-card {
   background: var(--surface-2);
   border: 1px solid var(--line);
@@ -1610,30 +1610,34 @@ body.replay-mode #hintBtn { bottom: 19px; }
   background: var(--accent-soft);
   color: var(--accent);
 }
-.rp-kd-cols {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 8px;
-}
-.rp-kd-side {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-.rp-kd-side.b { text-align: right; }
-.ks-top {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 4px;
+.rp-totals {
+  color: var(--muted);
   font-size: 11px;
-  font-weight: 600;
+  line-height: 1.4;
+  text-align: center;
+  background: var(--surface);
+  padding: 4px;
+  border-radius: var(--r-sm);
 }
-.rp-pct { font-size: 16px; font-weight: 700; line-height: 1.1; }
-.ks-mid { font-size: 11.5px; color: var(--muted); }
-.ks-mid strong { color: var(--text); font-weight: 700; font-size: 12.5px; }
-.ks-sub { font-size: 10.5px; color: var(--muted); white-space: nowrap; }
+.rp-vs {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+  font-size: 11px;
+  white-space: nowrap;
+}
+.rp-vs th, .rp-vs td { padding: 3px 0; }
+.rp-vs tr > :first-child { text-align: left; }
+.rp-vs tr > :last-child { text-align: right; }
+.rp-vs tr > :nth-child(2) { width: 64px; text-align: center; color: var(--muted); font-weight: 500; }
+.rp-vs thead th { padding-top: 0; padding-bottom: 5px; }
+.rp-vs thead, .rp-vs tbody tr:nth-child(3) { border-bottom: 1px solid var(--line); }
+.rp-vs td b { font-size: 13px; font-weight: 650; color: var(--text); }
+.rp-vs td span { color: var(--muted); }
+.rp-vs tbody tr:first-child td { padding-top: 5px; }
+.rp-vs tbody tr:nth-child(3) td { padding-bottom: 5px; }
+.rp-vs tbody tr:nth-child(4) td { padding-top: 5px; }
+.rp-vs tbody tr:last-child td { font-weight: 700; padding-bottom: 0; }
 .rp-kd-track {
   position: relative;
   height: 8px;

@@ -59,7 +59,7 @@ export interface ReplayUnitTrack {
   maxHp: number;
   spawnMs: number;
   despawnMs: number;
-  /** 0 = 存活至终局, 1 = 撤离/退还, 2 = 阵亡 */
+  /** 0 = 存活至终局, 1 = 离场且未记战损（含退还）, 2 = 阵亡 */
   deathReason: number;
   killerNetId: number;
   /** 紧凑关键帧（沙盘坐标：x 向东, y = H - z 向南, elev = 世界高度, yaw = 沙盘绕 Y 朝向） */
@@ -131,9 +131,9 @@ export interface ReplayKill {
   t: number;
   killerNetId: number;
   victimNetId: number;
-  killerClientId: number;
+  killerClientId: number | null;
   victimClientId: number;
-  killerTeam: 0 | 1;
+  killerTeam: 0 | 1 | null;
   victimTeam: 0 | 1;
   victimCost: number;
   x: number;
@@ -434,6 +434,7 @@ interface RawModel {
     UnitInfos?: { UnitId: number; Cost: number; Options?: number[] }[];
     Units?: Record<string, { NetId: number; InfoIndex: number; ClientId: number }>;
     UnitDeaths?: { Time: number; KillerNetId: number; VictimNetId: number }[];
+    FightStatistic?: { Data?: Record<string, { UnitData?: Record<string, { WasRefunded?: boolean }> }> };
   };
 }
 
@@ -1151,8 +1152,8 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
     let despawnMs = finalDuration + 1000;
     let killMs = -1;
 
-    if (u.killerNetId > 0) {
-      // 真实被击毁（位于 Details.UnitDeaths）
+    if (deathByVictim.has(u.netId)) {
+      // UnitDeaths 记录损失。即使击毁者缺失，也不能把它算作返航。
       deathReason = 2;
       killMs = u.d4Ms >= 0
         ? Math.max(u.spawnMs, u.d4Ms - 30000)
@@ -1167,10 +1168,14 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
         despawnMs = killMs;
       }
     } else if (u.d4Ms >= 0) {
-      // 返回基地 / 撤出战场（不在 UnitDeaths 中）：绝不计入击杀或战损，并裁掉离场后 30–34 s 的边缘滞留
+      // 退还和少量其他移除都不计入战损。沿用清理延时估计离场时刻。
       deathReason = 1;
       const rtbExit = Math.max(u.d4Ms - 35000, Math.min(u.d4Ms - 30000, u.lastMoveT + 300));
       despawnMs = Math.max(u.spawnMs, rtbExit);
+    } else if (model.Details?.FightStatistic?.Data?.[u.clientId]?.UnitData?.[u.netId]?.WasRefunded) {
+      // 结算前来不及收到清理包。结算只确认已退还，不能用最后一次移动倒推离场时间。
+      deathReason = 1;
+      despawnMs = finalDuration;
     }
 
     const track: ReplayUnitTrack = {
@@ -1204,8 +1209,8 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
       y: pk.track.y[pk.track.y.length - 1] ?? 0,
     };
     const kTrack = unitByNetId.get(pk.u.killerNetId);
-    const killerClientId = kTrack?.clientId ?? 0;
-    const killerTeam: 0 | 1 = kTrack ? kTrack.team : pk.u.team === 0 ? 1 : 0;
+    const killerClientId = kTrack?.clientId ?? null;
+    const killerTeam = kTrack?.team ?? null;
     const victimCost = pk.track.cost;
     kills.push({
       t: pk.killMs,
@@ -1224,7 +1229,7 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
       vPl.losses++;
       vPl.lossPts += victimCost;
     }
-    const kPl = players.get(killerClientId);
+    const kPl = kTrack && kTrack.team !== pk.track.team ? players.get(kTrack.clientId) : undefined;
     if (kPl) {
       kPl.kills++;
       kPl.killPts += victimCost;
@@ -1430,6 +1435,7 @@ function upperBound(arr: Uint32Array, val: number): number {
 
 export function sampleUnitAt(track: ReplayUnitTrack, tMs: number): { x: number; y: number; elev: number; yaw: number; inBuilding: boolean; inTransport: boolean } | null {
   if (tMs < track.spawnMs || tMs > track.despawnMs || track.t.length === 0) return null;
+  if (track.deathReason === 1 && tMs === track.despawnMs) return null;
   const idx = upperBound(track.t, tMs);
   let x: number, y: number, elev: number, yaw: number;
   if (idx <= 0) {
@@ -1586,8 +1592,8 @@ export function sampleReplayFrame(replay: ParsedReplay, tMs: number): ReplayFram
 export function samplePlayerEcon(replay: ParsedReplay, clientId: number, tMs: number): { pts: number; inc: number } | null {
   const e = replay.econ.get(clientId);
   if (!e || e.t.length === 0) return null;
-  const idx = upperBound(e.t, tMs);
-  const i = Math.max(0, Math.min(e.t.length - 1, idx - 1));
+  const i = upperBound(e.t, tMs) - 1;
+  if (i < 0) return null;
   return { pts: e.pts[i], inc: e.inc[i] };
 }
 
@@ -1597,53 +1603,63 @@ export interface LivePlayerKD {
   killPts: number;
   lossPts: number;
   spawned: number;
+  exited: number;
+  alive: number;
+  alivePts: number;
 }
 
 export interface LiveKDSummary {
-  alphaKillPts: number;
-  bravoKillPts: number;
-  alphaKills: number;
-  bravoKills: number;
+  byTeam: [LivePlayerKD, LivePlayerKD];
   byPlayer: Map<number, LivePlayerKD>;
 }
 
-/** 计算截至 tMs 的双方实时点数战损比（K/D 占比），用于衡量各阶段优势 */
+function emptyKD(): LivePlayerKD {
+  return { kills: 0, losses: 0, killPts: 0, lossPts: 0, spawned: 0, exited: 0, alive: 0, alivePts: 0 };
+}
+
+/** 在场按出动实例计，含搭载中的单位。击落立即扣除，坠机动画可继续播放。 */
+function onField(u: ReplayUnitTrack, tMs: number, dead: ReadonlySet<number>): boolean {
+  return u.spawnMs <= tMs && tMs < u.despawnMs && !dead.has(u.netId);
+}
+
+/** 战报按同一个截止时刻重算，倒拖时间轴也能恢复当时的兵力。 */
 export function computeLiveKD(replay: ParsedReplay, tMs: number): LiveKDSummary {
   const byPlayer = new Map<number, LivePlayerKD>();
-  for (const p of replay.players.values()) {
-    byPlayer.set(p.id, { kills: 0, losses: 0, killPts: 0, lossPts: 0, spawned: 0 });
-  }
-  for (const u of replay.units) {
-    if (u.spawnMs <= tMs) {
-      const row = byPlayer.get(u.clientId);
-      if (row) row.spawned++;
-    }
-  }
-  let alphaKillPts = 0;
-  let bravoKillPts = 0;
-  let alphaKills = 0;
-  let bravoKills = 0;
+  for (const id of replay.players.keys()) byPlayer.set(id, emptyKD());
+  const byTeam: LiveKDSummary["byTeam"] = [emptyKD(), emptyKD()];
+  const dead = new Set<number>();
   for (const k of replay.kills) {
     if (k.t > tMs) break;
-    if (k.killerTeam === 0 && k.victimTeam === 1) {
-      alphaKillPts += k.victimCost;
-      alphaKills++;
-    } else if (k.killerTeam === 1 && k.victimTeam === 0) {
-      bravoKillPts += k.victimCost;
-      bravoKills++;
+    if (dead.has(k.victimNetId)) continue;
+    dead.add(k.victimNetId);
+    for (const row of [byTeam[k.victimTeam], byPlayer.get(k.victimClientId)]) {
+      if (!row) continue;
+      row.losses++;
+      row.lossPts += k.victimCost;
     }
-    const kp = byPlayer.get(k.killerClientId);
-    if (kp && k.killerTeam !== k.victimTeam) {
-      kp.kills++;
-      kp.killPts += k.victimCost;
-    }
-    const vp = byPlayer.get(k.victimClientId);
-    if (vp) {
-      vp.losses++;
-      vp.lossPts += k.victimCost;
+    if (k.killerTeam === null || k.killerTeam === k.victimTeam) continue;
+    const killer = k.killerClientId === null ? undefined : byPlayer.get(k.killerClientId);
+    for (const row of [byTeam[k.killerTeam], killer]) {
+      if (!row) continue;
+      row.kills++;
+      row.killPts += k.victimCost;
     }
   }
-  return { alphaKillPts, bravoKillPts, alphaKills, bravoKills, byPlayer };
+  for (const u of replay.units) {
+    if (u.spawnMs > tMs) continue;
+    const active = onField(u, tMs, dead);
+    for (const row of [byTeam[u.team], byPlayer.get(u.clientId)]) {
+      if (!row) continue;
+      row.spawned++;
+      if (active) {
+        row.alive++;
+        row.alivePts += u.cost;
+      } else if (u.deathReason === 1 && !dead.has(u.netId)) {
+        row.exited++;
+      }
+    }
+  }
+  return { byTeam, byPlayer };
 }
 
 // ---------- 出勤统计（按兵种与具体改装单位汇总） ----------
@@ -1675,7 +1691,6 @@ export interface SortieSummary {
 export function computeSorties(
   replay: ParsedReplay,
   scopeMs: number,
-  liveTMs: number,
   opts: { cat?: "all" | UnitDef["cat"]; playerId?: number | null; team?: "all" | 0 | 1 } = {},
 ): SortieSummary {
   const byCat = {} as Record<UnitDef["cat"], { alpha: number; bravo: number }>;
@@ -1689,8 +1704,9 @@ export function computeSorties(
   const deadByNet = new Set<number>();
   for (const k of replay.kills) {
     if (k.t > scopeMs) break;
+    if (deadByNet.has(k.victimNetId)) continue;
     deadByNet.add(k.victimNetId);
-    if (k.killerNetId > 0 && k.killerTeam !== k.victimTeam) {
+    if (k.killerTeam !== null && k.killerTeam !== k.victimTeam) {
       kCountByNet.set(k.killerNetId, (kCountByNet.get(k.killerNetId) ?? 0) + 1);
       kPtsByNet.set(k.killerNetId, (kPtsByNet.get(k.killerNetId) ?? 0) + k.victimCost);
     }
@@ -1739,7 +1755,7 @@ export function computeSorties(
       map.set(key, row);
     }
     row.count++;
-    if (tr.spawnMs <= liveTMs && liveTMs <= tr.despawnMs) row.alive++;
+    if (onField(tr, scopeMs, deadByNet)) row.alive++;
     row.kills += kCountByNet.get(tr.netId) ?? 0;
     row.killPts += kPtsByNet.get(tr.netId) ?? 0;
     if (deadByNet.has(tr.netId)) {

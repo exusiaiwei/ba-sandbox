@@ -935,7 +935,9 @@ export class ReplayPlayer {
     document.body.classList.add("replay-mode");
 
     const scrub = $<HTMLInputElement>("rpScrub");
-    scrub.max = String(Math.max(1000, parsed.header.durationMs));
+    // 末档必须能到达结算帧，即使时长不是滑块步长的整数倍。seek 会截到实际时长。
+    const step = Number(scrub.step);
+    scrub.max = String(Math.ceil(parsed.header.durationMs / step) * step);
     scrub.value = String(this.tMs);
     $("rpDur").textContent = fmtTime(parsed.header.durationMs);
     this.renderPhaseTicks();
@@ -1215,7 +1217,7 @@ export class ReplayPlayer {
       }
       this.frame = sampleReplayFrame(this.replay, this.tMs);
       this.sync3D();
-      this.syncTimelineUI(now - this.lastUiSync > 120);
+      this.syncTimelineUI(!this.playing || now - this.lastUiSync > 120, !this.playing);
       if (now - this.lastUiSync > 120) this.lastUiSync = now;
       // 播放期间实时追踪选中单位：视角跟随 + 节流刷新射程圈/视野/信息卡
       if (this.selectedNetId !== null) {
@@ -1664,7 +1666,7 @@ export class ReplayPlayer {
     const lifeTxt = track.deathReason === 2
       ? `阵亡 @ ${fmtTime(track.despawnMs)}`
       : track.deathReason === 1
-        ? `撤离/退还 @ ${fmtTime(track.despawnMs)}`
+        ? track.despawnMs === this.replay.header.durationMs ? "终场已退还" : `离场约 ${fmtTime(track.despawnMs)}`
         : "存活至终局";
     const modSum = unitModSummary(baseDef, track.mods);
     const modsHtml = modSum.length
@@ -1780,7 +1782,8 @@ export class ReplayPlayer {
     if (!full || !this.frame) return;
     $("rpTime").textContent = fmtTime(this.tMs);
     if (!skipScrubInput && !this.scrubbing) {
-      $<HTMLInputElement>("rpScrub").value = String(Math.round(this.tMs));
+      const scrub = $<HTMLInputElement>("rpScrub");
+      scrub.value = this.tMs === this.replay?.header.durationMs ? scrub.max : String(Math.round(this.tMs));
     }
     const vp = this.frame.vp;
     const pt = this.frame.phaseTick;
@@ -1805,32 +1808,28 @@ export class ReplayPlayer {
     this.lastKdSync = now;
     const r = this.replay;
     const isLive = this.kdScope === "live";
-    const queryT = isLive ? this.tMs : r.header.durationMs + 1000;
+    const queryT = isLive ? this.tMs : r.header.durationMs;
     const kd = computeLiveKD(r, queryT);
-    const tot = kd.alphaKillPts + kd.bravoKillPts;
-    const aPct = tot > 0 ? Math.round((kd.alphaKillPts / tot) * 100) : 50;
-    const bPct = 100 - aPct;
-    const aKd = fmtKdRatio(kd.alphaKillPts, kd.bravoKillPts);
-    const bKd = fmtKdRatio(kd.bravoKillPts, kd.alphaKillPts);
-
-    const metaEl = document.getElementById("rpKdMeta");
-    if (metaEl) metaEl.textContent = isLive ? `${phaseLabel(this.tMs)} · 截至 ${fmtTime(this.tMs)}` : `全场总计 · ${fmtTime(r.header.durationMs)}`;
-    const aPctEl = document.getElementById("rpKdAPct");
-    const bPctEl = document.getElementById("rpKdBPct");
-    if (aPctEl) aPctEl.textContent = tot > 0 ? `${aPct}%` : "50%";
-    if (bPctEl) bPctEl.textContent = tot > 0 ? `${bPct}%` : "50%";
-    const trackEl = document.getElementById("rpKdTrack");
-    if (trackEl) trackEl.classList.toggle("empty", tot === 0);
-    const barA = document.getElementById("rpKdBarA");
-    if (barA) barA.style.width = `${aPct}%`;
-    const aRatEl = document.getElementById("rpKdARat");
-    const bRatEl = document.getElementById("rpKdBRat");
-    if (aRatEl) aRatEl.textContent = aKd.short;
-    if (bRatEl) bRatEl.textContent = bKd.short;
-    const aPtsEl = document.getElementById("rpKdAPts");
-    const bPtsEl = document.getElementById("rpKdBPts");
-    if (aPtsEl) aPtsEl.textContent = `${fmtPts(kd.alphaKillPts)}点 · ${kd.alphaKills}杀`;
-    if (bPtsEl) bPtsEl.textContent = `${fmtPts(kd.bravoKillPts)}点 · ${kd.bravoKills}杀`;
+    const [a, b] = kd.byTeam;
+    const total = a.killPts + b.killPts;
+    const alpha = total ? Math.round(a.killPts / total * 100) : 50;
+    $("rpKdMeta").textContent = isLive ? `${phaseLabel(queryT)} · ${fmtTime(queryT)}` : `终场 · ${fmtTime(queryT)}`;
+    $("rpTotals").textContent = `双方合计　出动 ${a.spawned + b.spawned} · 在场 ${a.alive + b.alive} · 击毁 ${a.kills + b.kills}`;
+    $("rpKdTrack").classList.toggle("empty", !total);
+    $("rpKdBarA").style.width = `${alpha}%`;
+    for (const team of [0, 1] as const) {
+      const row = kd.byTeam[team];
+      const prefix = `rpTeam${team}`;
+      $(prefix + "Alive").textContent = String(row.alive);
+      $(prefix + "AlivePts").textContent = row.alivePts.toLocaleString("zh-CN");
+      $(prefix + "Kills").textContent = String(row.kills);
+      $(prefix + "KillPts").textContent = row.killPts.toLocaleString("zh-CN");
+      $(prefix + "Losses").textContent = String(row.losses);
+      $(prefix + "LossPts").textContent = row.lossPts.toLocaleString("zh-CN");
+      $(prefix + "Sorties").textContent = `${row.spawned} / ${row.exited}`;
+      $(prefix + "Ratio").textContent = fmtKdRatio(row.killPts, row.lossPts).short;
+      $(prefix + "Share").textContent = total ? `${team === 0 ? alpha : 100 - alpha}%` : "—";
+    }
 
     const capEl = document.getElementById("rpCapStrip");
     if (capEl && r.capCount > 0) {
@@ -1862,13 +1861,13 @@ export class ReplayPlayer {
       if (cnt) cnt.textContent = `出 ${st.spawned} · 杀 ${st.kills} / 损 ${st.losses}`;
       const pts = body.querySelector<HTMLElement>(`[data-kd-pts="${pid}"]`);
       if (pts) pts.textContent = `+${fmtPts(st.killPts)} / -${fmtPts(st.lossPts)}`;
-      const ec = samplePlayerEcon(r, pid, this.tMs);
-      if (ec) {
-        const ep = body.querySelector<HTMLElement>(`[data-econ-pts="${pid}"]`);
-        const ei = body.querySelector<HTMLElement>(`[data-econ-inc="${pid}"]`);
-        if (ep) ep.textContent = `点数 ${Math.round(ec.pts)}`;
-        if (ei) ei.textContent = `收入 +${ec.inc.toFixed(1)}/s`;
-      }
+      const alive = body.querySelector<HTMLElement>(`[data-active="${pid}"]`);
+      if (alive) alive.textContent = `在场 ${st.alive} · ${st.alivePts} 点`;
+      const ec = samplePlayerEcon(r, pid, queryT);
+      const ep = body.querySelector<HTMLElement>(`[data-econ-pts="${pid}"]`);
+      const ei = body.querySelector<HTMLElement>(`[data-econ-inc="${pid}"]`);
+      if (ep) ep.textContent = ec ? `余额 ${Math.round(ec.pts)}` : "余额 —";
+      if (ei) ei.textContent = ec ? `${ec.inc >= 0 ? "+" : ""}${ec.inc.toFixed(1)}/s` : "";
     }
   }
 
@@ -1901,7 +1900,9 @@ export class ReplayPlayer {
               <span class="pcnt" data-kd-cnt="${p.id}">杀 0 / 损 0</span>
               <span class="ppts" data-kd-pts="${p.id}">+0 / -0</span>
             </div>
-            ${hasEcon ? `<div class="rp-pecon"><span data-econ-pts="${p.id}">点数 —</span><span data-econ-inc="${p.id}">收入 —</span></div>` : ""}
+            <div class="rp-pecon"><span data-active="${p.id}"></span>
+              ${hasEcon ? `<span data-econ-pts="${p.id}">点数 —</span><span data-econ-inc="${p.id}">收入 —</span>` : ""}
+            </div>
           </button>`;
         }).join("")}
         </div>`;
@@ -1909,12 +1910,12 @@ export class ReplayPlayer {
       body.innerHTML = `
         <div class="rp-meta">
           <div><b>#${r.header.fightId}</b> · ${esc(r.header.lobbyType || "对局")}${r.header.eloLow ? ` · Elo ${r.header.eloLow}–${r.header.eloHigh}` : ""}</div>
-          <div class="sub" title="${esc(smTip)}">单位${r.units.length} · 击杀${r.kills.length} · 补给${r.supplies.length} · 烟幕${r.smokes.length} · 拆楼${r.stats.buildingDestroys}</div>
+          <div class="sub" title="${esc(smTip)}">全场 · 补给${r.supplies.length} · 烟幕${r.smokes.length} · 拆楼${r.stats.buildingDestroys}</div>
         </div>
         <div class="rp-kd-card">
           <div class="rp-kd-head">
             <div class="rp-kd-title">
-              <b>战损 K/D 占比</b>
+              <b>全局战况</b>
               <span id="rpKdMeta">—</span>
             </div>
             <div class="rp-kd-seg" role="group" aria-label="统计区间">
@@ -1922,18 +1923,24 @@ export class ReplayPlayer {
               <button type="button" class="${this.kdScope === "full" ? "on" : ""}" data-scope="full">全场</button>
             </div>
           </div>
-          <div class="rp-kd-cols">
-            <div class="rp-kd-side a">
-              <div class="ks-top"><span class="t0">${this.colors.name(0)}</span><b class="rp-pct t0" id="rpKdAPct">50%</b></div>
-              <div class="ks-mid">KD <strong id="rpKdARat">—</strong></div>
-              <div class="ks-sub" id="rpKdAPts">0点 · 0杀</div>
-            </div>
-            <div class="rp-kd-side b">
-              <div class="ks-top"><b class="rp-pct t1" id="rpKdBPct">50%</b><span class="t1">${this.colors.name(1)}</span></div>
-              <div class="ks-mid">KD <strong id="rpKdBRat">—</strong></div>
-              <div class="ks-sub" id="rpKdBPts">0点 · 0杀</div>
-            </div>
-          </div>
+          <div class="rp-totals" id="rpTotals"></div>
+          <table class="rp-vs" aria-label="双方单位数量和点数">
+            <thead><tr><th class="t0">${this.colors.name(0)}</th><th>数量 / 点</th><th class="t1">${this.colors.name(1)}</th></tr></thead>
+            <tbody>
+              ${[
+                ["Alive", "AlivePts", "在场", "出动后仍在场的单位，含搭载中的单位。点数按出动时的价值计算。"],
+                ["Kills", "KillPts", "击毁", "可归属本方的对敌击毁，按目标价值计点。"],
+                ["Losses", "LossPts", "损失", "包含误伤和击毁者不明的损失。"],
+              ].map(([key, points, label, tip]) => `<tr title="${tip}">
+                <td><b id="rpTeam0${key}"></b> / <span id="rpTeam0${points}"></span></td>
+                <th scope="row">${label}</th>
+                <td><b id="rpTeam1${key}"></b> / <span id="rpTeam1${points}"></span></td>
+              </tr>`).join("")}
+              <tr title="出动按次数累计。离场包括已退还和其他未记战损的移除。"><td id="rpTeam0Sorties"></td><th scope="row">出动 / 离场</th><td id="rpTeam1Sorties"></td></tr>
+              <tr title="对敌击毁点数除以本方损失点数"><td id="rpTeam0Ratio"></td><th scope="row">点数 K/D</th><td id="rpTeam1Ratio"></td></tr>
+              <tr><td class="t0" id="rpTeam0Share"></td><th scope="row">击毁点占比</th><td class="t1" id="rpTeam1Share"></td></tr>
+            </tbody>
+          </table>
           <div class="rp-kd-track empty" id="rpKdTrack">
             <div class="rp-kd-a" id="rpKdBarA" style="width:50%"></div>
             <div class="rp-kd-b"></div>
@@ -2003,11 +2010,12 @@ export class ReplayPlayer {
         const kc = ku ? this.colors.player(ku.clientId, ku.team) : "#a3a198";
         const vc = vu ? this.colors.player(vu.clientId, vu.team) : "#a3a198";
         const highCls = k.victimCost >= 200 ? " hi" : "";
+        const cause = k.killerTeam === null ? "来源不明" : k.killerTeam === k.victimTeam ? "误伤" : "";
         return `<button type="button" class="rp-krow${highCls}" data-kidx="${idx}">
           <span class="kt">${fmtTime(k.t)}</span>
           <span class="km">
             <span class="kline"><b style="color:color-mix(in srgb, ${kc}, white 48%)">${esc(kd?.name ?? (k.killerNetId ? `#${k.killerNetId}` : "未知"))}</b><em>→</em><b style="color:color-mix(in srgb, ${vc}, white 48%)">${esc(vd?.name ?? `#${k.victimNetId}`)}</b></span>
-            <span class="ksub"><small>${esc(kp?.name ?? "")}${kp && vp ? " → " : ""}${esc(vp?.name ?? "")}</small>${k.victimCost ? `<span class="kcost${highCls}">${k.victimCost}点</span>` : ""}</span>
+            <span class="ksub"><small>${cause ? cause + " · " : ""}${esc(kp?.name ?? "")}${kp && vp ? " → " : ""}${esc(vp?.name ?? "")}</small>${k.victimCost ? `<span class="kcost${highCls}">${k.victimCost}点</span>` : ""}</span>
           </span>
         </button>`;
       }).join("");
@@ -2016,7 +2024,7 @@ export class ReplayPlayer {
           <button type="button" class="rp-chip${this.killHighOnly ? " on" : ""}" id="rpKillHigh">高价值 ≥200点</button>
           ${this.catFilter !== "all" ? `<button type="button" class="rp-chip on" id="rpKillCatRole" title="点击切换：全部相关 → 作为击杀方 → 作为阵亡方">${CAT_ZH[this.catFilter]}·${roleTxt}</button>` : ""}
           ${fPl ? `<button type="button" class="rp-chip${this.killFollowPlayer ? " on" : ""}" id="rpKillPl"><i class="pdot" style="background:${this.colors.player(fPl.id, fPl.team)}"></i>${esc(fPl.name)}</button>` : ""}
-          <span class="rp-kcnt">${filtered.length}/${r.kills.length}</span>
+          <span class="rp-kcnt" title="筛选结果 / 全部战损记录，含误伤和来源不明的损失">${filtered.length}/${r.kills.length}</span>
         </div>
         <div class="rp-klist">${rows || `<div class="rp-empty">当前筛选条件下无击杀记录</div>`}</div>`;
       body.querySelector("#rpKillHigh")?.addEventListener("click", () => {
@@ -2047,8 +2055,8 @@ export class ReplayPlayer {
 
     if (this.activeTab === "sorties") {
       const isLive = this.kdScope === "live";
-      const scopeMs = isLive ? this.tMs : r.header.durationMs + 1000;
-      const sum = computeSorties(r, scopeMs, this.tMs, {
+      const scopeMs = isLive ? this.tMs : r.header.durationMs;
+      const sum = computeSorties(r, scopeMs, {
         cat: this.catFilter,
         playerId: this.filterPlayerId,
         team: this.teamView,
@@ -2085,7 +2093,7 @@ export class ReplayPlayer {
             </span>
             <span class="sbot">
               <span>${row.cost}点</span>
-              ${row.alive > 0 ? `<span class="salive">在场${row.alive}</span>` : ""}
+              ${row.alive > 0 ? `<span class="salive">${isLive ? "在场" : "终场"}${row.alive}</span>` : ""}
               <span>杀${row.kills}/损${row.losses}</span>
               <span class="skd ${kd.cls}">${kd.text}</span>
             </span>
