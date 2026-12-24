@@ -38,6 +38,12 @@ npm run build
 - **带房间的自建版本**　需同时提供静态前端与房间同步服务 [server.mjs](../server/server.mjs)，并由反向代理将 `/ws/` 的 HTTP 与 WebSocket 流量转发至同步服务。仓库内提供 [Dockerfile.web](../Dockerfile.web)、[server/Dockerfile](../server/Dockerfile) 与 [deploy/nginx.conf](../deploy/nginx.conf) 作为参考配置。
 - **单位标牌**　公开仓库默认使用北约军标，`public/game/` 游戏标牌不随仓库分发。
 
+### 发布与更新日志
+
+PR 标题写清玩家能看到的变化。合并前选一个标签，`enhancement` 表示新增功能，`performance` 表示性能优化，`bug` 表示问题修复。其他改动归入「其他更新」，标为 `internal` 的内部维护会从[更新日志](https://github.com/exusiaiwei/ba-sandbox/releases)中排除。
+
+维护者推送 `v主版本.次版本.修订号` 标签后，CI 在两套镜像推送成功时生成 Release 草稿。发布前检查分组和措辞，补充未经过 PR 的变化。重跑会保留已有草稿。发布说明和线上部署分别确认。
+
 <a name="routing"></a>
 
 ## 导航与计时

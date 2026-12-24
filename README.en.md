@@ -11,6 +11,7 @@
     <strong><a href="https://basandbox.exusiaiwei.top/">Open Sandbox ↗</a></strong> ·
     <a href="https://www.bilibili.com/video/BV1gDmRzCEFf/">Demo Video</a> ·
     <a href="#quick-start">Quick Start</a> ·
+    <a href="https://github.com/exusiaiwei/ba-sandbox/releases">Changelog</a> ·
     <a href="docs/guide.md">Guide (zh)</a> ·
     <a href="README.md" lang="zh-CN">简体中文</a>
   </p>

@@ -11,6 +11,7 @@
     <strong><a href="https://basandbox.exusiaiwei.top/">打开沙盘 ↗</a></strong> ·
     <a href="https://www.bilibili.com/video/BV1gDmRzCEFf/">B 站演示</a> ·
     <a href="docs/guide.md">玩家手册</a> ·
+    <a href="https://github.com/exusiaiwei/ba-sandbox/releases">更新日志</a> ·
     <a href="docs/development.md">开发指南</a> ·
     <a href="README.en.md" lang="en">English</a>
   </p>
