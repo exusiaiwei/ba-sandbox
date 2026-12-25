@@ -7,6 +7,7 @@ import { CAT_ORDER, CAT_ZH, eyeHeight, hasCustomMods, loadUnits, NATION_ZH, obse
 import { altitudeOf } from "./minis";
 import type { BuildingHit } from "./scenery";
 import { UI_ICONS } from "./ui-icons";
+import { statIconSvg } from "./game-icons";
 import type { View } from "./view";
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -249,7 +250,7 @@ export class UnitUI {
     const weapons = u.weapons
       .map((w) => {
         const air = Math.max(w.r[1], w.r[2]);
-        return `<tr><td>${esc(w.n)}<br><span class="sub">${esc(w.a ?? "")}${w.g ? " · 制导" : ""}${w.at ? " · 攻顶" : ""}${w.pen ? ` · 穿深 ${w.pen}` : ""}</span></td>
+        return `<tr><td>${esc(w.n)}<br><span class="sub">${esc(w.a ?? "")}${w.g ? " · 制导" : ""}${w.at ? " · 攻顶" : ""}${w.pen ? ` · 穿深&nbsp;${w.pen}` : ""}</span></td>
           <td class="r">${w.r[0] ? `对地 ${km(w.r[0])}` : ""}${air ? `<br>对空 ${km(air)}` : ""}${w.min ? `<br>最小 ${km(w.min)}` : ""}</td></tr>`;
       })
       .join("");
@@ -287,18 +288,18 @@ export class UnitUI {
       eyeNote = `（${curAlt === "low" ? "低空" : "高空"}飞行）`;
     }
     const airVis = u.vision[1] > 0 || u.vision[2] > 0
-      ? `<small>低 ${km(u.vision[1])} · 高 ${km(u.vision[2])}</small>`
+      ? `<small>空 ${km(u.vision[1])}/${km(u.vision[2])}</small>`
       : "";
     const eyeClass = bld?.destroyed ? "uc-eye ruined" : "uc-eye";
-    const costTxt = u.cost !== base.cost ? `<b class="uc-cost-mod">${u.cost} 点</b>` : `${u.cost} 点`;
+    const costTxt = u.cost !== base.cost ? `<b class="uc-cost-mod">${u.cost}</b>` : `${u.cost}`;
     const armHtml = u.arm || u.ab?.length
-      ? `<div class="uc-armor">${u.arm ? `<span class="arm-v">生命 <b>${u.arm[0]}</b>${u.arm[1] || u.arm[2] ? ` · 正面 动${u.arm[1]} / 破${u.arm[2]}` : ""}</span>` : ""}${u.ab?.length ? `<span class="uc-abs">${u.ab.map((t) => `<i class="uc-ab">${esc(t)}</i>`).join("")}</span>` : ""}</div>`
+      ? `<div class="uc-armor">${u.arm ? `<span class="arm-v"><span>HP <b>${u.arm[0]}</b></span>${u.arm[1] || u.arm[2] ? `<span class="arm-face">${statIconSvg("kineticArmor", 10)}<b>${u.arm[1]}</b>/${statIconSvg("heatArmor", 10)}<b>${u.arm[2]}</b></span>` : ""}</span>` : ""}${u.ab?.length ? `<span class="uc-abs">${u.ab.map((t) => `<i class="uc-ab">${esc(t)}</i>`).join("")}</span>` : ""}</div>`
       : "";
     const modsHtml = base.mods?.length
       ? `<div class="uc-mods">
           <div class="uc-mod-head">
-            <span>武器与装备改型</span>
-            ${modded ? `<button type="button" class="uc-mod-reset" data-act="resetMods">重置默认</button>` : ""}
+            <span>改装配置</span>
+            ${modded ? `<button type="button" class="uc-mod-reset" data-act="resetMods">重置</button>` : ""}
           </div>
           ${base.mods.map((mod) => {
             const curOpt = m.mods?.[mod.id] ?? mod.def;
@@ -311,37 +312,40 @@ export class UnitUI {
         </div>`
       : "";
 
+    const eyeNoteClean = eyeNote.replace(/^（|）$/g, "");
+    const visionNote = `${presetInfo.desc}。两点相距 90 m 以内免穿林衰减，更远时沿整条视线累计林厚，超过 42 m 后衰减递增。${inB ? "驻楼观察高度取自建筑数据，楼塌后随之降低。" : ""}`;
+    const specLine = u.specs.map(specName).join(" / ");
+
     card.hidden = false;
     card.innerHTML = `<div class="uc-head">
-        <span class="ms">${unitIcon(u, m.color, 28)}</span>
+        <span class="ms">${unitIcon(u, m.color, 18)}</span>
         <div class="uc-title">
-          <h3>${esc(u.name)}</h3>
-          <div class="sub">${NATION_ZH[u.nation] ?? ""} · ${CAT_ZH[u.cat] ?? u.cat} · ${esc(u.role ?? "")} · ${costTxt}</div>
-          <div class="sub">专精：${u.specs.map(specName).join("、") || "无"}</div>
+          <div class="uc-title-top"><h3>${esc(u.name)}</h3><span class="uc-cost-pill">${costTxt} 点</span></div>
+          <div class="sub" title="${esc(specLine)}">${NATION_ZH[u.nation] ?? ""} · ${CAT_ZH[u.cat] ?? u.cat}${specLine ? ` · ${esc(specLine)}` : ""}</div>
         </div>
         <button type="button" class="icon uc-close" data-act="close" aria-label="关闭卡片" title="关闭（Esc）">${UI_ICONS.close}</button>
       </div>
-      <div class="uc-stats">
-        <div class="uc-stat"><span>机动速度</span><b>${u.speed[0]} / ${u.speed[1]}</b><small>公路 / 越野</small></div>
-        <div class="uc-stat"><span>基础隐蔽</span><b>${u.stealth}</b>${air ? "" : "<small>林/楼 ×2</small>"}</div>
-        <div class="uc-stat"><span>对地视野</span><b>${km(u.vision[0])}</b>${airVis}</div>
+      <div class="uc-stats uc-stats-4">
+        <div class="uc-stat"><span>机动</span><b>${u.speed[0]}/${u.speed[1]}</b><small>公/野</small></div>
+        <div class="uc-stat"><span>隐蔽</span><b>${u.stealth}</b>${air ? "" : "<small>林楼×2</small>"}</div>
+        <div class="uc-stat"><span>视野</span><b>${km(u.vision[0])}</b>${airVis}</div>
+        <div class="uc-stat${bld?.destroyed ? " ruined" : ""}"><span>眼高</span><b>${obs ? `${obs.eye.toFixed(1)}m` : "—"}</b>${obs?.inBuilding ? `<small>${bld?.destroyed ? "残骸" : "驻楼"}</small>` : air ? `<small>${curAlt === "low" ? "低空" : "高空"}</small>` : "<small>地面</small>"}</div>
       </div>
+      ${eyeNoteClean ? `<div class="${eyeClass} uc-eye-slim"><span class="eye-note">${esc(eyeNoteClean)}</span></div>` : ""}
       ${armHtml}
-      ${obs ? `<div class="${eyeClass}"><span class="lbl-k">观察高度</span><b>离地 ${obs.eye.toFixed(1)} m</b>${eyeNote ? `<span class="eye-note">${esc(eyeNote.replace(/^（|）$/g, ""))}</span>` : ""}</div>` : ""}
-      ${u.type === "Vehicle" && u.speed.every(v => v > 0) ? '<button type="button" class="uc-route" data-act="route">从这里规划路线（N）</button>' : ""}
       ${modsHtml}
-      <table>${weapons || `<tr><td class="sub">无武器</td></tr>`}</table>
-      <div class="opts">
-        <label class="chk"><input type="checkbox" data-opt="rings" ${this.opts.rings ? "checked" : ""}/>射程圈</label>
-        <label class="chk"><input type="checkbox" data-opt="viewshed" ${this.opts.viewshed ? "checked" : ""} ${canView ? "" : "disabled"}/>真实视野</label>
-        ${inB ? `<label class="chk"><input type="checkbox" data-opt="garrison" ${m.garrison ?? true ? "checked" : ""}/>${bld?.destroyed ? "残骸驻守" : "驻楼观察"}</label>` : ""}
-        ${air ? `<span class="seg"><button type="button" data-alt="low" class="${curAlt === "low" ? "on" : ""}">${heli ? "降高" : "低空"}</button><button type="button" data-alt="high" class="${curAlt === "high" ? "on" : ""}">${heli ? "升高" : "高空"}</button></span>` : ""}
-        <span class="seg"><button type="button" data-rot="1" aria-label="逆时针转向" title="逆时针转 15°（Z）">${UI_ICONS.rotateCcw}</button><button type="button" data-rot="-1" aria-label="顺时针转向" title="顺时针转 15°（X）">${UI_ICONS.rotateCw}</button></span>
-      </div>
-      ${canView && this.opts.viewshed ? `<div class="vsrow"><span>视野目标</span><select data-opt="preset">${presetOpts}</select></div>` : ""}
-      <div class="btns">${colors}<span class="grow"></span><button type="button" data-act="dup" title="复制（Ctrl+D）">${UI_ICONS.copy}复制</button><button type="button" data-act="del" class="danger" title="删除（Delete）">${UI_ICONS.trash}删除</button></div>
-      <div class="note">${esc(presetInfo.desc)}。两点相距 90 m 以内免穿林衰减。更远时沿整条视线累计林厚，超过 42 m 后衰减递增。${inB ? "驻楼观察高度取自建筑数据，楼塌后随之降低。" : ""}</div>`;
-    card.querySelector<HTMLButtonElement>('[data-act="route"]')?.addEventListener("click", () => this.onRoute?.());
+      <div class="uc-sec"><table class="uc-wpn-tbl">${weapons || `<tr><td class="sub">无武器</td></tr>`}</table></div>
+      <div class="uc-foot">
+        <div class="opts">
+          <label class="chk"><input type="checkbox" data-opt="rings" ${this.opts.rings ? "checked" : ""}/>射程圈</label>
+          <label class="chk"><input type="checkbox" data-opt="viewshed" ${this.opts.viewshed ? "checked" : ""} ${canView ? "" : "disabled"}/>视野</label>
+          ${inB ? `<label class="chk"><input type="checkbox" data-opt="garrison" ${m.garrison ?? true ? "checked" : ""}/>${bld?.destroyed ? "残骸" : "驻楼"}</label>` : ""}
+          ${air ? `<span class="seg"><button type="button" data-alt="low" class="${curAlt === "low" ? "on" : ""}">${heli ? "降高" : "低空"}</button><button type="button" data-alt="high" class="${curAlt === "high" ? "on" : ""}">${heli ? "升高" : "高空"}</button></span>` : ""}
+          <span class="seg uc-rot-seg"><button type="button" data-rot="1" aria-label="逆时针转向" title="逆时针转 15°（Z）">${UI_ICONS.rotateCcw}</button><button type="button" data-rot="-1" aria-label="顺时针转向" title="顺时针转 15°（X）">${UI_ICONS.rotateCw}</button></span>
+        </div>
+        ${canView && this.opts.viewshed ? `<div class="vsrow"><span>目标</span><select data-opt="preset">${presetOpts}</select><span class="uc-tip-q" title="${esc(visionNote)}" tabindex="0" aria-label="视野说明">?</span></div>` : ""}
+        <div class="btns">${colors}<span class="grow"></span><button type="button" data-act="dup" title="复制（Ctrl+D）">${UI_ICONS.copy}复制</button><button type="button" data-act="del" class="danger" title="删除（Delete）">${UI_ICONS.trash}删除</button></div>
+      </div>`;
     card.querySelector<HTMLButtonElement>('[data-act="close"]')?.addEventListener("click", () => this.select(null));
     card.querySelector<HTMLButtonElement>('[data-act="resetMods"]')?.addEventListener("click", () => {
       this.store.update(id!, { mods: undefined });

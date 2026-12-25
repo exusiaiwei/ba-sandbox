@@ -451,6 +451,13 @@ function togglePopover(panelId: string) {
   el.hidden = !next;
   const entry = POPOVERS.find((p) => p.panel === panelId);
   if (entry) $(entry.btn).setAttribute("aria-expanded", String(next));
+  // 图层弹层对齐「图层」按钮正下方，避免盖住左侧工具栏 #tools
+  if (next && panelId === "layersPanel") {
+    const btnRect = $("layersBtn").getBoundingClientRect();
+    const panelW = el.offsetWidth || 264;
+    const left = Math.max(64, Math.min(btnRect.left, window.innerWidth - panelW - 12));
+    el.style.left = `${Math.round(left)}px`;
+  }
 }
 for (const id of ["layersPanel", "planPanel", "hintPanel", "gridPanel"]) {
   const entry = POPOVERS.find((p) => p.panel === id)!;
@@ -890,6 +897,18 @@ addEventListener("hashchange", () => {
   if (h.map && h.map !== slug && !store.watchingLecture) openMap(h.map);
   if (h.view && h.view !== view.mode) setMode(h.view);
 });
+
+// 标牌层滚轮透传到 3D 画布，避免鼠标悬停在单位标牌上时无法滚轮缩放地图
+for (const layerId of ["labels", "replayLabels"]) {
+  $(layerId).addEventListener("wheel", (e) => {
+    e.preventDefault();
+    view.canvas.dispatchEvent(new WheelEvent("wheel", {
+      deltaX: e.deltaX, deltaY: e.deltaY, deltaZ: e.deltaZ, deltaMode: e.deltaMode,
+      clientX: e.clientX, clientY: e.clientY, ctrlKey: e.ctrlKey, shiftKey: e.shiftKey,
+      altKey: e.altKey, metaKey: e.metaKey, bubbles: true, cancelable: true,
+    }));
+  }, { passive: false });
+}
 
 start().catch((err) => {
   console.error(err);
