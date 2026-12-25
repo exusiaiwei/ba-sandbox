@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { defineConfig } from "vite";
 import sandbox from "../vite.config.ts";
+import { combatEntry } from "./entry.mjs";
 
 const output="dist-combat-preview";
 export default defineConfig(async env => {
@@ -13,7 +14,7 @@ export default defineConfig(async env => {
     publicDir:false,
     server:{ host:"127.0.0.1" },
     build:{ ...config.build, outDir:output },
-    plugins:[{
+    plugins:[combatEntry, {
       name:"standalone-combat-preview",
       buildStart() {
         const {sha256}=JSON.parse(readFileSync("combat/data/cards.json","utf8"));
@@ -23,8 +24,7 @@ export default defineConfig(async env => {
       transformIndexHtml:{
         order:"pre",
         handler(html) {
-          return html.replace("</title>"," · 战斗预览</title>")
-            .replace("</body>",'<script type="module" src="/combat/start.ts"></script></body>');
+          return html.replace("</title>"," · 战斗预览</title>");
         },
       },
       writeBundle() {

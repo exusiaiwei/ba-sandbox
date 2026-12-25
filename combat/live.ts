@@ -14,7 +14,7 @@
 // A clock is shared by all callers on this board, including when it is empty.
 // Reacquire unit references by id after restore/reset. Close before changing
 // the rules. Omitting economy lets the editor add reinforcements freely.
-import { localBoard } from "../src/main";
+import type { localBoard } from "../src/main";
 import type { Mark } from "../src/store";
 import { readCatalog } from "./catalog.ts";
 import type { Card } from "./engine/engagement.ts";
@@ -29,10 +29,8 @@ type Options = {
   scenario?: (cards: Map<number,Card>, nav: ReturnType<typeof navigation>) => Promise<Mark[]>;
   report?: (msg: string) => void;
 };
-const host = localBoard!;
-const board = host;
 
-function localClock() {
+export function localClock(board: NonNullable<typeof localBoard>) {
   let world: Sandbox | undefined;
   let opening: Promise<Sandbox> | undefined;
   let cleanup: (() => void) | undefined;
@@ -71,9 +69,9 @@ function localClock() {
   board.store.onDocChange(refresh);
   window.addEventListener("hashchange", refresh);
   async function connect(token: number, rules: Rules, options: Options) {
-    await host.ready;
-    const hf = host.view.hf, doc = board.store.doc;
-    const local = () => generation === token && host.view.hf === hf && board.store.doc === doc &&
+    await board.ready;
+    const hf = board.view.hf, doc = board.store.doc;
+    const local = () => generation === token && board.view.hf === hf && board.store.doc === doc &&
       !board.store.room && !board.replay.active;
     if (!hf || !local()) throw new Error("请在本地地图中启用推演");
     const response = await fetch(new URL("./data/cards.json", import.meta.url));
@@ -159,6 +157,3 @@ function localClock() {
     },
   };
 }
-
-export const combat = localClock();
-if (import.meta.env.DEV) Object.assign((window as unknown as {sb:object}).sb, {combat});

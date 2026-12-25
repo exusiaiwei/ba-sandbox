@@ -10,13 +10,15 @@ import { refitEditor } from "./refit";
 import { reserveQueue } from "./reserve";
 import { loadoutPanel } from "./loadout";
 import { playbar } from "./playbar";
-import { combat } from "./live";
+import { localClock } from "./live";
 import { createLayer, type Preview } from "./layer";
 import { scenario } from "./scenes.ts";
 import { configuredCard, sampleMap } from "./session.ts";
 import "./style.css";
 
 const board=localBoard!, view=board.view;
+const combat=localClock(board);
+if (import.meta.env.DEV) Object.assign((window as unknown as {sb:object}).sb, {combat});
 const entry=document.createElement("button");
 entry.className="pill-btn";
 entry.innerHTML=orderIconSvg("attack",16)+"<span>战斗模拟</span>";
@@ -60,7 +62,7 @@ async function enter(name?:string) {
   try {
     const host=preview=board.beginPreview(exit);
     document.body.classList.add("combat-open");
-    const toolbar=playbar(signal,exit);
+    const toolbar=playbar(signal,exit,combat);
     message.replaceChildren();
     for (const event of ["drop","dragover","dragenter"]) window.addEventListener(event,block,capture);
     const demo=name ? scenario(name,host) : undefined;

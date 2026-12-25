@@ -1,7 +1,7 @@
 import { orderIconSvg } from "../src/game-icons";
 import type { View } from "../src/view";
 import { DT } from "./engine/engagement.ts";
-import { combat, type Sandbox } from "./live";
+import type { localClock, Sandbox } from "./live";
 import { speeds, stamp } from "./time.ts";
 import type { UI } from "./input";
 
@@ -13,7 +13,7 @@ const save = glyph("M6 4H18V21L12 17 6 21Z");
 const undo = glyph("M4 5V11H10M4 11A8 8 0 1 1 6 18");
 const retreat = glyph("M10 4H4V20H10M8 12H21M16 7L21 12 16 17");
 
-export function playbar(signal:AbortSignal, exit:()=>void) {
+export function playbar(signal:AbortSignal, exit:()=>void, combat:ReturnType<typeof localClock>) {
   const top = document.createElement("section");
   top.id = "battle-hud";
   top.className = "hud-cluster";
