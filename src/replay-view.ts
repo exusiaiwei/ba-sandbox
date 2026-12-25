@@ -1041,6 +1041,7 @@ export class ReplayPlayer {
     if (!fromRemote && this.store.watchingLecture) return;
     if (!this.replay) return;
     this.lastPerf = performance.now();
+    this.fog.invalidate();
     this.tMs = Math.max(0, Math.min(this.replay.header.durationMs, tMs));
     this.frame = sampleReplayFrame(this.replay, this.tMs);
     this.sync3D(true);
@@ -2542,6 +2543,7 @@ export class ReplayPlayer {
       if (!b) return;
       const v = b.dataset.pov === "0" ? 0 : b.dataset.pov === "1" ? 1 : "all";
       if (v === this.teamView) return;
+      this.fog.invalidate();
       this.teamView = v;
       // 切到固定阵营视角时，若此前单人筛选属于另一阵营则自动解除，以免挡住本方视角
       if (this.teamView !== "all" && this.filterPlayerId !== null && this.replay) {
