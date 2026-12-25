@@ -213,6 +213,73 @@
   filter: drop-shadow(0 0 1.8px rgba(255, 42, 31, 0.58)) drop-shadow(0 1px 1.1px rgba(0, 0, 0, 0.85));
 }
 
+/* 左右两翼战术状态微图标：左翼林中隐蔽，右翼随车补给 / 热诱 / 弹药耗尽（立于黄铜选中扣外侧，零重叠） */
+.rlbl .mc-flank-l,
+.rlbl .mc-flank-r {
+  position: absolute;
+  top: 11.5px;
+  translate: -50% -50%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1.5px;
+  pointer-events: none;
+  z-index: 4;
+  transition: transform 140ms cubic-bezier(0.2, 0.9, 0.3, 1);
+}
+.rlbl .mc-flank-l {
+  left: -12px;
+}
+.rlbl .mc-flank-r {
+  left: 56px;
+}
+.rlbl.sel .mc-flank-l,
+.rlbl.sel .mc-flank-r {
+  transform: translateY(-1.5px);
+}
+/* 驻楼步兵多队并排时右翼仅可能出现缺弹图标，紧贴图标右上侧避免蹭到相邻班组 */
+.rlbl.roof-member .mc-flank-r {
+  left: 48px;
+  top: 4px;
+}
+.rlbl .mc-tac {
+  width: 12px;
+  height: 12px;
+  display: grid;
+  place-items: center;
+  pointer-events: auto;
+}
+#replayLabels.passthrough .mc-tac {
+  pointer-events: none;
+}
+.rlbl .mc-tac svg {
+  width: 11.5px;
+  height: 11.5px;
+  display: block;
+  overflow: visible;
+}
+.rlbl .mc-forest {
+  color: #76E6A8;
+  filter: drop-shadow(0 1px 1.1px rgba(0, 0, 0, 0.8));
+}
+.rlbl .mc-supply.sup-1 {
+  color: #4FE07E;
+  filter: drop-shadow(0 1px 1.1px rgba(0, 0, 0, 0.8));
+}
+.rlbl .mc-supply.sup-2,
+.rlbl .mc-flare.flr-1,
+.rlbl .mc-ammo.amm-1 {
+  color: #F4D42A;
+  filter: drop-shadow(0 1px 1.1px rgba(0, 0, 0, 0.82));
+}
+.rlbl .mc-supply.sup-3,
+.rlbl .mc-flare.flr-2,
+.rlbl .mc-ammo.amm-2 {
+  color: #FF2E24;
+  filter: drop-shadow(0 0 1.8px rgba(255, 42, 31, 0.56)) drop-shadow(0 1px 1.1px rgba(0, 0, 0, 0.86));
+}
+
 /* 单位名称：通透注记描边字 */
 .rlbl .nm {
   position: relative;
@@ -421,6 +488,10 @@
   background: rgba(255, 255, 255, 0.06);
   border: 1px solid rgba(255, 255, 255, 0.10);
   color: var(--text);
+}
+.rc-live-chip.ok {
+  border-color: rgba(79, 224, 126, 0.45);
+  color: #a7f3d0;
 }
 .rc-live-chip.warn {
   border-color: rgba(244, 212, 42, 0.45);

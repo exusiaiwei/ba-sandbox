@@ -1,5 +1,5 @@
 // 珐琅微缩兵棋状态标牌共享渲染层（回放模式实时状态 & 后续规划沙盘共用）
-import { unpackCrit, type CritLevel } from "./replay";
+import { unpackCrit, type CritLevel, type DepletionTier, type IfvSupplyTier } from "./replay";
 
 export const CRIT_NAMES = ["火控", "装填", "观瞄", "机动"] as const;
 
@@ -62,7 +62,87 @@ export function ensurePlateDefs() {
 
 /** 构造标牌静态骨架（每单位入对象池时仅拼装一次） */
 export function buildPlateInnerHtml(iconHtml: string, nameHtml: string): string {
-  return `<span class="mh-stress-back" aria-hidden="true"></span><span class="ms">${iconHtml}</span><span class="mini-hud" aria-hidden="true"><span class="mh-hp"><i class="mh-hp-fill"></i></span>${BRASS_CLASP_SVG}<span class="mc-crits"></span></span><span class="nm">${nameHtml}</span>`;
+  return `<span class="mh-stress-back" aria-hidden="true"></span><span class="ms">${iconHtml}</span><span class="mini-hud" aria-hidden="true"><span class="mh-hp"><i class="mh-hp-fill"></i></span>${BRASS_CLASP_SVG}<span class="mc-flank-l"></span><span class="mc-flank-r"></span><span class="mc-crits"></span></span><span class="nm">${nameHtml}</span>`;
+}
+
+// 左翼：林中隐蔽微雕冷翠松树（地面单位在林中且未进楼时显现）
+const FOREST_ICON_HTML = `<span class="mc-tac mc-forest" title="林中隐蔽（×2）">
+  <svg viewBox="0 0 16 16" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M8 2.2L4.6 7.4H6.5L3.8 11.7H12.2L9.5 7.4H11.4Z" fill="currentColor" stroke="#080c0a" stroke-width="2.4" paint-order="stroke fill"/>
+    <path d="M8 11.7V14.3" stroke="#080c0a" stroke-width="3"/>
+    <path d="M8 11.7V14.3" stroke="currentColor" stroke-width="1.4"/>
+  </svg>
+</span>`;
+
+// 右翼：步战车随车步兵补给小包（1 绿充足 / 2 黄快吃完 / 3 红斜杠吃空）
+function renderSupplyIconHtml(tier: IfvSupplyTier): string {
+  if (!tier) return "";
+  const title = tier === 1 ? "随车步兵补给充足" : tier === 2 ? "随车步兵补给偏低" : "随车步兵补给已空";
+  const body = `M3.4 5.8h9.2a1.2 1.2 0 0 1 1.2 1.2v5.2a1.2 1.2 0 0 1-1.2 1.2H3.4a1.2 1.2 0 0 1-1.2-1.2V7a1.2 1.2 0 0 1 1.2-1.2Z`;
+  const handle = `M6 5.8V4.3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.5`;
+  const seam = `M2.6 8.6h10.8M7.2 8.6v1.6h1.6V8.6`;
+  const slash = tier === 3
+    ? `<path d="M2.6 13.4L13.4 2.6" stroke="#080c0a" stroke-width="3.2"/><path d="M2.6 13.4L13.4 2.6" stroke="currentColor" stroke-width="1.45"/>`
+    : "";
+  return `<span class="mc-tac mc-supply sup-${tier}" title="${title}">
+    <svg viewBox="0 0 16 16" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="${handle}" stroke="#080c0a" stroke-width="3"/>
+      <path d="${handle}" stroke="currentColor" stroke-width="1.35"/>
+      <path d="${body}" fill="${tier === 3 ? "#131715" : "currentColor"}" stroke="#080c0a" stroke-width="2.6" paint-order="stroke fill"/>
+      ${tier === 3 ? `<path d="${body}" stroke="currentColor" stroke-width="1.3"/>` : `<path d="${seam}" stroke="#0b1510" stroke-width="1.15"/>`}
+      ${slash}
+    </svg>
+  </span>`;
+}
+
+// 右翼：直升机 / 固定翼热诱状态（1 黄余量不足 / 2 红斜杠打光）
+function renderFlareIconHtml(tier: DepletionTier): string {
+  if (!tier) return "";
+  const title = tier === 1 ? "热诱余量不足" : "热诱已打光";
+  const rays = `M8 1.8V4.5M8 11.5V14.2M1.8 8H4.5M11.5 8H14.2M3.6 3.6L5.6 5.6M10.4 10.4L12.4 12.4M12.4 3.6L10.4 5.6M5.6 10.4L3.6 12.4`;
+  const slash = tier === 2
+    ? `<path d="M2.5 13.5L13.5 2.5" stroke="#080c0a" stroke-width="3.2"/><path d="M2.5 13.5L13.5 2.5" stroke="currentColor" stroke-width="1.45"/>`
+    : "";
+  return `<span class="mc-tac mc-flare flr-${tier}" title="${title}">
+    <svg viewBox="0 0 16 16" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="${rays}" stroke="#080c0a" stroke-width="3"/>
+      <path d="${rays}" stroke="currentColor" stroke-width="1.3"/>
+      <circle cx="8" cy="8" r="1.9" fill="${tier === 1 ? "currentColor" : "#151212"}" stroke="#080c0a" stroke-width="1.4"/>
+      ${slash}
+    </svg>
+  </span>`;
+}
+
+// 右翼：武器弹药耗尽（双竖弹：1 黄一实一空表示部分武器打光 / 2 红双空斜杠表示全部打光）
+function renderAmmoIconHtml(tier: DepletionTier): string {
+  if (!tier) return "";
+  const title = tier === 1 ? "有武器弹药打光" : "全部武器弹药打光";
+  const leftRound = `M3.8 13.2V6.8C3.8 4.8 4.6 3.2 5.4 2.5C6.2 3.2 7 4.8 7 6.8V13.2Z`;
+  const rightRound = `M9 13.2V6.8C9 4.8 9.8 3.2 10.6 2.5C11.4 3.2 12.2 4.8 12.2 6.8V13.2Z`;
+  const slash = tier === 2
+    ? `<path d="M2.4 13.6L13.6 2.4" stroke="#080c0a" stroke-width="3.2"/><path d="M2.4 13.6L13.6 2.4" stroke="currentColor" stroke-width="1.45"/>`
+    : "";
+  return `<span class="mc-tac mc-ammo amm-${tier}" title="${title}">
+    <svg viewBox="0 0 16 16" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="${leftRound}" fill="${tier === 1 ? "currentColor" : "#141615"}" stroke="#080c0a" stroke-width="2.8" paint-order="stroke fill"/>
+      <path d="${rightRound}" fill="#141615" stroke="#080c0a" stroke-width="2.8" paint-order="stroke fill"/>
+      <path d="${leftRound}" stroke="currentColor" stroke-width="1.25"/>
+      <path d="${rightRound}" stroke="currentColor" stroke-width="1.25"/>
+      ${slash}
+    </svg>
+  </span>`;
+}
+
+/** 根据林中隐蔽、随车补给、热诱与弹药耗尽档位生成左右翼微图标 HTML */
+export function renderFlankIconsHtml(
+  inForest: boolean,
+  ifvSupplyTier: IfvSupplyTier,
+  flareTier: DepletionTier,
+  ammoTier: DepletionTier,
+): { left: string; right: string } {
+  const left = inForest ? FOREST_ICON_HTML : "";
+  const right = renderSupplyIconHtml(ifvSupplyTier) + renderFlareIconHtml(flareTier) + renderAmmoIconHtml(ammoTier);
+  return { left, right };
 }
 
 /** 根据打包四部件损伤位图生成 V 弧部件微图标 HTML */
@@ -101,10 +181,20 @@ export interface PlateStatusCache {
   hpBucket: number;
   stressTier: number;
   crit: number;
+  flankBits: number;
   critsEl: HTMLElement | null;
+  flankLEl: HTMLElement | null;
+  flankREl: HTMLElement | null;
 }
 
-/** 60fps 零抖动状态增量更新：仅当血量档、压力档或部件位图变化时才写入 DOM */
+export interface TacticalFlankState {
+  inForest: boolean;
+  ifvSupplyTier: IfvSupplyTier;
+  flareTier: DepletionTier;
+  ammoTier: DepletionTier;
+}
+
+/** 60fps 零抖动状态增量更新：仅当血量档、压力档、部件位图或两翼战术状态变化时才写入 DOM */
 export function applyPlateStatus(
   el: HTMLElement,
   hpPct: number,
@@ -112,6 +202,7 @@ export function applyPlateStatus(
   critBits: number,
   cache: PlateStatusCache,
   allowCrits = true,
+  flank?: TacticalFlankState,
 ) {
   const effectiveCrit = allowCrits ? critBits : 0;
   const clampedHp = Math.max(0, Math.min(100, hpPct));
@@ -140,6 +231,17 @@ export function applyPlateStatus(
     if (cache.critsEl) {
       cache.critsEl.innerHTML = renderCritIconsHtml(effectiveCrit);
     }
+  }
+  const fForest = flank?.inForest ? 1 : 0;
+  const fSup = flank?.ifvSupplyTier ?? 0;
+  const fFlr = flank?.flareTier ?? 0;
+  const fAmm = flank?.ammoTier ?? 0;
+  const flankBits = fForest | (fSup << 1) | (fFlr << 3) | (fAmm << 5);
+  if (flankBits !== cache.flankBits) {
+    cache.flankBits = flankBits;
+    const html = renderFlankIconsHtml(Boolean(fForest), fSup, fFlr, fAmm);
+    if (cache.flankLEl) cache.flankLEl.innerHTML = html.left;
+    if (cache.flankREl) cache.flankREl.innerHTML = html.right;
   }
 }
 

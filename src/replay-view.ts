@@ -1,7 +1,7 @@
 // 回放播放器视图层：60fps 3D 单位/弹道/烟幕/补给渲染、同队玩家分色、对象池军标、房间同步回放与战报/击杀/出勤抽屉。
 import * as THREE from "three";
 import type * as Y from "yjs";
-import { SMOKE_HEIGHT, type RubbleFootprint, type SmokePuff } from "./heightfield";
+import { FOREST, SMOKE_HEIGHT, type RubbleFootprint, type SmokePuff } from "./heightfield";
 import { helicopterEye } from "./helicopter";
 import { activityBins } from "./replay-activity";
 import { downloadReplay } from "./replay-sync";
@@ -1512,7 +1512,15 @@ export class ReplayPlayer {
       this.labelRoot.appendChild(el);
       entry = {
         el,
-        cache: { hpBucket: 100, stressTier: 0, crit: 0, critsEl: el.querySelector<HTMLElement>(".mc-crits") },
+        cache: {
+          hpBucket: 100,
+          stressTier: 0,
+          crit: 0,
+          flankBits: 0,
+          critsEl: el.querySelector<HTMLElement>(".mc-crits"),
+          flankLEl: el.querySelector<HTMLElement>(".mc-flank-l"),
+          flankREl: el.querySelector<HTMLElement>(".mc-flank-r"),
+        },
         nameLen: name.length,
         baseTitle,
         statusSig: "",
@@ -1522,23 +1530,46 @@ export class ReplayPlayer {
     return entry;
   }
 
+  private isUnitInForest(u: { x: number; y: number; inBuilding: boolean; inTransport: boolean }, def: UnitDef | undefined): boolean {
+    if (!def || u.inBuilding || u.inTransport) return false;
+    if (def.type !== "Vehicle" && def.type !== "Infantry") return false;
+    return this.view.hf?.cover(u.x, u.y) === FOREST;
+  }
+
   private updateUnitPlateStatus(
     entry: { el: HTMLElement; cache: PlateStatusCache; baseTitle: string; statusSig: string },
     u: SampledUnit,
     def: UnitDef | undefined,
   ) {
     const allowCrits = def?.type !== "Infantry";
-    applyPlateStatus(entry.el, u.hpPct, u.stressPct, u.crit, entry.cache, allowCrits);
+    const inForest = this.isUnitInForest(u, def);
+    const flareTier = def && (def.type === "Helicopter" || def.type === "Plane") ? u.flareTier : 0;
+    applyPlateStatus(entry.el, u.hpPct, u.stressPct, u.crit, entry.cache, allowCrits, {
+      inForest,
+      ifvSupplyTier: u.ifvSupplyTier,
+      flareTier,
+      ammoTier: u.ammoTier,
+    });
     const men = squadAliveMen(def, u.hp, u.track.maxHp);
     const hpRounded = u.track.maxHp > 0 ? Math.round(u.hp) : -1;
     const stressRounded = Math.round(u.stressPct);
-    const sig = `${hpRounded}|${stressRounded}|${allowCrits ? u.crit : 0}|${men ? men[0] : -1}`;
+    const supRounded = u.ifvSupply >= 0 ? Math.round(u.ifvSupply) : -1;
+    const sig = `${hpRounded}|${stressRounded}|${allowCrits ? u.crit : 0}|${men ? men[0] : -1}|${inForest ? 1 : 0}|${supRounded}|${u.flares}|${u.ammoEmpty}|${u.ammoTier}`;
     if (sig !== entry.statusSig) {
       entry.statusSig = sig;
       const parts = [entry.baseTitle];
       if (men) parts.push(`兵力 ${men[0]}/${men[1]} 人`);
       else if (u.track.maxHp > 0) parts.push(`生命 ${Math.max(0, hpRounded)}/${Math.round(u.track.maxHp)}`);
       if (stressRounded >= 1) parts.push(`压力 ${stressRounded}%`);
+      if (inForest) parts.push("林中隐蔽");
+      if (u.ifvSupplyTier > 0 && u.track.ifvSupplyMax) {
+        parts.push(`随车补给 ${Math.max(0, supRounded)}/${Math.round(u.track.ifvSupplyMax)}`);
+      }
+      if (flareTier > 0 && u.track.flareMax) {
+        parts.push(flareTier === 2 ? `热诱已打光 0/${u.track.flareMax}` : `热诱余量 ${u.flares}/${u.track.flareMax}`);
+      }
+      if (u.ammoTier === 2) parts.push("全部弹药打光");
+      else if (u.ammoTier === 1) parts.push(`部分武器打光 (${u.ammoEmpty}/${u.track.ammoSlots ?? u.ammoEmpty})`);
       if (allowCrits && u.crit) {
         const cd = describeCrit(u.crit);
         if (cd) parts.push(cd);
@@ -1969,6 +2000,22 @@ export class ReplayPlayer {
     if (st.stressPct >= 1) {
       const cls = st.stressPct >= 80 ? " danger" : st.stressPct >= 50 ? " warn" : "";
       chips.push(`<span class="rc-live-chip${cls}">压力 ${Math.round(st.stressPct)}%</span>`);
+    }
+    if (this.isUnitInForest(sample, def)) {
+      chips.push(`<span class="rc-live-chip ok">林中隐蔽</span>`);
+    }
+    if (st.ifvSupplyTier > 0 && track.ifvSupplyMax) {
+      const cls = st.ifvSupplyTier === 3 ? " danger" : st.ifvSupplyTier === 2 ? " warn" : " ok";
+      chips.push(`<span class="rc-live-chip${cls}">随车补给 ${Math.max(0, Math.round(st.ifvSupply))}/${Math.round(track.ifvSupplyMax)}</span>`);
+    }
+    if (def && (def.type === "Helicopter" || def.type === "Plane") && track.flareMax && st.flares >= 0) {
+      const cls = st.flareTier === 2 ? " danger" : st.flareTier === 1 ? " warn" : "";
+      chips.push(`<span class="rc-live-chip${cls}">热诱 ${st.flares}/${track.flareMax}</span>`);
+    }
+    if (st.ammoTier === 2) {
+      chips.push(`<span class="rc-live-chip danger">全部弹药打光</span>`);
+    } else if (st.ammoTier === 1) {
+      chips.push(`<span class="rc-live-chip warn">部分武器打光 (${st.ammoEmpty}/${track.ammoSlots ?? st.ammoEmpty})</span>`);
     }
     if (def?.type !== "Infantry" && st.crit) {
       const cd = describeCrit(st.crit);
