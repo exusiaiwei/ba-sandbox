@@ -268,6 +268,21 @@
 :is(.rlbl, .lbl.unit) .mc-flank-r {
   left: var(--flank-r);
 }
+/* 当单翼同时出现 3 枚微图标时向上收紧，绝不下探遮挡下方单位名 */
+:is(.rlbl, .lbl.unit) :is(.mc-flank-l, .mc-flank-r):has(> :nth-child(3)) {
+  top: auto;
+  bottom: -1px;
+  translate: -50% 0;
+  gap: 0.5px;
+}
+:is(.rlbl, .lbl.unit) :is(.mc-flank-l, .mc-flank-r):has(> :nth-child(3)) .mc-tac {
+  width: 10.5px;
+  height: 10.5px;
+}
+:is(.rlbl, .lbl.unit) :is(.mc-flank-l, .mc-flank-r):has(> :nth-child(3)) .mc-tac svg {
+  width: 10px;
+  height: 10px;
+}
 :is(.rlbl, .lbl.unit):is(.sel, .in-box) .mc-flank-l,
 :is(.rlbl, .lbl.unit):is(.sel, .in-box) .mc-flank-r {
   transform: translateY(-1.5px);
@@ -296,6 +311,30 @@
 :is(.rlbl, .lbl.unit) .mc-forest {
   color: #76E6A8;
   filter: drop-shadow(0 1px 1.1px rgba(0, 0, 0, 0.8));
+}
+:is(.rlbl, .lbl.unit) .mc-sprint {
+  color: #7de8ff;
+  filter: drop-shadow(0 0 1.8px rgba(125, 232, 255, 0.55)) drop-shadow(0 1px 1.1px rgba(0, 0, 0, 0.82));
+}
+:is(.rlbl, .lbl.unit) .mc-hold-fire {
+  color: #f4c95d;
+  filter: drop-shadow(0 1px 1.1px rgba(0, 0, 0, 0.82));
+}
+:is(.rlbl, .lbl.unit) .mc-weapons-off {
+  color: #ff453a;
+  filter: drop-shadow(0 0 1.8px rgba(255, 69, 58, 0.52)) drop-shadow(0 1px 1.1px rgba(0, 0, 0, 0.86));
+}
+:is(.rlbl, .lbl.unit) .mc-radar {
+  color: #60d5ff;
+  filter: drop-shadow(0 0 1.8px rgba(96, 213, 255, 0.48)) drop-shadow(0 1px 1.1px rgba(0, 0, 0, 0.82));
+}
+:is(.rlbl, .lbl.unit) .mc-cargo {
+  color: #f3e4be;
+  filter: drop-shadow(0 1px 1.1px rgba(0, 0, 0, 0.84));
+}
+:is(.rlbl, .lbl.unit) .mc-fuel {
+  color: #f4a236;
+  filter: drop-shadow(0 1px 1.1px rgba(0, 0, 0, 0.84));
 }
 :is(.rlbl, .lbl.unit) .mc-supply.sup-1 {
   color: #4FE07E;
@@ -505,6 +544,36 @@
   border-radius: 50%;
   background: #FFAD2E;
   border: 1px solid #090c0a;
+}
+
+/* 楼内近战争夺（CQC）脉冲徽标：替代简陋剪贴屋子，直接嵌在楼顶底托上 */
+@keyframes plate-cqc-pulse {
+  0%, 100% { transform: scale(0.95); filter: drop-shadow(0 0 2px rgba(255, 92, 40, 0.65)) drop-shadow(0 1px 1.5px #060807); }
+  50% { transform: scale(1.12); filter: drop-shadow(0 0 5px rgba(255, 68, 34, 0.95)) drop-shadow(0 1px 2px #060807); }
+}
+.rroof.contested::before {
+  background: linear-gradient(90deg, transparent, #ff7a3d 14%, #ff5233 50%, #ff7a3d 86%, transparent);
+}
+.rroof.contested::after {
+  border-top-color: #ff6b3d;
+}
+.rroof.contested .roof-pill {
+  border-color: rgba(255, 108, 56, 0.82);
+  background: linear-gradient(180deg, rgba(44, 19, 14, 0.96), rgba(20, 10, 9, 0.98));
+  color: #ffdfbd;
+}
+.rroof .roof-cqc {
+  display: inline-flex;
+  align-items: center;
+  width: 11px;
+  height: 11px;
+  color: #ff6233;
+  animation: plate-cqc-pulse 0.85s ease-in-out infinite;
+}
+.rroof .roof-cqc svg {
+  width: 11px;
+  height: 11px;
+  display: block;
 }
 
 /* 回放单位详情卡中的实时战况小行 */
