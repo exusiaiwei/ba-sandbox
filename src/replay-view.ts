@@ -2642,6 +2642,22 @@ export class ReplayPlayer {
       this.selectUnit(this.selectedNetId === nid ? null : nid);
     });
 
+    // 平移模式下在地图空白地面左键单击，取消回放单位选中并关闭右上详情卡（拖动视角不触发）
+    let groundDown: [number, number] | null = null;
+    this.view.canvas.addEventListener("pointerdown", (e) => {
+      const idle = this.active && this.selectedNetId !== null && this.view.canvas.dataset.tool === "pan";
+      groundDown = e.button === 0 && !e.defaultPrevented && idle ? [e.clientX, e.clientY] : null;
+    });
+    this.view.canvas.addEventListener("pointerup", (e) => {
+      if (groundDown && e.button === 0 && Math.hypot(e.clientX - groundDown[0], e.clientY - groundDown[1]) < 4) {
+        this.selectUnit(null);
+      }
+      groundDown = null;
+    });
+    this.view.canvas.addEventListener("pointercancel", () => {
+      groundDown = null;
+    });
+
     // 驻楼 ≥3 队叠牌悬停展开 / 延迟收起（全事件委托，60fps 零监听器分配）
     this.labelRoot.addEventListener("pointerover", (e) => {
       const key = (e.target as HTMLElement).closest<HTMLElement>("[data-roof-key]")?.dataset.roofKey ?? null;
