@@ -36,6 +36,8 @@ export interface UnitModOpt {
   stl?: number;
   /** 覆盖生命与正面装甲 [HP, 正面动能, 正面破甲] */
   arm?: [number, number, number];
+  /** 步兵改型覆盖班组编制人数 */
+  men?: number;
   /** 该选项赋予的能力标签（如 APS×4 / 激光照射 / ECM 30% / 烟幕×2） */
   ab?: string[];
   /** 该改装槽位贡献的武器（空数组表示空挂架） */
@@ -73,6 +75,8 @@ export interface UnitDef {
   speed: [number, number];
   /** 生命与正面装甲 [HP, 正面动能, 正面破甲] */
   arm?: [number, number, number];
+  /** 步兵班组满编人数（来自 SquadMembers） */
+  men?: number;
   /** 默认能力标签 */
   ab?: string[];
   /** 默认配置下的武器列表 */
@@ -264,6 +268,7 @@ export function resolveUnit(u: UnitDef, mods?: Record<number, number>): UnitDef 
   let speed: [number, number] = [...u.speed];
   let stealth = u.stealth;
   let arm: [number, number, number] | undefined = u.arm ? [...u.arm] : undefined;
+  let men = u.men;
   const suffixes: string[] = [];
   let repOpt: UnitModOpt | null = null;
   const activeOpts: UnitModOpt[] = [];
@@ -284,6 +289,7 @@ export function resolveUnit(u: UnitDef, mods?: Record<number, number>): UnitDef 
     if (opt.spd) speed = [...opt.spd];
     if (opt.stl !== undefined) stealth = opt.stl;
     if (opt.arm) arm = [...opt.arm];
+    if (opt.men !== undefined) men = opt.men;
   }
 
   for (const sfx of suffixes) {
@@ -322,6 +328,7 @@ export function resolveUnit(u: UnitDef, mods?: Record<number, number>): UnitDef 
     speed,
     stealth,
     arm,
+    men,
     ab: ab.length ? ab : undefined,
     weapons,
   };

@@ -1061,44 +1061,10 @@ button:disabled { opacity: 0.36; cursor: default; }
   z-index: 3;
 }
 #replayLabels.passthrough .rlbl,
+#replayLabels.passthrough .rroof,
 #replayLabels.passthrough .rsup { pointer-events: none !important; }
 
-.rlbl {
-  position: absolute;
-  left: 0;
-  top: 0;
-  pointer-events: auto;
-  cursor: pointer;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  user-select: none;
-  translate: -50% -100%;
-  will-change: transform;
-  transition: opacity 120ms ease;
-}
-.rlbl .ms { line-height: 0; filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.75)); }
-.rlbl .ms:has(.gl) { filter: drop-shadow(0 1px 1px #000); }
-.rlbl .nm {
-  margin-top: 2px;
-  padding: 1px 5px;
-  border-radius: 4px;
-  font-size: 10px;
-  font-weight: 600;
-  white-space: nowrap;
-  background: rgba(18, 19, 17, 0.86);
-  border: 1px solid var(--c);
-  color: var(--text);
-}
-.rlbl.compact .nm { display: none; }
-.rlbl.compact:hover .nm { display: block; }
-.rlbl.compact:hover { z-index: 6; }
-.rlbl.dim { opacity: 0.18; }
-.rlbl.unspotted { opacity: 0.28; filter: grayscale(0.75); }
-.rlbl.fire .ms { filter: drop-shadow(0 0 3px #fde047) drop-shadow(0 0 7px rgba(250, 204, 21, 0.8)); }
-.rlbl.sel { z-index: 5; }
-.rlbl.sel .ms { filter: drop-shadow(0 0 3px var(--accent)) drop-shadow(0 0 7px var(--accent)); }
-.rlbl.sel .nm { background: #362e12; border-color: var(--accent); color: #fff; }
+/* 回放单位标牌样式由 plate-hud.css 统一维护 */
 
 /* 回放战场补给堆徽标（实时剩余补给点） */
 .rsup {
