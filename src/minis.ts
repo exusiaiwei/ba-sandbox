@@ -113,8 +113,8 @@ export class Minis {
   visible = true;
   /** 兵模相对真实尺寸的放大倍数（顶栏滑块） */
   scale = 3;
-  /** 底座：一圈细的阵营色环，像兵棋底座的边，不抢模型 */
-  private baseGeo = new THREE.RingGeometry(0.4, 0.46, 48).rotateX(-Math.PI / 2).translate(0, 0.02, 0);
+  /** 底座：一圈精致细线阵营环，紧贴兵棋轮廓，不喧宾夺主 */
+  private baseGeo = new THREE.RingGeometry(0.34, 0.358, 56).rotateX(-Math.PI / 2).translate(0, 0.02, 0);
   private shadowGeo = new THREE.CircleGeometry(0.5, 32).rotateX(-Math.PI / 2);
 
   constructor(private view: View) {
@@ -177,7 +177,10 @@ export class Minis {
     const len = u.type === "Infantry" ? 4 : Math.max(u.len || 6, 2);
     const mini: Mini = { root, body, base: null, stem: null, shadow: null, key, len, color: col };
     if (!air) {
-      mini.base = new THREE.Mesh(this.baseGeo, new THREE.MeshBasicMaterial({ color: col, side: THREE.DoubleSide }));
+      mini.base = new THREE.Mesh(
+        this.baseGeo,
+        new THREE.MeshBasicMaterial({ color: col, side: THREE.DoubleSide, transparent: true, opacity: 0.78, depthWrite: false }),
+      );
       root.add(mini.base);
     } else {
       mini.stem = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(0, 1, 0)]),

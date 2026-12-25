@@ -14,7 +14,15 @@ import { unitIcon } from "./icons";
 import { altitudeOf } from "./minis";
 import { buildPlateInnerHtml, ensurePlateDefs, layoutRoofSquads, MAN_ICON_SVG, renderFlankIconsHtml } from "./plate-hud";
 import "./plate-hud.css";
-import { smokeCloudTexture, smokeRingTexture } from "./smoke-tex";
+import { smokeRingTexture } from "./smoke-tex";
+import {
+  dioramaSmokeGeometry,
+  dioramaSupplyBeaconGeometry,
+  dioramaSupplyGeometry,
+  makeDioramaSmokeMaterial,
+  makeDioramaSupplyMaterial,
+} from "./diorama-fx";
+import { orderIconSvg } from "./game-icons";
 import type { View } from "./view";
 
 /** 3D 下线条离地高度（米），避免和地面抢深度 */
@@ -340,7 +348,7 @@ export class Overlay {
     const g = this.groups[key];
     g.traverse((o) => {
       const m = o as THREE.Mesh;
-      m.geometry?.dispose();
+      if (m.geometry && !m.geometry.userData?.shared) m.geometry.dispose();
       const mat = m.material as THREE.Material | undefined;
       if (mat) {
         if (mat instanceof LineMaterial) this.materials.delete(mat);
@@ -738,23 +746,28 @@ export class Overlay {
     this.view.requestRender();
   }
 
-  /** 统一战术烟幕渲染（柔和羽化云团 + 清晰虚线边界环，与回放烟幕视觉一致） */
+  /** 低模立体棉絮烟幕（与低模树同源平直着色 + 地面精确 LOS 虚线边界环） */
   private smokePuffMesh(key: keyof Overlay["groups"], c: [number, number], r: number, opacity: number) {
     const hf = this.hf!;
-    const y = hf.meshHeight(c[0], c[1]) + LIFT * 0.85;
-    const geo = new THREE.PlaneGeometry(r * 2, r * 2);
-    geo.rotateX(-Math.PI / 2);
-    const cloudMat = new THREE.MeshBasicMaterial({
-      map: smokeCloudTexture(),
-      color: 0xe2e8f0,
-      transparent: true,
-      opacity: Math.min(0.92, opacity * 1.9),
-      depthWrite: false,
-      side: THREE.DoubleSide,
-      depthTest: this.view.mode === "3d",
-    });
-    const cloud = new THREE.Mesh(geo, cloudMat);
-    cloud.position.set(c[0], y, c[1]);
+    const is3d = this.view.mode === "3d";
+    const ex = Math.max(0.2, this.view.exag);
+    const brief = document.body.classList.contains("brief");
+    // 注意：this.groups[key] 挂在 view.overlay 下，后者自带 scale.y = exag，因此此处直接用未乘 exag 的地面高度，
+    // 并将模型自身 Y 轴高度除以 exag，避免拉大地形垂直夸张时烟团被拉成长柱。
+    const y = hf.meshHeight(c[0], c[1]);
+    // 烟幕按游戏真实 LOS 高度（20 m+）高耸堆叠，至少与树冠齐高或略高，避免扁平贴地感
+    const h = is3d ? Math.max(22, Math.min(34, r * 0.62)) / ex : 1.5 / ex;
+    const rot = ((c[0] * 0.037 + c[1] * 0.071) % (Math.PI * 2));
+
+    const cloudMat = makeDioramaSmokeMaterial(
+      is3d ? Math.min(0.88, opacity * 1.98) : Math.min(0.54, opacity * 1.2),
+      is3d,
+      brief ? 0x9ab0c4 : 0xffffff,
+    );
+    const cloud = new THREE.Mesh(dioramaSmokeGeometry(), cloudMat);
+    cloud.position.set(c[0], y + (is3d ? 0.35 / ex : LIFT * 0.6), c[1]);
+    cloud.rotation.y = rot;
+    cloud.scale.set(r * 1.02, h, r * 1.02);
     cloud.renderOrder = 6;
     this.groups[key].add(cloud);
 
@@ -762,16 +775,49 @@ export class Overlay {
     ringGeo.rotateX(-Math.PI / 2);
     const ringMat = new THREE.MeshBasicMaterial({
       map: smokeRingTexture(),
+      color: brief ? 0xa9bfd4 : 0xffffff,
       transparent: true,
-      opacity: Math.min(0.9, opacity * 2.1),
+      opacity: Math.min(0.88, opacity * 2.0),
       depthWrite: false,
       side: THREE.DoubleSide,
-      depthTest: this.view.mode === "3d",
+      depthTest: is3d,
     });
     const ring = new THREE.Mesh(ringGeo, ringMat);
-    ring.position.set(c[0], y + 0.4, c[1]);
+    ring.position.set(c[0], y + LIFT * 0.65, c[1]);
     ring.renderOrder = 7;
     this.groups[key].add(ring);
+  }
+
+  /** 低模立体微缩军用补给垛（木托盘 + 弹药箱 + 油桶 + 阵营底环） */
+  private supplyPileMesh(key: keyof Overlay["groups"], c: [number, number], col: string, preview: boolean) {
+    const hf = this.hf!;
+    const ex = Math.max(0.2, this.view.exag);
+    const y = hf.meshHeight(c[0], c[1]);
+    const yaw = ((c[0] * 0.023 + c[1] * 0.041) % (Math.PI * 2));
+    const scale = 1.25;
+
+    const pileMat = makeDioramaSupplyMaterial(preview ? 0.62 : 1);
+    const pile = new THREE.Mesh(dioramaSupplyGeometry(), pileMat);
+    pile.position.set(c[0], y + 0.15 / ex, c[1]);
+    pile.rotation.y = yaw;
+    pile.scale.set(scale, scale / ex, scale);
+    pile.castShadow = !preview;
+    pile.receiveShadow = true;
+    pile.renderOrder = 5;
+    this.groups[key].add(pile);
+
+    const beaconMat = new THREE.MeshBasicMaterial({
+      color: col,
+      transparent: true,
+      opacity: preview ? 0.5 : 0.78,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const beacon = new THREE.Mesh(dioramaSupplyBeaconGeometry(), beaconMat);
+    beacon.position.set(c[0], y + 0.55 / ex, c[1]);
+    beacon.scale.set(scale, 1, scale);
+    beacon.renderOrder = 5;
+    this.groups[key].add(beacon);
   }
 
   private drawMark(key: keyof Overlay["groups"], m: Mark) {
@@ -835,10 +881,12 @@ export class Overlay {
       }
       case "supply": {
         const r = m.r ?? DEFAULT_SUPPLY_R;
-        const op = key === "preview" || key === "draft" ? 0.1 : 0.14;
-        this.disc(key, p0, r, col, op, 0.7);
-        this.line(key, circlePts(p0, r, 48), col, 1.8, key === "preview" ? 0.55 : 0.85, true);
-        const ico = `<svg class="ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8l8-4 8 4v8l-8 4-8-4V8z"/><path d="M4 8l8 4 8-4"/><path d="M12 12v8"/></svg>`;
+        const preview = key === "preview" || key === "draft";
+        const op = preview ? 0.06 : 0.08;
+        this.disc(key, p0, r, col, op, 0.4);
+        this.line(key, circlePts(p0, r, 48), col, 1.6, preview ? 0.5 : 0.78, true);
+        this.supplyPileMesh(key, p0, col, preview);
+        const ico = orderIconSvg("supply", 12).replace(`class="gi `, `class="ico gi `);
         const txt = m.label ? escapeHtml(m.label) : "补给点";
         this.label(key, p0[0], p0[1], `${ico}<span>${txt}</span>`, key === "preview" ? "supply preview" : "supply", col);
         return; // 已处理 label

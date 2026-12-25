@@ -38,7 +38,16 @@ import {
   type SampledUnit,
 } from "./replay";
 import type { BuildingHit, Scenery } from "./scenery";
-import { smokeCloudTexture, smokeRingTexture } from "./smoke-tex";
+import { smokeRingTexture } from "./smoke-tex";
+import {
+  dioramaFireGeometry,
+  dioramaPlumeGeometry,
+  dioramaSmokeGeometry,
+  dioramaSupplyBeaconGeometry,
+  dioramaSupplyGeometry,
+  makeDioramaSmokeMaterial,
+  makeDioramaSupplyMaterial,
+} from "./diorama-fx";
 import type { Store } from "./store";
 import { UI_ICONS } from "./ui-icons";
 import { statIconSvg } from "./game-icons";
@@ -105,10 +114,13 @@ export class ReplayPlayer {
   private unitMesh: THREE.InstancedMesh;
   private smokeCloudMesh: THREE.InstancedMesh;
   private smokeRingMesh: THREE.InstancedMesh;
-  private smokeCanopyMesh: THREE.InstancedMesh;
   private supplyRingMesh: THREE.InstancedMesh;
   private supplyFillMesh: THREE.InstancedMesh;
+  private supplyPileMesh: THREE.InstancedMesh;
+  private supplyBeaconMesh: THREE.InstancedMesh;
   private killMesh: THREE.InstancedMesh;
+  private killFireMesh: THREE.InstancedMesh;
+  private killPlumeMesh: THREE.InstancedMesh;
   private lineGeo: THREE.BufferGeometry;
   private linePos = new Float32Array(MAX_LINES * 6);
   private lineCol = new Float32Array(MAX_LINES * 6);
@@ -204,26 +216,19 @@ export class ReplayPlayer {
     this.group.visible = false;
     view.scene.add(this.group);
 
-    // 1. 单位地面圆盘标记（按玩家分色）
-    const uGeo = new THREE.RingGeometry(4, 11, 20).rotateX(-Math.PI / 2);
-    const uMat = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, transparent: true, opacity: 0.9, depthWrite: false });
+    // 1. 单位地面精致细环（按玩家分色，贴合标牌底座不喧宾夺主）
+    const uGeo = new THREE.RingGeometry(4.4, 5.9, 36).rotateX(-Math.PI / 2);
+    const uMat = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, transparent: true, opacity: 0.84, depthWrite: false });
     this.unitMesh = new THREE.InstancedMesh(uGeo, uMat, MAX_UNITS);
     this.unitMesh.count = 0;
     this.unitMesh.frustumCulled = false;
     this.unitMesh.renderOrder = 6;
     this.group.add(this.unitMesh);
 
-    // 2. 统一战术烟幕（柔和羽化云团 + 清晰虚线遮蔽环 + 3D 上层烟冠，取代生硬圆柱块）
+    // 2. 低模立体高耸棉絮烟幕（与低模树同宗平直着色 + 地面精确 LOS 虚线遮蔽环）
     const sPlane = new THREE.PlaneGeometry(2, 2).rotateX(-Math.PI / 2);
-    const sCloudMat = new THREE.MeshBasicMaterial({
-      map: smokeCloudTexture(),
-      color: 0xffffff,
-      transparent: true,
-      opacity: 0.78,
-      depthWrite: false,
-      side: THREE.DoubleSide,
-    });
-    this.smokeCloudMesh = new THREE.InstancedMesh(sPlane, sCloudMat, MAX_SMOKES);
+    const sCloudMat = makeDioramaSmokeMaterial(0.86, true);
+    this.smokeCloudMesh = new THREE.InstancedMesh(dioramaSmokeGeometry(), sCloudMat, MAX_SMOKES);
     this.smokeCloudMesh.count = 0;
     this.smokeCloudMesh.frustumCulled = false;
     this.smokeCloudMesh.renderOrder = 6;
@@ -237,29 +242,15 @@ export class ReplayPlayer {
       depthWrite: false,
       side: THREE.DoubleSide,
     });
-    this.smokeRingMesh = new THREE.InstancedMesh(sPlane.clone(), sRingMat, MAX_SMOKES);
+    this.smokeRingMesh = new THREE.InstancedMesh(sPlane, sRingMat, MAX_SMOKES);
     this.smokeRingMesh.count = 0;
     this.smokeRingMesh.frustumCulled = false;
     this.smokeRingMesh.renderOrder = 7;
     this.group.add(this.smokeRingMesh);
 
-    const sCanopyMat = new THREE.MeshBasicMaterial({
-      map: smokeCloudTexture(),
-      color: 0xffffff,
-      transparent: true,
-      opacity: 0.42,
-      depthWrite: false,
-      side: THREE.DoubleSide,
-    });
-    this.smokeCanopyMesh = new THREE.InstancedMesh(sPlane.clone(), sCanopyMat, MAX_SMOKES);
-    this.smokeCanopyMesh.count = 0;
-    this.smokeCanopyMesh.frustumCulled = false;
-    this.smokeCanopyMesh.renderOrder = 7;
-    this.group.add(this.smokeCanopyMesh);
-
-    // 3. 活跃补给堆（50 引擎米 = 100 m 界面补给半径圈 + 半透明底盘）
-    const srGeo = new THREE.RingGeometry(DEFAULT_SUPPLY_R - 2.2, DEFAULT_SUPPLY_R, 36).rotateX(-Math.PI / 2);
-    const srMat = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, transparent: true, opacity: 0.72, depthWrite: false });
+    // 3. 活跃补给堆（低模军用补给垛 + 阵营色细底环 + 50 引擎米 = 100 m 细补给半径圈）
+    const srGeo = new THREE.RingGeometry(DEFAULT_SUPPLY_R - 0.9, DEFAULT_SUPPLY_R, 64).rotateX(-Math.PI / 2);
+    const srMat = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, transparent: true, opacity: 0.56, depthWrite: false });
     this.supplyRingMesh = new THREE.InstancedMesh(srGeo, srMat, MAX_SUPPLIES);
     this.supplyRingMesh.count = 0;
     this.supplyRingMesh.frustumCulled = false;
@@ -267,19 +258,34 @@ export class ReplayPlayer {
     this.group.add(this.supplyRingMesh);
 
     const sfGeo = new THREE.CircleGeometry(DEFAULT_SUPPLY_R, 32).rotateX(-Math.PI / 2);
-    const sfMat = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, transparent: true, opacity: 0.1, depthWrite: false });
+    const sfMat = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, transparent: true, opacity: 0.065, depthWrite: false });
     this.supplyFillMesh = new THREE.InstancedMesh(sfGeo, sfMat, MAX_SUPPLIES);
     this.supplyFillMesh.count = 0;
     this.supplyFillMesh.frustumCulled = false;
     this.supplyFillMesh.renderOrder = 4;
     this.group.add(this.supplyFillMesh);
 
-    // 4. 击杀闪环
+    this.supplyPileMesh = new THREE.InstancedMesh(dioramaSupplyGeometry(), makeDioramaSupplyMaterial(1), MAX_SUPPLIES);
+    this.supplyPileMesh.count = 0;
+    this.supplyPileMesh.frustumCulled = false;
+    this.supplyPileMesh.castShadow = true;
+    this.supplyPileMesh.receiveShadow = true;
+    this.supplyPileMesh.renderOrder = 5;
+    this.group.add(this.supplyPileMesh);
+
+    const sbMat = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, transparent: true, opacity: 0.78, depthWrite: false });
+    this.supplyBeaconMesh = new THREE.InstancedMesh(dioramaSupplyBeaconGeometry(), sbMat, MAX_SUPPLIES);
+    this.supplyBeaconMesh.count = 0;
+    this.supplyBeaconMesh.frustumCulled = false;
+    this.supplyBeaconMesh.renderOrder = 5;
+    this.group.add(this.supplyBeaconMesh);
+
+    // 4. 击杀闪环 + 低模棱面爆燃火簇 + 升腾炭灰黑烟豆
     const kGeo = new THREE.RingGeometry(0.72, 1.0, 28).rotateX(-Math.PI / 2);
     const kMat = new THREE.MeshBasicMaterial({
       color: 0xffc857,
       transparent: true,
-      opacity: 0.85,
+      opacity: 0.78,
       side: THREE.DoubleSide,
       depthWrite: false,
     });
@@ -288,6 +294,33 @@ export class ReplayPlayer {
     this.killMesh.frustumCulled = false;
     this.killMesh.renderOrder = 8;
     this.group.add(this.killMesh);
+
+    const kfMat = new THREE.MeshBasicMaterial({
+      vertexColors: true,
+      transparent: true,
+      opacity: 0.94,
+      depthWrite: false,
+    });
+    this.killFireMesh = new THREE.InstancedMesh(dioramaFireGeometry(), kfMat, MAX_KILLS);
+    this.killFireMesh.count = 0;
+    this.killFireMesh.frustumCulled = false;
+    this.killFireMesh.renderOrder = 9;
+    this.group.add(this.killFireMesh);
+
+    const kpMat = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      flatShading: true,
+      roughness: 0.98,
+      metalness: 0,
+      transparent: true,
+      opacity: 0.78,
+      depthWrite: false,
+    });
+    this.killPlumeMesh = new THREE.InstancedMesh(dioramaPlumeGeometry(), kpMat, MAX_KILLS);
+    this.killPlumeMesh.count = 0;
+    this.killPlumeMesh.frustumCulled = false;
+    this.killPlumeMesh.renderOrder = 8;
+    this.group.add(this.killPlumeMesh);
 
     // 5. 弹道 / 导弹尾迹 / 空中单位高度垂线
     this.lineGeo = new THREE.BufferGeometry();
@@ -1112,10 +1145,13 @@ export class ReplayPlayer {
     this.unitMesh.count = 0;
     this.smokeCloudMesh.count = 0;
     this.smokeRingMesh.count = 0;
-    this.smokeCanopyMesh.count = 0;
     this.supplyRingMesh.count = 0;
     this.supplyFillMesh.count = 0;
+    this.supplyPileMesh.count = 0;
+    this.supplyBeaconMesh.count = 0;
     this.killMesh.count = 0;
+    this.killFireMesh.count = 0;
+    this.killPlumeMesh.count = 0;
     this.lineGeo.setDrawRange(0, 0);
     for (const item of this.labelPool.values()) item.el.remove();
     this.labelPool.clear();
@@ -1320,54 +1356,50 @@ export class ReplayPlayer {
       envChanged = true;
     }
 
-    // 1. 活跃烟幕同步到 3D（统一柔和羽化云团 + 清晰虚线边界环）与 HeightField
+    // 1. 活跃烟幕同步到 3D（低模立体棉絮烟团 + 地面精确 LOS 虚线边界环）与 HeightField
     const smList = this.showSmokes ? f.smokes : [];
     const sCount = Math.min(MAX_SMOKES, smList.length);
     const is3d = this.view.mode === "3d";
+    const brief = document.body.classList.contains("brief");
     for (let i = 0; i < sCount; i++) {
       const sm = smList[i];
       const g = hf.meshHeight(sm.x, sm.y) * e;
       const age = f.tMs - sm.t;
       const rem = sm.endT - f.tMs;
-      // 平滑展开（1.5s）与消散（最后 3s），让烟幕自然舒展而非突兀闪现
-      const grow = Math.min(1, 0.45 + 0.55 * (age / 1500));
-      const fade = Math.min(1, 0.45 + 0.55 * (rem / 3000));
-      const sc = sm.r * Math.min(grow, fade);
-      const rot = ((sm.unitNetId * 1.73 + sm.t * 0.0013) % (Math.PI * 2));
-      col.set(sm.source === "arty" ? 0xdbeafe : 0xe2e8f0);
+      // 平滑展开（1.5s）与消散（最后 3s），让低模立体烟团缓缓鼓起又缓缓扁塌消散
+      const grow = Math.min(1, 0.42 + 0.58 * (age / 1500));
+      const fade = Math.min(1, 0.35 + 0.65 * (rem / 3000));
+      const life = Math.min(grow, fade);
+      const sc = sm.r * life;
+      // 完整烟幕高度 26–30 m，与树林齐高或略高于树冠，还原战术烟墙的立体压迫感
+      const h = is3d ? Math.max(18, Math.min(34, SMOKE_HEIGHT * 1.42 * life)) : 1.5;
+      const rot = ((sm.unitNetId * 1.73 + sm.t * 0.0013 + age * 0.00004) % (Math.PI * 2));
+      col.set(
+        brief
+          ? (sm.source === "arty" ? 0x8ea6be : 0xa0b4c6)
+          : (sm.source === "arty" ? 0xe0ecfa : 0xf4f6f8),
+      );
 
-      dummy.position.set(sm.x, g + 2.6, sm.y);
+      dummy.position.set(sm.x, g + (is3d ? 0.4 : 2.2), sm.y);
       dummy.rotation.set(0, rot, 0);
-      dummy.scale.set(sc * 1.04, 1, sc * 1.04);
+      dummy.scale.set(sc * 1.04, h, sc * 1.04);
       dummy.updateMatrix();
       this.smokeCloudMesh.setMatrixAt(i, dummy.matrix);
       this.smokeCloudMesh.setColorAt(i, col);
 
-      dummy.position.set(sm.x, g + 3.0, sm.y);
+      dummy.position.set(sm.x, g + 2.4, sm.y);
       dummy.rotation.set(0, 0, 0);
       dummy.scale.set(sc, 1, sc);
       dummy.updateMatrix();
       this.smokeRingMesh.setMatrixAt(i, dummy.matrix);
       this.smokeRingMesh.setColorAt(i, col);
-
-      if (is3d) {
-        dummy.position.set(sm.x, g + SMOKE_HEIGHT * 0.55, sm.y);
-        dummy.rotation.set(0, -rot * 0.7, 0);
-        dummy.scale.set(sc * 0.82, 1, sc * 0.82);
-        dummy.updateMatrix();
-        this.smokeCanopyMesh.setMatrixAt(i, dummy.matrix);
-        this.smokeCanopyMesh.setColorAt(i, col);
-      }
     }
     this.smokeCloudMesh.count = sCount;
     this.smokeRingMesh.count = sCount;
-    this.smokeCanopyMesh.count = is3d ? sCount : 0;
     this.smokeCloudMesh.instanceMatrix.needsUpdate = true;
     this.smokeRingMesh.instanceMatrix.needsUpdate = true;
-    this.smokeCanopyMesh.instanceMatrix.needsUpdate = true;
     if (this.smokeCloudMesh.instanceColor) this.smokeCloudMesh.instanceColor.needsUpdate = true;
     if (this.smokeRingMesh.instanceColor) this.smokeRingMesh.instanceColor.needsUpdate = true;
-    if (this.smokeCanopyMesh.instanceColor) this.smokeCanopyMesh.instanceColor.needsUpdate = true;
     const smSig = smList.map((s) => `${s.unitNetId}:${s.t}`).join(",");
     if (smSig !== this.lastSmokeSig) {
       this.lastSmokeSig = smSig;
@@ -1378,7 +1410,7 @@ export class ReplayPlayer {
     // 1.5 固定阵营视角：在最新烟幕与拆楼同步到 HeightField 后更新全队联合 3D 视野与敌军发现状态
     this.syncTeamVision(forceFog || envChanged);
 
-    // 2. 活跃补给堆（50 m 补给半径圈 + 半透明底盘，按玩家分色）
+    // 2. 活跃补给堆（低模军用补给垛按剩余量缩放 + 阵营底环 + 50 m 补给半径圈）
     let supIdx = 0;
     if (this.showSupplies) {
       for (const sp of f.supplies) {
@@ -1388,24 +1420,47 @@ export class ReplayPlayer {
         if (this.filterPlayerId !== null && s.clientId !== this.filterPlayerId) continue;
         if (!hf.inside(s.x, s.y)) continue;
         const g = hf.meshHeight(s.x, s.y) * e;
-        dummy.position.set(s.x, g + 1.8, s.y);
+        const ratio = s.initialPoints > 0 ? Math.max(0.15, Math.min(1, sp.points / s.initialPoints)) : 1;
+        const pileScaleXZ = 1.05 + 0.35 * ratio;
+        const pileScaleY = 0.65 + 0.7 * ratio;
+        const yaw = ((s.netId * 1.91) % (Math.PI * 2));
+        col.set(this.colors.player(s.clientId, s.team));
+
+        dummy.position.set(s.x, g + 1.6, s.y);
         dummy.rotation.set(0, 0, 0);
         dummy.scale.set(1, 1, 1);
         dummy.updateMatrix();
-        col.set(this.colors.player(s.clientId, s.team));
         this.supplyRingMesh.setMatrixAt(supIdx, dummy.matrix);
         this.supplyRingMesh.setColorAt(supIdx, col);
         this.supplyFillMesh.setMatrixAt(supIdx, dummy.matrix);
         this.supplyFillMesh.setColorAt(supIdx, col);
+
+        dummy.position.set(s.x, g + 0.15, s.y);
+        dummy.rotation.set(0, yaw, 0);
+        dummy.scale.set(pileScaleXZ, pileScaleY, pileScaleXZ);
+        dummy.updateMatrix();
+        this.supplyPileMesh.setMatrixAt(supIdx, dummy.matrix);
+
+        dummy.position.set(s.x, g + 0.6, s.y);
+        dummy.rotation.set(0, 0, 0);
+        dummy.scale.set(pileScaleXZ, 1, pileScaleXZ);
+        dummy.updateMatrix();
+        this.supplyBeaconMesh.setMatrixAt(supIdx, dummy.matrix);
+        this.supplyBeaconMesh.setColorAt(supIdx, col);
         supIdx++;
       }
     }
     this.supplyRingMesh.count = supIdx;
     this.supplyFillMesh.count = supIdx;
+    this.supplyPileMesh.count = supIdx;
+    this.supplyBeaconMesh.count = supIdx;
     this.supplyRingMesh.instanceMatrix.needsUpdate = true;
     this.supplyFillMesh.instanceMatrix.needsUpdate = true;
+    this.supplyPileMesh.instanceMatrix.needsUpdate = true;
+    this.supplyBeaconMesh.instanceMatrix.needsUpdate = true;
     if (this.supplyRingMesh.instanceColor) this.supplyRingMesh.instanceColor.needsUpdate = true;
     if (this.supplyFillMesh.instanceColor) this.supplyFillMesh.instanceColor.needsUpdate = true;
+    if (this.supplyBeaconMesh.instanceColor) this.supplyBeaconMesh.instanceColor.needsUpdate = true;
 
     // 3. 单位地面光圈（按玩家分色）+ 空中单位垂线
     let uIdx = 0;
@@ -1437,7 +1492,7 @@ export class ReplayPlayer {
       if (uIdx < MAX_UNITS) {
         dummy.position.set(u.x, g + 2.2, u.y);
         dummy.rotation.set(0, 0, 0);
-        const sc = u.track.netId === this.selectedNetId ? 2.1 : u.firing ? 1.55 : 1.05;
+        const sc = u.track.netId === this.selectedNetId ? 1.55 : u.firing ? 1.25 : 1.0;
         dummy.scale.set(sc, 1, sc);
         dummy.updateMatrix();
         this.unitMesh.setMatrixAt(uIdx, dummy.matrix);
@@ -1478,21 +1533,52 @@ export class ReplayPlayer {
     (this.lineGeo.getAttribute("color") as THREE.BufferAttribute).needsUpdate = true;
     this.lineGeo.setDrawRange(0, lIdx * 2);
 
-    // 5. 阵亡闪环
+    // 5. 阵亡爆燃（扩散金环 + 低模棱面火簇 + 升腾低模黑烟豆）
     let kIdx = 0;
+    let kfIdx = 0;
     for (const k of f.recentKills) {
       if (kIdx >= MAX_KILLS || !hf.inside(k.x, k.y)) continue;
-      const age = (f.tMs - k.t) / 5000;
-      const rad = 14 + age * 42;
-      dummy.position.set(k.x, hf.meshHeight(k.x, k.y) * e + 3.5, k.y);
+      const age = Math.max(0, Math.min(1, (f.tMs - k.t) / 5000));
+      const gy = hf.meshHeight(k.x, k.y) * e;
+      const rad = 12 + age * 36;
+      dummy.position.set(k.x, gy + 2.8, k.y);
       dummy.rotation.set(0, 0, 0);
       dummy.scale.set(rad, 1, rad);
       dummy.updateMatrix();
       this.killMesh.setMatrixAt(kIdx, dummy.matrix);
       kIdx++;
+
+      // 前 3.2 秒低模尖焰爆燃脉动，随后渐隐；整段 5 秒伴有低模黑烟豆缓缓抬升
+      const flameEnv = age < 0.14 ? age / 0.14 : Math.max(0, 1 - (age - 0.14) / 0.56);
+      const flicker = 0.88 + 0.18 * Math.sin(f.tMs * 0.025 + k.victimNetId);
+      const fXZ = Math.max(0.01, (6 + 9 * flameEnv) * flicker);
+      const fY = is3d ? Math.max(0.01, (9 + 14 * flameEnv) * flicker) : 1.2;
+      const yaw = (k.victimNetId * 2.13 + age * 1.4) % (Math.PI * 2);
+      if (flameEnv > 0.02) {
+        dummy.position.set(k.x, gy + 0.5, k.y);
+        dummy.rotation.set(0, yaw, 0);
+        dummy.scale.set(fXZ, fY, fXZ);
+        dummy.updateMatrix();
+        this.killFireMesh.setMatrixAt(kfIdx, dummy.matrix);
+        kfIdx++;
+      }
+
+      const plumeGrow = Math.min(1, 0.35 + age * 1.15);
+      const plumeFade = age > 0.72 ? Math.max(0.05, 1 - (age - 0.72) / 0.28) : 1;
+      const pXZ = (8 + 10 * plumeGrow) * plumeFade;
+      const pY = is3d ? (12 + 24 * age) * plumeFade : 1.5;
+      dummy.position.set(k.x, gy + 1.5 + (is3d ? age * 8 : 0), k.y);
+      dummy.rotation.set(0, -yaw * 0.5, 0);
+      dummy.scale.set(pXZ, pY, pXZ);
+      dummy.updateMatrix();
+      this.killPlumeMesh.setMatrixAt(kIdx - 1, dummy.matrix);
     }
     this.killMesh.count = kIdx;
+    this.killFireMesh.count = kfIdx;
+    this.killPlumeMesh.count = kIdx;
     this.killMesh.instanceMatrix.needsUpdate = true;
+    this.killFireMesh.instanceMatrix.needsUpdate = true;
+    this.killPlumeMesh.instanceMatrix.needsUpdate = true;
   }
 
   private ensureUnitPlate(u: SampledUnit, def: UnitDef | undefined) {
