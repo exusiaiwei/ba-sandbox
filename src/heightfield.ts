@@ -178,9 +178,12 @@ export class HeightField {
   private activeBuilding: Float32Array;
   private rubbleMask: Uint8Array;
   private rubbleSig = "";
+  private ruins: RubbleFootprint[] = [];
   private smokes: SmokePuff[] = [];
   /** 建筑栅格变化时，已有视域缓存也失效。 */
   get rubbleSignature() { return this.rubbleSig; }
+  get rubbleFootprints(): readonly RubbleFootprint[] { return this.ruins; }
+  get smokePuffs(): readonly SmokePuff[] { return this.smokes; }
 
   /** 渲染网格的采样间隔（米），标注贴地用同一套网格，避免浮空或钻地 */
   meshStep = 1;
@@ -211,6 +214,7 @@ export class HeightField {
   setRubble(footprints: RubbleFootprint[], sig: string): boolean {
     if (sig === this.rubbleSig) return false;
     this.rubbleSig = sig;
+    this.ruins = footprints;
     this.activeBuilding.set(this.baseBuilding);
     this.rubbleMask.fill(0);
     const pad = this.px * 0.65;

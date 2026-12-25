@@ -33,7 +33,7 @@ function fixture(t) {
   });
   const scans = t.mock.method(hf, "viewshed");
   const group = new Group();
-  const fog = new TeamFog({ hf, mode: "3d", exag: 1 }, group);
+  const fog = new TeamFog({ hf, mode: "3d", exag: 1, requestRender() {} }, group);
   fog.build();
   t.after(() => fog.dispose());
   return { hf, fog, paths, scans: () => scans.mock.callCount(), mesh: () => group.children[0] };
@@ -148,4 +148,108 @@ test("视野采样保留回放和战斗烟幕，重叠处不会重复计费", t 
   hf.setSmokes([local]);
   assert.deepEqual(sample([]), blocked);
   assert.deepEqual(sample([local, remote]), blocked);
+});
+
+// Deliver replies explicitly so cancellation does not depend on thread timing.
+function mockWorkers(t) {
+  const workers = [];
+  const original = globalThis.Worker;
+  globalThis.Worker = class {
+    sent = [];
+    stopped = false;
+    constructor() { workers.push(this); }
+    postMessage(data, transfer = []) { this.sent.push(structuredClone(data, { transfer })); }
+    terminate() { this.stopped = true; }
+    reply(index) {
+      const { observers } = this.sent[index];
+      const data = observers.map(() => ({ vis: new Uint8Array(96 * 2), rings: 1, ringStep: 18 }));
+      this.onmessage({ data });
+    }
+  };
+  t.after(() => {
+    if (original === undefined) delete globalThis.Worker;
+    else globalThis.Worker = original;
+  });
+  return workers;
+}
+
+const column = x => Array.from({ length: 16 }, (_, i) => unit(x + i));
+
+test("首次静止部署不复制地形，机动后只发一次地图，积压时仅应用最新批次", t => {
+  const workers = mockWorkers(t);
+  const { hf, fog, scans, paths } = fixture(t);
+  fog.paint(column(10));
+  fog.paint(column(10));
+  assert.equal(scans(), 16);
+  assert.equal(workers.length, 0);
+  fog.paint(column(30));
+  const [worker] = workers;
+  assert.equal(worker.sent.length, 2);
+  assert.equal(worker.sent[0].height.length, hf.data.height.length);
+  assert.ok(hf.data.height.byteLength > 0);
+  assert.ok(hf.data.building.byteLength > 0);
+  assert.ok(hf.data.landcover.byteLength > 0);
+  const smoke = [{ x: 90, y: 120, r: 12 }];
+  fog.paint(column(50));
+  hf.setRubble([], "new");
+  fog.paint(column(70), smoke);
+  smoke[0].r = 18;
+  worker.reply(1);
+  assert.equal(paths.length, 32);
+  assert.equal(worker.sent.length, 3);
+  assert.equal(worker.sent[2].observers[0].x, 70);
+  assert.equal(worker.sent[2].smoke[0].r, 12);
+  assert.equal(worker.sent[2].rubble.sig, "new");
+  worker.reply(2);
+  assert.equal(paths.length, 64);
+  fog.paint(column(70), smoke);
+  assert.equal(worker.sent[3].rubble, undefined);
+  worker.reply(3);
+  assert.equal(paths.length, 96);
+  assert.equal(scans(), 16);
+  assert.equal(workers.length, 1);
+});
+
+test("跳转、清空阵营、退出和换图不会让旧线程重新点亮迷雾", t => {
+  const workers = mockWorkers(t);
+  const { fog, mesh, paths } = fixture(t);
+  fog.paint(column(10));
+  fog.paint(column(30));
+  const [first] = workers;
+  fog.invalidate();
+  fog.paint(column(60));
+  first.reply(1);
+  assert.equal(paths.length, 32);
+  fog.paint([]);
+  const texture = mesh().material.map, version = texture.version;
+  first.reply(2);
+  assert.equal(texture.version, version);
+  fog.paint(column(90));
+  fog.hide();
+  assert.ok(first.stopped);
+  first.reply(3);
+  assert.equal(mesh().visible, false);
+  fog.paint(column(120));
+  fog.paint(column(140));
+  const second = workers[1];
+  fog.build();
+  assert.ok(second.stopped);
+  second.reply(1);
+  assert.equal(mesh().visible, false);
+});
+
+test("采样线程失败后同步完成最新请求，后续仍可正常计算", t => {
+  const workers = mockWorkers(t);
+  const { fog, scans } = fixture(t);
+  fog.paint(column(10));
+  fog.paint(column(30));
+  fog.paint(column(50));
+  workers[0].onerror();
+  assert.ok(workers[0].stopped);
+  assert.equal(scans(), 32);
+  fog.paint(column(50));
+  assert.equal(scans(), 32);
+  fog.paint(column(80));
+  assert.equal(scans(), 48);
+  assert.equal(workers.length, 1);
 });

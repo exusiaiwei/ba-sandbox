@@ -1,19 +1,13 @@
 import * as THREE from "three";
-import { MIN_DETECT_DIST, type HeightField, type RubbleFootprint, type SmokePuff } from "./heightfield";
+import { MIN_DETECT_DIST, type HeightField, type SmokePuff, type ViewshedResult } from "./heightfield";
+import { FOG_RAYS as rays, type GroundObserver } from "./fog-scan";
+import { FogSampler } from "./fog-sampler";
 import type { View } from "./view";
 
-export type GroundObserver = {
-  x: number;
-  y: number;
-  eye: number;
-  optics: number;
-  inBuilding: boolean;
-  footprints?: readonly RubbleFootprint[];
-};
+export type { GroundObserver } from "./fog-scan";
 
 type Mask = { outer: Path2D; inner: Path2D };
 
-const rays = 96;
 const dA = (Math.PI * 2) / rays;
 const halfA = dA * 0.56;
 const cos0 = new Float32Array(rays);
@@ -40,6 +34,8 @@ export class TeamFog {
   private fogTex: THREE.CanvasTexture;
   private masks = new Map<string, Mask>();
   private rubbleSignature = "";
+  private sampler = new FogSampler();
+  private requested?: Set<string>;
 
   constructor(private view: View, private group: THREE.Group) {
     // 阵营固定视角战争迷雾离屏画布（512×384，双掩码合成避免多单位叠透伪影）
@@ -63,11 +59,20 @@ export class TeamFog {
     this.fogTex.magFilter = THREE.LinearFilter;
   }
 
-  hide() {
+  // A seek or side change must not leave the previous coverage on screen.
+  invalidate() {
+    this.requested = undefined;
+    this.sampler.cancel();
     if (this.fogMesh) this.fogMesh.visible = false;
   }
 
+  hide() {
+    this.invalidate();
+    this.sampler.stop();
+  }
+
   private clearMesh() {
+    this.hide();
     this.masks.clear();
     if (this.fogMesh) {
       this.group.remove(this.fogMesh);
@@ -135,21 +140,9 @@ export class TeamFog {
     this.group.add(this.fogMesh);
   }
 
-  private makeMask(hf: HeightField, u: GroundObserver, extraSmokes?: readonly SmokePuff[]): Mask {
+  private makeMask(hf: HeightField, u: GroundObserver, vs: ViewshedResult): Mask {
     const sx = this.fogCanvas.width / hf.W, sy = this.fogCanvas.height / hf.H;
     const outer = new Path2D(), inner = new Path2D();
-    const { eye, inBuilding, footprints } = u;
-    const vs = hf.viewshed([u.x, u.y], eye, u.optics, {
-      extraSmokes,
-      rays,
-      targetH: 2,
-      inBuilding,
-      ignoreFootprints: footprints,
-      outerMul: 1,
-      innerMul: 3,
-      ringStep: 18,
-      sampleStep: 6,
-    });
     const cx = u.x * sx;
     const cy = u.y * sy;
     // 首个可见扇区可从圆心开始，不能用实心圆覆盖近距离的建筑和地形遮挡。
@@ -195,16 +188,15 @@ export class TeamFog {
   paint(observers: GroundObserver[], extraSmokes?: readonly SmokePuff[]) {
     const hf = this.view.hf;
     if (!hf || !this.fogMesh) return;
-    const invalidated = this.rubbleSignature !== hf.rubbleSignature;
-    if (invalidated) {
+    if (this.rubbleSignature !== hf.rubbleSignature) {
       this.masks.clear();
+      this.requested = undefined;
       this.rubbleSignature = hf.rubbleSignature;
     }
 
     // Keep only the last set of viewpoints. A moving unit or a replay seek
     // must not accumulate paths, and identical garrison observers count once.
-    const next = new Map<string, Mask>();
-    let changed = invalidated || !this.fogMesh.visible;
+    const points = new Map<string, GroundObserver>();
     for (const u of observers) {
       if (u.optics <= 0 || !hf.inside(u.x, u.y)) continue;
       // Smoke is mutable. Only its geometry within the outer visibility budget
@@ -213,14 +205,32 @@ export class TeamFog {
       const smoke = hf.smokesInRange(u.x, u.y, range, extraSmokes);
       const key = JSON.stringify([u.x, u.y, u.eye, u.optics, u.inBuilding, u.footprints,
         smoke.map(s => [s.x, s.y, s.r])]);
-      if (next.has(key)) continue;
-      const previous = this.masks.get(key);
-      if (!previous) changed = true;
-      next.set(key, previous ?? this.makeMask(hf, u, extraSmokes));
+      points.set(key, u);
     }
-    if (!changed && next.size === this.masks.size) return;
-    this.masks = next;
+    const keys = [...points.keys()];
+    const previous = this.requested;
+    if (previous && points.size === previous.size && keys.every(k => previous.has(k))) return;
+    this.requested = new Set(keys);
+    const missing = keys.filter(k => !this.masks.has(k));
 
+    this.sampler.sample(hf, missing.map(k => points.get(k)!), extraSmokes, fields => {
+      const updated = new Map<string, Mask>();
+      for (let i = 0; i < missing.length; i++) {
+        const key = missing[i];
+        updated.set(key, this.makeMask(hf, points.get(key)!, fields[i]));
+      }
+      const next = new Map<string, Mask>();
+      for (const k of keys) next.set(k, this.masks.get(k) ?? updated.get(k)!);
+      this.masks = next;
+      this.draw(next);
+      this.view.requestRender();
+    });
+    // Until the first asynchronous response use full fog, never another team's coverage.
+    if (!this.fogMesh.visible) this.draw(new Map());
+  }
+
+  private draw(next: Map<string, Mask>) {
+    if (!this.fogMesh) return;
     const cw = this.fogCanvas.width, ch = this.fogCanvas.height;
     const oCtx = this.fogOuterCtx, iCtx = this.fogInnerCtx;
     oCtx.clearRect(0, 0, cw, ch);

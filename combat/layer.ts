@@ -41,6 +41,7 @@ export function createLayer(view: View, preview: Preview, session: Session) {
     // the combat scan immediately, even while paused or stepping a frame.
     if (side === perspective && paintedSim === session.sim && session.running && now-lastPaint < 240) return;
     lastPaint = now;
+    if (side !== perspective || paintedSim !== session.sim) fog?.invalidate();
     paintedSim = session.sim;
     if (!fog) {
       fog = new TeamFog(view, view.overlay);
