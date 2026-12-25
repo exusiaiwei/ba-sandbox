@@ -1,4 +1,4 @@
-/* 珐琅微缩兵棋状态标牌（回放模式实时战损、压力脉动、黄铜选中扣与驻楼叠牌） */
+/* 珐琅微缩兵棋状态标牌（回放模式 .rlbl 与规划沙盘 .lbl.unit 共享视觉与驻楼归组） */
 @keyframes plate-stress-breathe {
   0%, 100% { opacity: 0.14; transform: scale(0.95); }
   50% { opacity: 0.44; transform: scale(1.04); }
@@ -16,8 +16,15 @@
   45% { filter: drop-shadow(0 0.9px 0 #140505) drop-shadow(0 0 3.2px rgba(255, 42, 31, 0.92)) drop-shadow(0 2px 2.8px rgba(4, 7, 6, 0.82)); }
 }
 
-.rlbl {
+:is(.rlbl, .lbl.unit) {
   --paper: #fdf9ef;
+  --pw: 44px;
+  --ph: 23px;
+  --clasp-w: 54px;
+  --clasp-h: 30px;
+  --flank-l: -12px;
+  --flank-r: 56px;
+  --nm-size: 10.5px;
   position: absolute;
   left: 0;
   top: 0;
@@ -32,9 +39,32 @@
   will-change: transform;
   transition: opacity 130ms ease;
 }
+.lbl.unit {
+  --pw: 54px;
+  --ph: 28px;
+  --clasp-w: 64px;
+  --clasp-h: 36px;
+  --flank-l: -12px;
+  --flank-r: 66px;
+  --nm-size: 11px;
+  cursor: grab;
+  transform-origin: 0 0;
+}
+.lbl.unit.preview {
+  opacity: 0.72;
+  pointer-events: none !important;
+}
+.lbl.unit.preview .mh-clasp {
+  display: none;
+}
+.lbl.unit.preview .nm .roof {
+  margin-left: 4px;
+  color: var(--accent);
+  font-weight: 700;
+}
 
 /* 剪影核心层（z-index: 2，始终位于压力底晕之上） */
-.rlbl .ms {
+:is(.rlbl, .lbl.unit) .ms {
   position: relative;
   z-index: 2;
   line-height: 0;
@@ -45,7 +75,7 @@
 }
 
 /* 珐琅小徽针剪影工艺：深烤漆底釉 + 顶光金属拉丝线稿 */
-.rlbl .gl::before {
+:is(.rlbl, .lbl.unit) .gl::before {
   background: linear-gradient(
     158deg,
     color-mix(in srgb, var(--ink) 32%, #242b2d) 0%,
@@ -53,7 +83,7 @@
     rgba(6, 9, 10, 0.94) 100%
   );
 }
-.rlbl .gl::after {
+:is(.rlbl, .lbl.unit) .gl::after {
   background: linear-gradient(
     172deg,
     color-mix(in srgb, var(--ink) 66%, #fff8e4) 0%,
@@ -61,18 +91,18 @@
     color-mix(in srgb, var(--ink) 88%, #000) 100%
   );
 }
-.rlbl .ms:has(.gl) {
+:is(.rlbl, .lbl.unit) .ms:has(.gl) {
   filter: drop-shadow(0 0.9px 0 #070a09) drop-shadow(0 1.8px 2.2px rgba(4, 7, 6, 0.78));
 }
 
 /* 选中与开火反馈 */
-.rlbl.sel {
+:is(.rlbl, .lbl.unit):is(.sel, .in-box) {
   z-index: 6;
 }
-.rlbl.sel .ms {
+:is(.rlbl, .lbl.unit):is(.sel, .in-box) .ms {
   transform: translateY(-1.5px);
 }
-.rlbl.sel .ms:has(.gl) {
+:is(.rlbl, .lbl.unit):is(.sel, .in-box) .ms:has(.gl) {
   filter: drop-shadow(0 1px 0 #070a09) drop-shadow(0 3.5px 4px rgba(4, 7, 6, 0.86));
 }
 .rlbl.fire:not(.critical-stress) .ms:has(.gl) {
@@ -83,7 +113,7 @@
 }
 
 /* 压力底晕：严格处于 .ms 背后（z-index: 0），收敛不遮糊剪影 */
-.rlbl .mh-stress-back {
+:is(.rlbl, .lbl.unit) .mh-stress-back {
   position: absolute;
   top: 4px;
   left: 50%;
@@ -110,25 +140,25 @@
   animation: plate-enamel-rim-panic 0.68s ease-in-out infinite;
 }
 
-/* 悬浮前景状态层（对齐回放 43×23 兵牌） */
-.rlbl .mini-hud {
+/* 悬浮前景状态层（回放 44×23 / 规划 54×28 自适应） */
+:is(.rlbl, .lbl.unit) .mini-hud {
   position: absolute;
   top: 6px;
   left: 50%;
   translate: -50% 0;
-  width: 44px;
-  height: 23px;
+  width: var(--pw);
+  height: var(--ph);
   pointer-events: none;
   z-index: 3;
 }
 
 /* 珐琅黄铜切角选中扣 */
-.rlbl .mh-clasp {
+:is(.rlbl, .lbl.unit) .mh-clasp {
   position: absolute;
   left: 50%;
   top: 50%;
-  width: 54px;
-  height: 30px;
+  width: var(--clasp-w);
+  height: var(--clasp-h);
   translate: -50% -50%;
   opacity: 0;
   pointer-events: none;
@@ -136,16 +166,20 @@
   transition: opacity 130ms ease, transform 140ms cubic-bezier(0.2, 0.9, 0.3, 1);
   filter: drop-shadow(0 1px 1.6px rgba(4, 7, 6, 0.85));
 }
-.rlbl:hover .mh-clasp {
+:is(.rlbl, .lbl.unit:not(.preview)):hover .mh-clasp {
   opacity: 0.42;
 }
-.rlbl.sel .mh-clasp {
+:is(.rlbl, .lbl.unit:not(.preview)).in-box .mh-clasp {
+  opacity: 0.82;
+  transform: translateY(-1.5px);
+}
+:is(.rlbl, .lbl.unit:not(.preview)).sel .mh-clasp {
   opacity: 1;
   transform: translateY(-1.5px);
 }
 
 /* 圆润微胶囊血条（受损才显现，选中时随剪影和黄铜扣同步轻抬） */
-.rlbl .mh-hp {
+:is(.rlbl, .lbl.unit) .mh-hp {
   position: absolute;
   left: 4px;
   right: 4px;
@@ -159,13 +193,13 @@
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.14);
   transition: transform 140ms cubic-bezier(0.2, 0.9, 0.3, 1);
 }
-.rlbl.has-hp .mh-hp {
+:is(.rlbl, .lbl.unit).has-hp .mh-hp {
   display: block;
 }
-.rlbl.sel .mh-hp {
+:is(.rlbl, .lbl.unit):is(.sel, .in-box) .mh-hp {
   transform: translateY(-1.5px);
 }
-.rlbl .mh-hp-fill {
+:is(.rlbl, .lbl.unit) .mh-hp-fill {
   display: block;
   height: 100%;
   width: var(--life, 100%);
@@ -175,12 +209,12 @@
 }
 
 /* 无外框精雕 V 弧四部件微图标（火控 · 装填 · 观瞄 · 机动） */
-.rlbl .mc-crits {
+:is(.rlbl, .lbl.unit) .mc-crits {
   position: absolute;
   inset: 0;
   pointer-events: none;
 }
-.rlbl .mc-crit {
+:is(.rlbl, .lbl.unit) .mc-crit {
   position: absolute;
   width: 12.5px;
   height: 12.5px;
@@ -190,10 +224,10 @@
   pointer-events: auto;
   z-index: 4;
 }
-#replayLabels.passthrough .mc-crit {
+:is(#replayLabels, #labels).passthrough .mc-crit {
   pointer-events: none;
 }
-.rlbl .mc-crit svg {
+:is(.rlbl, .lbl.unit) .mc-crit svg {
   width: 12px;
   height: 12px;
   display: block;
@@ -204,20 +238,20 @@
 .rlbl .mc-opt  { left: 30px; top: 34px; }
 .rlbl .mc-mob  { left: 44px; top: 30px; }
 
-.rlbl .mc-crit.sev-1 {
+:is(.rlbl, .lbl.unit) .mc-crit.sev-1 {
   color: #F4D42A;
   filter: drop-shadow(0 1px 1.1px rgba(0, 0, 0, 0.78));
 }
-.rlbl .mc-crit.sev-2 {
+:is(.rlbl, .lbl.unit) .mc-crit.sev-2 {
   color: #FF2E24;
   filter: drop-shadow(0 0 1.8px rgba(255, 42, 31, 0.58)) drop-shadow(0 1px 1.1px rgba(0, 0, 0, 0.85));
 }
 
 /* 左右两翼战术状态微图标：左翼林中隐蔽，右翼随车补给 / 热诱 / 弹药耗尽（立于黄铜选中扣外侧，零重叠） */
-.rlbl .mc-flank-l,
-.rlbl .mc-flank-r {
+:is(.rlbl, .lbl.unit) .mc-flank-l,
+:is(.rlbl, .lbl.unit) .mc-flank-r {
   position: absolute;
-  top: 11.5px;
+  top: 50%;
   translate: -50% -50%;
   display: flex;
   flex-direction: column;
@@ -228,69 +262,69 @@
   z-index: 4;
   transition: transform 140ms cubic-bezier(0.2, 0.9, 0.3, 1);
 }
-.rlbl .mc-flank-l {
-  left: -12px;
+:is(.rlbl, .lbl.unit) .mc-flank-l {
+  left: var(--flank-l);
 }
-.rlbl .mc-flank-r {
-  left: 56px;
+:is(.rlbl, .lbl.unit) .mc-flank-r {
+  left: var(--flank-r);
 }
-.rlbl.sel .mc-flank-l,
-.rlbl.sel .mc-flank-r {
+:is(.rlbl, .lbl.unit):is(.sel, .in-box) .mc-flank-l,
+:is(.rlbl, .lbl.unit):is(.sel, .in-box) .mc-flank-r {
   transform: translateY(-1.5px);
 }
 /* 驻楼步兵多队并排时右翼仅可能出现缺弹图标，紧贴图标右上侧避免蹭到相邻班组 */
-.rlbl.roof-member .mc-flank-r {
-  left: 48px;
+:is(.rlbl, .lbl.unit).roof-member .mc-flank-r {
+  left: calc(var(--pw) + 4px);
   top: 4px;
 }
-.rlbl .mc-tac {
+:is(.rlbl, .lbl.unit) .mc-tac {
   width: 12px;
   height: 12px;
   display: grid;
   place-items: center;
   pointer-events: auto;
 }
-#replayLabels.passthrough .mc-tac {
+:is(#replayLabels, #labels).passthrough .mc-tac {
   pointer-events: none;
 }
-.rlbl .mc-tac svg {
+:is(.rlbl, .lbl.unit) .mc-tac svg {
   width: 11.5px;
   height: 11.5px;
   display: block;
   overflow: visible;
 }
-.rlbl .mc-forest {
+:is(.rlbl, .lbl.unit) .mc-forest {
   color: #76E6A8;
   filter: drop-shadow(0 1px 1.1px rgba(0, 0, 0, 0.8));
 }
-.rlbl .mc-supply.sup-1 {
+:is(.rlbl, .lbl.unit) .mc-supply.sup-1 {
   color: #4FE07E;
   filter: drop-shadow(0 1px 1.1px rgba(0, 0, 0, 0.8));
 }
-.rlbl .mc-supply.sup-2,
-.rlbl .mc-flare.flr-1,
-.rlbl .mc-ammo.amm-1 {
+:is(.rlbl, .lbl.unit) .mc-supply.sup-2,
+:is(.rlbl, .lbl.unit) .mc-flare.flr-1,
+:is(.rlbl, .lbl.unit) .mc-ammo.amm-1 {
   color: #F4D42A;
   filter: drop-shadow(0 1px 1.1px rgba(0, 0, 0, 0.82));
 }
-.rlbl .mc-supply.sup-3,
-.rlbl .mc-flare.flr-2,
-.rlbl .mc-ammo.amm-2 {
+:is(.rlbl, .lbl.unit) .mc-supply.sup-3,
+:is(.rlbl, .lbl.unit) .mc-flare.flr-2,
+:is(.rlbl, .lbl.unit) .mc-ammo.amm-2 {
   color: #FF2E24;
   filter: drop-shadow(0 0 1.8px rgba(255, 42, 31, 0.56)) drop-shadow(0 1px 1.1px rgba(0, 0, 0, 0.86));
 }
 
 /* 单位名称：通透注记描边字 */
-.rlbl .nm {
+:is(.rlbl, .lbl.unit) .nm {
   position: relative;
   z-index: 2;
-  margin-top: 4px;
-  padding: 1px 4px;
+  margin-top: 5px;
+  padding: 1px 5px;
   background: none;
   border: 0;
   border-radius: 0;
   color: var(--paper);
-  font: 700 10.5px/1.15 "IBM Plex Sans", "Lato", "Noto Sans SC", system-ui, sans-serif;
+  font: 700 var(--nm-size)/1.15 "IBM Plex Sans", "Lato", "Noto Sans SC", system-ui, sans-serif;
   font-variant-numeric: tabular-nums lining-nums;
   letter-spacing: 0.015em;
   white-space: nowrap;
@@ -299,10 +333,14 @@
   text-shadow: 0 1px 2px #070b08, 0 0 4px #070b08d9;
   transition: margin-top 130ms ease;
 }
-.rlbl.has-parts .nm {
+.rlbl .nm {
+  margin-top: 4px;
+  padding-inline: 4px;
+}
+:is(.rlbl, .lbl.unit).has-parts .nm {
   margin-top: 17.5px;
 }
-.rlbl.sel .nm {
+:is(.rlbl, .lbl.unit):is(.sel, .in-box) .nm {
   color: #fffef6;
   text-shadow: 0 1px 2px #060807, 0 0 5px rgba(255, 228, 170, 0.48);
 }
@@ -334,24 +372,24 @@
 }
 
 /* 驻楼步兵多队归组：被折叠在后的虚影牌与共享底托微徽（.rroof） */
-.rlbl.roof-member .nm {
+:is(.rlbl, .lbl.unit).roof-member .nm {
   padding-inline: 2px;
-  max-width: 88px;
+  max-width: 92px;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.rlbl.roof-lead {
+:is(.rlbl, .lbl.unit).roof-lead {
   z-index: 4;
 }
-.rlbl.roof-lead.sel {
+:is(.rlbl, .lbl.unit).roof-lead:is(.sel, .in-box) {
   z-index: 6;
 }
-.rlbl.roof-stacked {
+:is(.rlbl, .lbl.unit).roof-stacked {
   z-index: calc(3 - var(--stack-idx, 1));
   opacity: calc(0.64 - var(--stack-idx, 1) * 0.16);
   pointer-events: none;
 }
-.rlbl.roof-stacked :is(.nm, .mini-hud, .mh-stress-back) {
+:is(.rlbl, .lbl.unit).roof-stacked :is(.nm, .mini-hud, .mh-stress-back) {
   opacity: 0;
   pointer-events: none;
 }
@@ -428,7 +466,7 @@
   pointer-events: auto;
   transition: transform 140ms ease, border-color 140ms ease, color 140ms ease;
 }
-#replayLabels.passthrough .rroof .roof-pill {
+:is(#replayLabels, #labels).passthrough .rroof .roof-pill {
   pointer-events: none;
 }
 .rroof button.roof-pill {

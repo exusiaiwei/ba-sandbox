@@ -3,15 +3,17 @@ import * as THREE from "three";
 import { Line2 } from "three/examples/jsm/lines/Line2.js";
 import { LineGeometry } from "three/examples/jsm/lines/LineGeometry.js";
 import { LineMaterial } from "three/examples/jsm/lines/LineMaterial.js";
-import type { HeightField, LosResult, RubbleFootprint, SmokePuff, ViewshedOptions } from "./heightfield";
+import { FOREST, type HeightField, type LosResult, type RubbleFootprint, type SmokePuff, type ViewshedOptions } from "./heightfield";
 import type { Cap, MapInfo } from "./maps";
 import type { BuildingHit } from "./scenery";
 import { coversMap, estimateRoute, routeTime } from "./route";
 import { COLORS, type Mark } from "./store";
-import { observer, resolveUnit, RING_COLORS, unitDef, unitRings } from "./units";
+import { observer, resolveUnit, RING_COLORS, unitDef, unitRings, type UnitDef } from "./units";
 import { teamColor, type Team } from "./replay-colors";
 import { unitIcon } from "./icons";
 import { altitudeOf } from "./minis";
+import { buildPlateInnerHtml, ensurePlateDefs, layoutRoofSquads, MAN_ICON_SVG, renderFlankIconsHtml } from "./plate-hud";
+import "./plate-hud.css";
 import { smokeCloudTexture, smokeRingTexture } from "./smoke-tex";
 import type { View } from "./view";
 
@@ -61,6 +63,10 @@ interface Label {
   y: number;
   /** 离地高度（米，不含垂直夸张）；默认 LIFT */
   lift?: () => number;
+  /** 规划单位标牌元信息（用于驻楼多队归组排版） */
+  unitMark?: Mark;
+  unitDef?: UnitDef;
+  nameLen?: number;
 }
 
 interface ArrowHead {
@@ -163,13 +169,57 @@ export class Overlay {
   private lastMarks: Mark[] = [];
   private capOwners: (-1 | 0 | 1)[] | null = null;
   private capOwnerSig = "";
+  private roofNodes = new Map<string, { el: HTMLElement; pill: HTMLElement; isStack: boolean; sig: string }>();
+  private pinnedRoofs = new Set<string>();
+  private hoveredRoof: string | null = null;
+  private roofCloseTimer: number | undefined;
 
   constructor(private view: View, private labelRoot: HTMLElement) {
+    ensurePlateDefs();
     for (const g of Object.values(this.groups)) view.overlay.add(g);
     view.onBeforeRender(() => this.syncArrows());
     view.onFrame(() => this.placeLabels());
     view.onResize((w, h) => {
       for (const m of this.materials) m.resolution.set(w, h);
+    });
+    // 规划沙盘驻楼 ≥3 队叠牌点击固定/收起与悬停展开（全委托，不干扰单位拖拽）
+    this.labelRoot.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      const btn = (e.target as HTMLElement).closest<HTMLButtonElement>("button.roof-pill");
+      if (!btn) return;
+      const key = btn.closest<HTMLElement>("[data-roof-key]")?.dataset.roofKey;
+      if (!key) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (this.pinnedRoofs.has(key)) this.pinnedRoofs.delete(key);
+      else this.pinnedRoofs.add(key);
+      this.placeLabels();
+    });
+    this.labelRoot.addEventListener("pointerover", (e) => {
+      const key = (e.target as HTMLElement).closest<HTMLElement>("[data-roof-key]")?.dataset.roofKey ?? null;
+      if (!key) return;
+      if (this.roofCloseTimer !== undefined) {
+        clearTimeout(this.roofCloseTimer);
+        this.roofCloseTimer = undefined;
+      }
+      if (this.hoveredRoof !== key) {
+        this.hoveredRoof = key;
+        this.placeLabels();
+      }
+    });
+    this.labelRoot.addEventListener("pointerout", (e) => {
+      if (!this.hoveredRoof) return;
+      const key = this.hoveredRoof;
+      const nextKey = (e.relatedTarget as HTMLElement | null)?.closest<HTMLElement>("[data-roof-key]")?.dataset.roofKey ?? null;
+      if (nextKey === key) return;
+      if (this.roofCloseTimer !== undefined) clearTimeout(this.roofCloseTimer);
+      this.roofCloseTimer = window.setTimeout(() => {
+        this.roofCloseTimer = undefined;
+        if (this.hoveredRoof === key) {
+          this.hoveredRoof = null;
+          this.placeLabels();
+        }
+      }, 220);
     });
   }
 
@@ -207,6 +257,14 @@ export class Overlay {
     this.setMeasure(null);
     this.selected = null;
     this.clear("selection");
+    for (const r of this.roofNodes.values()) r.el.remove();
+    this.roofNodes.clear();
+    this.pinnedRoofs.clear();
+    this.hoveredRoof = null;
+    if (this.roofCloseTimer !== undefined) {
+      clearTimeout(this.roofCloseTimer);
+      this.roofCloseTimer = undefined;
+    }
   }
 
   /** 2D/3D 切换后深度测试不同，全部重建 */
@@ -428,8 +486,39 @@ export class Overlay {
 
   private placeLabels() {
     const w = this.view.canvas.clientWidth, h = this.view.canvas.clientHeight;
-    for (const list of Object.values(this.labels))
+    const roofBuckets = new Map<string, { b: BuildingHit; color: Mark["color"]; items: Label[] }>();
+    const roofLabels = new Set<Label>();
+
+    for (const l of this.labels.marks) {
+      const m = l.unitMark;
+      const u = l.unitDef;
+      if (!m || !u || u.type !== "Infantry" || m.garrison === false) continue;
+      const b = this.garrisonInfo?.(m);
+      if (!b?.canEnterNow) continue;
+      const key = `${b.idx}:${m.color}`;
+      let bucket = roofBuckets.get(key);
+      if (!bucket) {
+        bucket = { b, color: m.color, items: [] };
+        roofBuckets.set(key, bucket);
+      }
+      bucket.items.push(l);
+    }
+
+    const multiColorByBld = new Map<number, string[]>();
+    for (const [key, bucket] of roofBuckets) {
+      if (bucket.items.length < 2) {
+        roofBuckets.delete(key);
+        continue;
+      }
+      for (const l of bucket.items) roofLabels.add(l);
+      const list = multiColorByBld.get(bucket.b.idx) ?? [];
+      list.push(key);
+      multiColorByBld.set(bucket.b.idx, list);
+    }
+
+    for (const list of Object.values(this.labels)) {
       for (const l of list) {
+        if (roofLabels.has(l)) continue;
         const p = this.view.project(l.x, l.y, l.lift ? l.lift() / this.view.exag : LIFT);
         const on = p.visible && p.x > -50 && p.y > -50 && p.x < w + 50 && p.y < h + 50;
         l.el.style.display = on ? "" : "none";
@@ -438,8 +527,145 @@ export class Overlay {
           l.el.style.translate = (p.x > w - 225 ? "calc(-100% - 12px)" : "12px")
             + (p.y < 115 ? " 8px" : " calc(-100% - 6px)");
         }
-        if (on) l.el.style.transform = `translate(${p.x.toFixed(1)}px, ${p.y.toFixed(1)}px)`;
+        if (on) {
+          l.el.style.transform = `translate(${p.x.toFixed(1)}px, ${p.y.toFixed(1)}px)`;
+          if (l.unitMark) {
+            l.el.classList.remove("roof-member", "roof-lead", "roof-stacked");
+            delete l.el.dataset.roofKey;
+            l.el.style.removeProperty("--stack-idx");
+          }
+        }
       }
+    }
+
+    const visibleRoofs = new Set<string>();
+    for (const [key, bucket] of roofBuckets) {
+      const { b, color, items } = bucket;
+      let leadIdx = 0;
+      let anySel = false;
+      let totalMen = 0;
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        if (it.unitMark?.id === this.selected?.id) {
+          leadIdx = i;
+          anySel = true;
+        }
+        if (it.unitDef?.men) totalMen += it.unitDef.men;
+      }
+      const leadLift = items[leadIdx].lift ? items[leadIdx].lift!() : (b.standH + LIFT);
+      const p = this.view.project(b.x, b.y, leadLift / this.view.exag);
+      const on = p.visible && p.x > -90 && p.y > -90 && p.x < w + 90 && p.y < h + 90;
+      if (!on) {
+        for (const it of items) it.el.style.display = "none";
+        continue;
+      }
+      const sibKeys = multiColorByBld.get(b.idx) ?? [key];
+      const tierLift = Math.max(0, sibKeys.indexOf(key)) * 54;
+      const rx = p.x;
+      const ry = p.y - tierLift;
+      const isStack = items.length >= 3;
+      const expanded = !isStack || this.pinnedRoofs.has(key) || this.hoveredRoof === key;
+      let roofSpan = 84;
+
+      if (!isStack || expanded) {
+        const widths = items.map((it) => Math.max(58, Math.min(96, (it.nameLen ?? 6) * 6.5 + 12)));
+        const layout = layoutRoofSquads(widths, leadIdx, 6, 54);
+        roofSpan = layout.span;
+        for (const slot of layout.slots) {
+          const it = items[slot.idx];
+          it.el.style.display = "";
+          it.el.style.transform = `translate(${(rx + slot.x).toFixed(1)}px, ${(ry - 26 - slot.rise).toFixed(1)}px)`;
+          it.el.classList.add("roof-member");
+          it.el.classList.toggle("roof-lead", slot.idx === leadIdx);
+          it.el.classList.remove("roof-stacked");
+          it.el.style.removeProperty("--stack-idx");
+          if (isStack) it.el.dataset.roofKey = key;
+          else delete it.el.dataset.roofKey;
+        }
+      } else {
+        const lead = items[leadIdx];
+        lead.el.style.display = "";
+        lead.el.style.transform = `translate(${rx.toFixed(1)}px, ${(ry - 26).toFixed(1)}px)`;
+        lead.el.classList.add("roof-member", "roof-lead");
+        lead.el.classList.remove("roof-stacked");
+        lead.el.dataset.roofKey = key;
+        lead.el.style.removeProperty("--stack-idx");
+
+        let stackSlot = 0;
+        for (let i = 0; i < items.length; i++) {
+          if (i === leadIdx) continue;
+          stackSlot++;
+          const it = items[i];
+          if (stackSlot > 2) {
+            it.el.style.display = "none";
+            continue;
+          }
+          it.el.style.display = "";
+          it.el.style.transform = `translate(${(rx + stackSlot * 6).toFixed(1)}px, ${(ry - 26 - stackSlot * 3.5).toFixed(1)}px)`;
+          it.el.classList.add("roof-member", "roof-stacked");
+          it.el.classList.remove("roof-lead");
+          delete it.el.dataset.roofKey;
+          it.el.style.setProperty("--stack-idx", String(stackSlot));
+        }
+      }
+
+      visibleRoofs.add(key);
+      let rNode = this.roofNodes.get(key);
+      if (!rNode) {
+        const el = document.createElement("div");
+        el.className = "rroof";
+        const pill = document.createElement(isStack ? "button" : "span");
+        if (isStack) (pill as HTMLButtonElement).type = "button";
+        pill.className = "roof-pill";
+        el.appendChild(pill);
+        this.labelRoot.appendChild(el);
+        rNode = { el, pill, isStack, sig: "" };
+        this.roofNodes.set(key, rNode);
+      } else if (rNode.isStack !== isStack) {
+        const pill = document.createElement(isStack ? "button" : "span");
+        if (isStack) (pill as HTMLButtonElement).type = "button";
+        pill.className = "roof-pill";
+        rNode.pill.replaceWith(pill);
+        rNode.pill = pill;
+        rNode.isStack = isStack;
+        rNode.sig = "";
+      }
+      rNode.el.style.display = "";
+      rNode.el.style.setProperty("--c", COLORS[color]?.hex ?? "#f0c786");
+      rNode.el.style.setProperty("--roof-span", `${Math.round(roofSpan)}px`);
+      rNode.el.style.transform = `translate(${rx.toFixed(1)}px, ${ry.toFixed(1)}px)`;
+      if (isStack) rNode.el.dataset.roofKey = key;
+      else delete rNode.el.dataset.roofKey;
+      rNode.el.classList.toggle("sel", anySel);
+      rNode.el.classList.toggle("expanded", isStack && expanded);
+      const sig = `${isStack ? 1 : 0}|${items.length}|${totalMen}`;
+      if (sig !== rNode.sig) {
+        rNode.sig = sig;
+        if (isStack) {
+          rNode.pill.innerHTML = totalMen > 0
+            ? `<b>×${items.length}</b><i></i><span>${MAN_ICON_SVG}${totalMen}</span>`
+            : `<b>×${items.length}</b>`;
+          rNode.pill.title = totalMen > 0
+            ? `同楼 ${items.length} 队 · 总兵力 ${totalMen} 人 · 悬停展开，点击固定/收起`
+            : `同楼 ${items.length} 队 · 悬停展开，点击固定/收起`;
+        } else {
+          rNode.pill.innerHTML = totalMen > 0
+            ? `<span>${MAN_ICON_SVG}${totalMen}</span>`
+            : `<b>×${items.length}</b>`;
+          rNode.pill.title = totalMen > 0
+            ? `同楼 ${items.length} 队 · 总兵力 ${totalMen} 人`
+            : `同楼 ${items.length} 队`;
+        }
+      }
+    }
+
+    for (const [key, rNode] of this.roofNodes) {
+      if (!visibleRoofs.has(key)) {
+        rNode.el.remove();
+        this.roofNodes.delete(key);
+        if (this.hoveredRoof === key) this.hoveredRoof = null;
+      }
+    }
   }
 
   // ---------- 内容 ----------
@@ -626,13 +852,35 @@ export class Overlay {
         const u = base ? resolveUnit(base, m.mods) : undefined;
         const sel = this.selected?.id === m.id ? " sel" : "";
         const prev = key === "preview" ? " preview" : "";
+        const name = u?.name ?? "未知单位";
         const roofTag = key === "preview" && (m.roof ?? 0) > 2 ? `<small class="roof">进楼</small>` : "";
-        const el = this.label(key, p0[0], p0[1], `<span class="ms">${u ? unitIcon(u, m.color) : "?"}</span><span class="nm">${escapeHtml(u?.name ?? "未知单位")}${roofTag}</span>`, `unit${sel}${prev}`, col);
-        if (key !== "preview") el.dataset.id = m.id;
+        const html = buildPlateInnerHtml(u ? unitIcon(u, m.color) : "?", `${escapeHtml(name)}${roofTag}`);
+        const el = this.label(key, p0[0], p0[1], html, `unit${sel}${prev}`, col);
+        if (key !== "preview") {
+          el.dataset.id = m.id;
+          const inBld = Boolean(u?.type === "Infantry" && m.garrison !== false && this.garrisonInfo?.(m)?.canEnterNow);
+          const inForest = Boolean(
+            u && (u.type === "Vehicle" || u.type === "Infantry") && !inBld && this.hf?.cover(p0[0], p0[1]) === FOREST,
+          );
+          if (inForest) {
+            const flankL = el.querySelector<HTMLElement>(".mc-flank-l");
+            if (flankL) flankL.innerHTML = renderFlankIconsHtml(true, 0, 0, 0).left;
+          }
+          const tip = [name];
+          if (u?.men) tip.push(`${u.men} 人`);
+          if (inForest) tip.push("林中隐蔽");
+          el.title = tip.join(" · ");
+        }
         const list = this.labels[key];
-        list[list.length - 1].lift = key === "preview"
+        const entry = list[list.length - 1];
+        entry.lift = key === "preview"
           ? () => (m.roof ?? 0) + LIFT
           : () => (this.unitTop ? this.unitTop(m) : LIFT);
+        if (key === "marks") {
+          entry.unitMark = m;
+          entry.unitDef = u;
+          entry.nameLen = name.length;
+        }
         break;
       }
     }
