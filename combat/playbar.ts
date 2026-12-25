@@ -17,7 +17,11 @@ export function playbar(signal:AbortSignal, exit:()=>void, combat:ReturnType<typ
   const top = document.createElement("section");
   top.id = "battle-hud";
   top.className = "hud-cluster";
-  top.innerHTML = `<button class="pill-btn" data-key="KeyN" title="增援（N）" disabled>${orderIconSvg("supply",16)}增援<small hidden></small><kbd>N</kbd></button>
+  top.innerHTML = `<div class="rp-povbar" role="group" aria-label="阵营视角">
+      <button data-pov="all" title="中立视角，查看和指挥双方">中立</button>
+      <button data-pov="A" class="t0" title="蓝方视角，使用 A 队视野并指挥 A 队">A 队</button>
+      <button data-pov="B" class="t1" title="红方视角，使用 B 队视野并指挥 B 队">B 队</button>
+    </div><span class="sep"></span><button class="pill-btn" data-key="KeyN" title="增援（N）" disabled>${orderIconSvg("supply",16)}增援<small hidden></small><kbd>N</kbd></button>
     <span class="free-flight" hidden>自由空战</span><span class="sep"></span><button class="pill-btn" data-key="exit" title="退出本次推演，返回沙盘原部署">${retreat}返回部署</button>`;
   top.querySelector<HTMLButtonElement>('[data-key="exit"]')!.onclick = exit;
   const buy = top.querySelector<HTMLButtonElement>('[data-key="KeyN"]')!;
@@ -53,6 +57,8 @@ export function playbar(signal:AbortSignal, exit:()=>void, combat:ReturnType<typ
     buy.disabled = false;
     buy.onclick = ()=>dispatch("KeyN",false);
     const s = world.session;
+    const pov = top.querySelectorAll<HTMLButtonElement>("[data-pov]");
+    for (const b of pov) b.onclick = () => dispatch("pov:"+b.dataset.pov, false);
     async function snapshot() {
       const checkpoint = await combat.checkpoint();
       return { checkpoint, selected:ui.units.map(u=>u.id), camera:view.getCam() };
@@ -73,6 +79,13 @@ export function playbar(signal:AbortSignal, exit:()=>void, combat:ReturnType<typ
       else if (b?.dataset.key) dispatch(b.dataset.key,e.shiftKey);
     };
     function render(library:boolean) {
+      for (const b of pov) {
+        const on = b.dataset.pov === ui.perspective;
+        if (b.getAttribute("aria-pressed") !== String(on)) {
+          b.setAttribute("aria-pressed", String(on));
+          b.classList.toggle("on", on);
+        }
+      }
       buy.setAttribute("aria-pressed",String(library));
       free.hidden=!s.sim.freeAir;
       const count=s.reinforcements.pending.size;

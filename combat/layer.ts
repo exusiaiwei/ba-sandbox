@@ -1,4 +1,7 @@
-import type { Unit, Encounter } from "./engine/engagement.ts";
+import { opticsRange, type Unit, type Encounter } from "./engine/engagement.ts";
+import { eye } from "./helicopters.ts";
+import { canCommand, observed, type Perspective } from "./perspective.ts";
+import { TeamFog, type GroundObserver } from "../src/team-fog";
 import { crowdedNames, type AirLabel } from "./air-labels.ts";
 import { position } from "./engine/drill-flight.ts";
 import { effectiveUnit } from "./refit";
@@ -24,12 +27,39 @@ export function createLayer(view: View, preview: Preview, session: Session) {
   const { houses } = session;
   const roofs = new Map<number, { el: HTMLDivElement; units: Unit[]; html:string }>();
   const fires = new Map<string,AnimatedDioramaHandle>();
+  let perspective: Perspective = "all";
+  let fog: TeamFog | undefined;
+  let lastPaint = -Infinity, paintedSim: Encounter | undefined;
   let effects = "";
-  function syncEffects(sim:Encounter) {
+  function syncFog(units:Unit[], side:Perspective) {
+    if (side === "all") {
+      fog?.hide();
+      return;
+    }
+    const now = performance.now();
+    // Only the shaded ground is throttled. Models, hit tests and plates use
+    // the combat scan immediately, even while paused or stepping a frame.
+    if (side === perspective && paintedSim === session.sim && session.running && now-lastPaint < 240) return;
+    lastPaint = now;
+    paintedSim = session.sim;
+    if (!fog) {
+      fog = new TeamFog(view, view.overlay);
+      fog.build();
+    }
+    const observers: GroundObserver[] = [];
+    for (const u of units) {
+      if (u.team !== side || !u.card.optics) continue;
+      const b = houses.current(u);
+      observers.push({ x:u.pos[0], y:u.pos[1], eye:b?.eye || eye(u), optics:opticsRange(u),
+        inBuilding:!!b, footprints:b?.footprints });
+    }
+    fog.paint(observers, houses.smoke);
+  }
+  function syncEffects(sim:Encounter, depots:ReturnType<typeof observed>["depots"]) {
     const marks:Mark[] = houses.smoke.map(({x,y,r},i)=>({
       type:"smoke", id:"puff/"+i, pts:[[x,y]], r, color:"neutral", map:preview.map, at:0,
     }));
-    for (const d of session.logistics.depots.values()) marks.push({
+    for (const d of depots) marks.push({
       type:"supply", id:d.id, pts:[d.pos], r:d.radius, color:d.team==="A"?"own":"enemy", map:preview.map, at:0,
     });
     const key = JSON.stringify(marks);
@@ -62,6 +92,7 @@ export function createLayer(view: View, preview: Preview, session: Session) {
     el: HTMLElement; mark: Mark & { liveAltitude?:number; liveBank?:number; livePitch?:number }; cache: PlateStatusCache; offset: number; rise: number;
   }>();
 
+  let rosterVersion = 0;
   function syncRoster(units: Unit[]) {
     // The simulation may notify us after the view has drawn this frame.
     // Keep survivor nodes and the canvas attached, even across a kill or spawn.
@@ -100,13 +131,18 @@ export function createLayer(view: View, preview: Preview, session: Session) {
         flankLEl: el.querySelector<HTMLElement>(".mc-flank-l"), flankREl: el.querySelector<HTMLElement>(".mc-flank-r"),
         critsEl: el.querySelector<HTMLElement>(".mc-crits") }, offset: 0, rise: 0 });
     }
-    if (changed) preview.show(units.map(u => items.get(u.id)!.mark));
+    if (changed) {
+      rosterVersion++;
+      preview.show(units.map(u => items.get(u.id)!.mark));
+    }
   }
 
-  function sync() {
-    const units=session.field, sim=session.sim;
+  function sync(side: Perspective) {
+    const sim=session.sim, { units, depots }=observed(session,side);
+    syncFog(units,side);
+    perspective=side;
     syncRoster(units);
-    syncEffects(sim);
+    syncEffects(sim,depots);
     const loaded = new Set(sim.units.filter(u=>u.hp && u.carrierId).map(u=>u.carrierId));
     const groups = new Map<number, Unit[]>();
     for (const u of units) {
@@ -194,7 +230,7 @@ export function createLayer(view: View, preview: Preview, session: Session) {
 
   function wakes(sim:Encounter) {
     for(const u of sim.units) {
-      if (!u.hp || !u.flight) continue;
+      if (!u.hp || !u.flight || !items.has(u.id)) continue;
       const path=u.flight.trail;
       const p=view.project(...u.pos,u.air!.height/view.exag);
       if (!p.visible || !path.length) continue;
@@ -233,6 +269,7 @@ export function createLayer(view: View, preview: Preview, session: Session) {
     }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
+    fog?.refresh3D();
     wakes(sim);
     ctx.setLineDash([5, 5]);
     for (const u of chosen) {
@@ -251,6 +288,21 @@ export function createLayer(view: View, preview: Preview, session: Session) {
       }
       for (const order of [u.order, ...u.queue ?? []]) {
         if (!order || pursuit && order===u.order) continue;
+        if (order.strike) {
+          const {start,end,length}=order.strike;
+          segment(a,start,"#ffe0a2",1.4);
+          ctx.setLineDash([]);
+          if(length) segment(start,end,"#ffab63",2.5);
+          const p=view.project(...end,2);
+          ctx.beginPath();
+          ctx.arc(p.x,p.y,5,0,Math.PI*2);
+          ctx.strokeStyle="#ffcb82";
+          ctx.lineWidth=1.6;
+          ctx.stroke();
+          ctx.setLineDash([5,5]);
+          a=end;
+          continue;
+        }
         if (order.force) {
           segment(a, order.force.point, "#ffad68", 1.8);
           const end=order.force.mission?.end;
@@ -296,7 +348,8 @@ export function createLayer(view: View, preview: Preview, session: Session) {
     }
     for (const u of sim.units) {
       const aim = u.designation;
-      if (!aim || !u.hp) continue;
+      if (!aim || !u.hp || !canCommand(perspective,u)) continue;
+      if ("id" in aim && !items.has(aim.id)) continue;
       const dest="point" in aim ? aim.point : sim.units.find(v=>v.id===aim.id)?.pos;
       if (dest) segment(u.pos,dest,"#a4ed80cb",1.3);
     }
@@ -307,17 +360,38 @@ export function createLayer(view: View, preview: Preview, session: Session) {
       el.style.transform=`translate(${Math.round(p.x)}px,${Math.round(p.y)-5}px)`;
       el.classList.toggle("sel",units.some(v=>chosen.includes(v)));
     }
+    // A brief ground footprint for each detonation, including blind drops.
+    // Time comes from the simulation, so pausing and seeking preserve it.
+    for(let i=sim.events.length-1;i>=0;i--) {
+      const e=sim.events[i], age=sim.time-e.time;
+      if(age>.8) break;
+      if(!e.blast || (perspective!=="all" && !items.has(e.who))) continue;
+      const t=age/.8, [x,y]=e.point, radius=e.blast*(1-(1-t)**3);
+      ctx.beginPath();
+      for(let j=0;j<=32;j++) {
+        const a=j*Math.PI/16;
+        const p=view.project(x+radius*Math.cos(a),y+radius*Math.sin(a),2);
+        if(!j) ctx.moveTo(p.x,p.y); else ctx.lineTo(p.x,p.y);
+      }
+      ctx.fillStyle=`rgba(255,173,78,${.48*(1-t)**2})`;
+      ctx.strokeStyle=`rgba(255,221,153,${.9*(1-t)})`;
+      ctx.lineWidth=1.5;
+      ctx.fill();
+      ctx.stroke();
+    }
     // Trace only the travelled part of a live projectile, including a miss.
     for (const shot of sim.shots) {
+      if (perspective!=="all" && !items.has(shot.from)) continue;
       const age = Math.min(shot.duration, sim.time - shot.start);
       const project = (t: number) => {
         const p = position(shot, t);
         const z = shot.altitude + t * (shot.climb - .5 * shot.gravity * t);
         return view.project(...p, (z - preview.hf.meshHeight(...p))/view.exag);
       };
-      const trail = shot.missile?.trail;
+      const airborne=shot.missile ?? shot.drop;
+      const trail = airborne?.trail?.length ? airborne.trail : undefined;
       const airPoint = ([x,y,z]:[number,number,number]) => view.project(x,y,(z-preview.hf.meshHeight(x,y))/view.exag);
-      const tip = trail ? airPoint(shot.missile!.pos) : project(age);
+      const tip = trail ? airPoint(airborne!.pos) : project(age);
       const tail = trail ? airPoint(trail[0]) : project(Math.max(0, age - .12));
       if (!tip.visible) continue;
       const light = ctx.createLinearGradient(tail.x, tail.y, tip.x, tip.y);
@@ -355,7 +429,7 @@ export function createLayer(view: View, preview: Preview, session: Session) {
       el.style.transform = `translate(${Math.round(x)}px,${Math.round(y)}px)`;
       el.hidden = false;
       el.classList.toggle("sel", selected);
-      el.classList.toggle("in-box", !!box && (x-box.x)*(x-box.x2)<=0 && (y-box.y)*(y-box.y2)<=0);
+      el.classList.toggle("in-box", canCommand(perspective,u) && !!box && (x-box.x)*(x-box.x2)<=0 && (y-box.y)*(y-box.y2)<=0);
       el.classList.toggle("fire", sim.time - u.lastFire < .24);
     }
     const muted = crowdedNames(airLabels);
@@ -399,10 +473,11 @@ export function createLayer(view: View, preview: Preview, session: Session) {
     return found;
   }
   function visibleType(units: Unit[], hit: Unit) {
-    return units.filter(u => u.team === hit.team && u.card.id === hit.card.id && !items.get(u.id)?.el.hidden && u.hp);
+    return units.filter(u => u.team === hit.team && u.card.id === hit.card.id && items.get(u.id)?.el.hidden === false && u.hp);
   }
-  return { sync, draw, hits, onPlate, visibleType, close() {
+  return { sync, draw, hits, onPlate, visibleType, get rosterVersion() { return rosterVersion; }, close() {
     for (const f of fires.values()) { f.group.removeFromParent(); f.dispose(); }
+    fog?.dispose();
     fires.clear();
     root.remove();
   } };

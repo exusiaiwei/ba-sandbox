@@ -29,6 +29,18 @@ export function scenario(name: string, preview: Preview) {
       yaw:enemy?Math.PI/2:-Math.PI/2,at:0 };
   }
   async function prepare(cards:Map<number,Card>,nav:Nav):Promise<Mark[]> {
+    if (["cas","su25t","bombing","cruise","guided"].includes(name)) {
+      const auto=name==="cas" || name==="su25t", cruise=name==="cruise", laser=name==="guided";
+      const x=cruise?1180:2630, y=3955;
+      const plane=unit("blue",name==="su25t"?374:auto?307:cruise?293:laser?292:285,x,y);
+      const marks=[plane,...[0,1,2,3].map(i=>unit(i?"truck-"+i:"red",235,4570+i*115,y,true))];
+      if(auto || laser) marks.push(unit("observer",51,4200,y+45));
+      if(auto) orders.set("blue",{kind:"move",path:[[x,y],[5330,y]]});
+      selected="blue";
+      const h=cruise?2800:1740;
+      camera={t:[cruise?3100:3820,y],h,o:[0,h*1.1,h*.65]};
+      return marks;
+    }
     if (name==="airshow" || name==="intercept") {
       const pairs=name==="airshow" ? [[297,44],[283,169],[285,310],[289,315],[294,309],[291,465]] : [[283,169]];
       const marks:Mark[]=[];
@@ -88,6 +100,16 @@ export function scenario(name: string, preview: Preview) {
     }
     const u = rows.find(v=>v.id===selected);
     const target = rows.find(v=>v.id==="red");
+    if (u && target) {
+      const [x,y]=target.pos;
+      if(name==="bombing") world.airStrike(u,[x,y],{mode:"bomb",end:[x+345,y]});
+      if(name==="cruise") world.airStrike(u,[x+115,y],{mode:"precision",count:2});
+      if(name==="guided") {
+        const observer=rows.find(v=>v.id==="observer");
+        if(observer) world.designate(observer,target);
+        world.airStrike(u,[x+25,y],{mode:"precision",ammo:288});
+      }
+    }
     if (u && target && u.card.guns.some(g=>g.artillery)) {
       const [x,y]=target.pos;
       if(name==="mortar") void world.fireMission(u,[x,y-100],{ammo:"smoke",duration:"short",mode:"creeping",end:[x,y+100]});

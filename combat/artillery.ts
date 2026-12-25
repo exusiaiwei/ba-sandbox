@@ -136,7 +136,7 @@ export function shellImpact(sim: Encounter, hf: Terrain, s: Shot): "flying" | un
   }
   const obstruction = (t: number) => {
     const [x,y] = position(s,t);
-    return altitude(s,t) <= (hf.surface?.(x,y) ?? hf.ground(x,y)) + (hf.building?.(x,y) ?? 0);
+    return altitude(s,t) <= 1e-6 + (hf.surface?.(x,y) ?? hf.ground(x,y)) + (hf.building?.(x,y) ?? 0);
   };
   const steps = Math.max(1, Math.ceil(Math.hypot(...s.velocity)*end));
   let surface = false;
@@ -154,8 +154,8 @@ export function shellImpact(sim: Encounter, hf: Terrain, s: Shot): "flying" | un
     break;
   }
   if (!direct && !surface) return "flying";
-  const point = position(s,end), screen = s.gun.artillery!.screen;
-  sim.emit({ kind: "impact", who:s.from, to:direct?.id, point, ammo:s.gun.ammo, distance:s.distance });
+  const point = position(s,end), screen = s.gun.artillery?.screen;
+  sim.emit({ kind: "impact", blast:s.gun.payload ? s.gun.radius : undefined, who:s.from, to:direct?.id, point, ammo:s.gun.ammo, distance:s.distance });
   if (screen) sim.screen?.(point,screen.radius,screen.duration);
   else {
     if (direct) source.contacts++;

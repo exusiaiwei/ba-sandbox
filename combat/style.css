@@ -474,6 +474,8 @@
 .battle-layer { position:absolute; inset:0; z-index:3; user-select:none; overflow:hidden; }
 .battle-layer, .battle-layer * { pointer-events:none !important; }
 .battle-layer>canvas { width:100%; height:100%; }
+/* Leave room for an active progress meter over the health bar. */
+.battle-layer .battle-unit:is(.exiting,.radar-starting).has-hp .mc-crits { translate:0 -6px; }
 /* Preserve the name's footprint. Collapsing it moves the silhouette and hit area. */
 .battle-layer .battle-unit.aircraft .nm { transition:opacity 140ms ease; }
 .battle-layer .battle-unit.crowded-name .nm { opacity:0; transition-delay:90ms; }
@@ -485,7 +487,7 @@
   border:1px solid rgba(240,199,134,.25);
 }
 #battle-hud button { display:inline-flex; align-items:center; gap:4px; white-space:nowrap; }
-#battle-hud [aria-pressed=true], .barrage button[aria-pressed=true] {
+#battle-hud .pill-btn[aria-pressed=true], .barrage button[aria-pressed=true] {
   border-color:rgba(240,199,134,.55); background:rgba(240,199,134,.13); color:var(--accent);
 }
 .ud-chips:empty { display:none; }
@@ -509,6 +511,9 @@
   position:fixed; z-index:35; white-space:nowrap; font-variant-numeric:tabular-nums;
 }
 #battle-hud { top:12px; right:12px; }
+#battle-hud .rp-povbar { background:var(--bg); border:1px solid var(--line); border-radius:var(--r-sm); padding:2px; gap:2px; }
+#battle-hud .rp-povbar button { justify-content:center; height:24px; padding:0 7px; }
+#reserve-team button:disabled { opacity:.42; cursor:default; }
 #battle-hud kbd, #battle-saves kbd {
   font:600 10px/1 system-ui; color:var(--accent); margin-left:3px;
   padding:2px 4px; border:1px solid #e8c18336; border-radius:4px;
@@ -562,18 +567,22 @@
 .cargo-footer button { font-size:12px; }
 .cargo-commit { flex:1; background:var(--brass-btn-bg); border-color:var(--line-brass); color:#ffe6b4; }
 
-@media (max-width:990px) {
+@media (max-width:1070px) {
   .combat-open #bar .brand, .combat-open #bar .brand+.sep { display:none; }
+}
+@media (max-width:990px) {
   #battle-play { left:calc(50% + 43px); }
   #battle-message:not(:empty) { top:70px; bottom:auto; }
 }
-@media (max-width:880px) {
+@media (max-width:950px) {
   .combat-open #hudNav .map-picker, .combat-open #hudNav .pill-btn span { display:none; }
+}
+@media (max-width:880px) {
   #battle-play { left:50%; bottom:6px; }
   #baUnitDock, #baCmdDeck { bottom:54px; }
   .combat-open #unitPanel { max-height:calc(100dvh - 122px); }
 }
-@media (max-width:640px) {
+@media (max-width:720px) {
   #battle-hud { top:56px; left:10px; right:auto; gap:2px; }
   .combat-open #unitPanel { top:101px; max-height:calc(100dvh - 161px); }
   #battle-message:not(:empty) { top:102px; }
@@ -583,7 +592,8 @@
   #battle-play .seg button { padding:0 5px; font-size:11px; }
 }
 @media (max-width:510px) {
-  #battle-hud kbd, #battle-play .sep, #battle-play .pill-btn svg { display:none; }
+  #battle-hud kbd, #battle-hud .sep, #battle-hud .free-flight, #battle-play .sep, #battle-play .pill-btn svg { display:none; }
+  #battle-hud .rp-povbar button { padding:0 4px; }
   #battle-play { max-width:99vw; padding:3px; }
   #baUnitDock { max-width:calc(100vw - 169px); }
   #baCmdDeck { transform-origin:bottom right; transform:scale(.78); }
@@ -679,3 +689,5 @@
 
 .reserve-warning:not(:empty) { flex:none; margin-bottom:5px; font-size:11px; color:var(--accent);
   white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.barrage .strike-rounds { display:flex; flex-wrap:wrap; gap:3px; max-width:172px; }
+.strike-rounds button { flex:1 0 auto; padding:0 6px; font-size:11px; }

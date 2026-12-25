@@ -1,7 +1,9 @@
 import { localBoard } from "../src/main";
+import { canCommand } from "./perspective.ts";
 import { orderIconSvg } from "../src/game-icons";
 import { fireControl, type Team } from "./engine/engagement.ts";
 import { boost } from "./flight";
+import { available } from "./strike.ts";
 import { ability, modes } from "./commands.ts";
 import { bindOrders, type UI } from "./input.ts";
 import { acceptsAbility, commandTiles, payloads, returnToBase } from "./controls.ts";
@@ -77,7 +79,7 @@ async function enter(name?:string) {
     const {session:s}=world;
     const models=layer=createLayer(view,host,s);
     const selected=demo?.seed(world)??s.field.filter(u=>u.id===host.selectedId);
-    const ui:UI={units:selected,mission:{ammo:"he",duration:"short",pattern:"point"}};
+    const ui:UI={perspective:"all",units:selected,mission:{ammo:"he",duration:"short",pattern:"point"}};
     const input=bindOrders({selection:ui,view,board:host,models,world,update,notify,signal});
     const render=instruments(s,ui,signal,dispatch,input.choose,update);
     const side=document.createElement("div");
@@ -126,8 +128,11 @@ async function enter(name?:string) {
       if (!library && !open) return;
       cargo.close();
       queue.clear();
-      library=open; team=sideTeam;
-      for(const b of side.querySelectorAll("button")) b.setAttribute("aria-pressed",String(b.dataset.team===team));
+      library=open; team=ui.perspective==="all" ? sideTeam : ui.perspective;
+      for(const b of side.querySelectorAll<HTMLButtonElement>("button[data-team]")) {
+        b.setAttribute("aria-pressed",String(b.dataset.team===team));
+        b.disabled=ui.perspective!=="all" && b.dataset.team!==team;
+      }
       host.library(!open?null:{
         allowed:id=>world.cards.has(id), enemy:team==="B",
         choose(id) {
@@ -140,7 +145,7 @@ async function enter(name?:string) {
     }
     side.onclick=e=>{
       const key=(e.target as Element).closest("button")?.dataset.team;
-      if((key==="A"||key==="B") && key!==team) { picker(true,key); update(); }
+      if(ui.perspective==="all" && (key==="A"||key==="B") && key!==team) { picker(true,key); update(); }
     };
     refill.onclick=()=>{
       const kg=ui.units.reduce((n,u)=>n+s.reinforcements.refill(u),0);
@@ -166,11 +171,11 @@ async function enter(name?:string) {
       const {sim}=s;
       if(ui.units.length) {
         const ids=new Set(ui.units.map(u=>u.carrierId??u.id));
-        ui.units=s.field.filter(u=>ids.has(u.id));
+        ui.units=s.field.filter(u=>ids.has(u.id) && canCommand(ui.perspective,u));
         if(!ui.units.length && ui.mode!=="reinforce") input.disarm();
       }
       input.track();
-      models.sync();
+      models.sync(ui.perspective);
       input.camera();
       bar.render(library);
       if (library) {
@@ -190,6 +195,7 @@ async function enter(name?:string) {
         for(const e of sim.events.slice(index+1)) {
           if(!ui.units.some(u=>u.id===e.who||u.id===e.designator||u.id===e.to)) continue;
           if(e.kind==="laser") notify(e.ammo+" 捕获激光点");
+          if(e.kind==="airIntercept") notify("防空拦截 · "+e.ammo);
           if(e.kind==="intercept") notify("主动防护拦截 · "+e.ammo);
           if(e.kind==="lostLock") notify(e.ammo+" 失锁");
           if(e.kind==="reacquire") notify(e.ammo+" 重新锁定");
@@ -198,6 +204,18 @@ async function enter(name?:string) {
     }
     async function action(key:string,shift:boolean) {
       if(key==="exit") return exit();
+      if(key.startsWith("pov:")) {
+        const next=key.slice(4);
+        if(next===ui.perspective || (next!=="A" && next!=="B" && next!=="all")) return;
+        if(editor.active || cargo.active || ui.reinforcement) return notify("请先完成或取消当前配载和增援");
+        const reopen=library;
+        picker(false);
+        input.reset();
+        message.replaceChildren();
+        ui.perspective=next;
+        if(reopen) picker(true);
+        return;
+      }
       if(key==="Escape" && cargo.active) return cargo.back();
       if(key==="Escape" && library && queue.back()) return;
       if(key==="refit") {
@@ -237,7 +255,19 @@ async function enter(name?:string) {
         const {units}=ui;
         const tile=commandTiles(s,ui).find(t=>"Key"+t.key===key);
         if(!tile || tile.disabled)return;
-        if(key==="KeyI") { input.sight("toggle"); return; }
+        if(tile.icon==="sight") { input.sight("toggle"); return; }
+        if(tile.icon==="strafingRun" || tile.icon==="bombingRun" || tile.icon==="precisionStrike") {
+          const mode=tile.icon==="strafingRun" ? "strafe" : tile.icon==="bombingRun" ? "bomb" : "precision";
+          if(ui.mode==="precision" && mode==="precision") {
+            const n=Math.max(...units.map(u=>available(u,mode,ui.strikeAmmo)));
+            ui.strikeCount=(ui.strikeCount??1)%Math.max(1,n)+1;
+          } else {
+            const toggle=ui.mode===mode;
+            input.disarm();
+            if(!toggle) ui.mode=mode;
+          }
+          return;
+        }
         if(key==="KeyU") {
           if(ui.mode!=="unload") input.disarm();
           const result=await world.unload.press(units,shift);

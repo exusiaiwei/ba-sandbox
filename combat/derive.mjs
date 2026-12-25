@@ -137,11 +137,12 @@ function makeCard(u) {
     const round=(a.HUDName || a.Name).trim();
     if (![1,2].includes(a.ArmorTargeted)) { unsupported.add(round); continue; }
     const artillery = indirect(a) && w.ShortGroundAttackBurst > 0;
-    const missile = a.TrajectoryType === 110 && [10, 50, 100].includes(a.Seeker) &&
+    const strike = plane && [400,410,200].includes(a.TrajectoryType);
+    const missile = a.TrajectoryType === 110 && ([10, 50, 100].includes(a.Seeker) || plane && a.Seeker===200) &&
       a.RotationSpeed > 0 && a.MaxSpeed > 0 && a.BurnTime > 0;
     const direct = a.TrajectoryType === 10 && a.MuzzleVelocity > 0 && !a.Seeker &&
       (plane || !(a.TopArmorAttack || a.IsTopArmorArmorAttack) || (infantry && [522, 550].includes(a.Id)));
-    if (!artillery && ((!direct && !missile) ||
+    if (!strike && !artillery && ((!direct && !missile) ||
         (!(a.GroundRange > 0 && (a.TargetType & 6)) &&
          !(a.LowAltRange > 0 && (a.TargetType & 8)) &&
          !(a.HighAltRange > 0 && (a.TargetType & 16))))) {
@@ -161,13 +162,28 @@ function makeCard(u) {
       noFalloff: a.NoDamageFalloff, overpressure: a.OverpressureRadius,
       topAttack: a.TopArmorAttack || (!missile && a.IsTopArmorArmorAttack),
       ignoreCover: a.IgnoreCover,
+      ...(strike ? { payload: {
+        kind:w.Type===162?"guided":w.Type===161?"drag":w.Type===160?"bomb":"cruise",
+        airburst:a.Airburst,
+        ...(a.TrajectoryType===200 ? { cruise:{
+          diveAngle:a.LoftAngle, clearance:a.LoftHeight,
+          kind:200, velocity:a.MuzzleVelocity, top:a.MaxSpeed, accel:a.Acceleration, burn:a.BurnTime,
+          ignition:a.MainEngineIgnitionDelay, guidance:a.AimStartDelay, turn:a.RotationSpeed, margin:a.LaunchMarginAngle,
+        }} : {}),
+      }} : {}),
+      ...(plane && !strike && a.GroundRange && ((a.TargetType & 1) || missile && (a.TargetType & 38)) && a.Seeker!==200 && !a.StripingIgnore
+        ? { strafe:true } : {}),
+      ...(a.TargetType & 768 ? { defenseRange: {
+        cruise:a.NonSeadProjectileRangeOverride || a.LowAltRange,
+        radar:a.SeadProjectileRangeOverride || a.LowAltRange,
+      }} : {}),
       ...(artillery ? { artillery: {
         kind: a.TrajectoryType, ammo: a.GenerateSmoke ? "smoke" : a.LaserGuided ? "guided" : "he",
         short: w.ShortGroundAttackBurst, normal: w.NormalGroundAttackBurst, long: w.LongGroundAttackBurst,
         maximum: a.MaxSpeed, acceleration: a.Acceleration, burn: a.BurnTime, airburst: a.Airburst,
         ...(a.GenerateSmoke ? { screen: { radius: a.SmokeRadius, duration: a.SmokeDuration } } : {}),
       } } : {}),
-      ...((infantry && [522, 550].includes(a.Id)) || (artillery && a.DamageOverTimeDuration) ? {
+      ...((infantry && [522, 550].includes(a.Id)) || ((artillery || strike) && a.DamageOverTimeDuration) ? {
         fire: { duration: a.DamageOverTimeDuration, hp: a.HealthAOERadius, stress: a.StressAOERadius },
       } : {}),
       targets: a.TargetType, channel: mount.channel, critical: a.CriticMultiplier,
@@ -203,8 +219,8 @@ function makeCard(u) {
       autoLoaded: w.AutoLoaded,
       flash: w.FlashPerShot,
       aim: mid(...timing.aim),
-      ...(plane ? { arcDegrees: missile ? a.SeekerAngle/2 :
-        turrets.get(Number(mount.channel?.split("/")[0]))?.RightHorizontalAngle } : {}),
+      ...(plane ? { arcDegrees: a.GroundRange && a.LaunchMarginAngle ? a.LaunchMarginAngle :
+        missile ? a.SeekerAngle/2 : turrets.get(Number(mount.channel?.split("/")[0]))?.RightHorizontalAngle } : {}),
       moving: w.CanShootOnTheMove,
       mag: w.MagazineSize || mount.Quantity,
       quantity: mount.Quantity * users,

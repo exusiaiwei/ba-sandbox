@@ -2,6 +2,7 @@ import type { OrderIconKey } from "../src/game-icons";
 import type { Unit } from "./engine/engagement";
 import type { Session } from "./session";
 import type { UI } from "./input";
+import { available, matches, type StrikeMode } from "./strike.ts";
 import type { Battery } from "./artillery";
 
 type Tile = {
@@ -52,6 +53,21 @@ export function commandTiles(s:Session, selection:UI):Tile[] {
     {key:"K",icon:off?"weaponsOff":"weaponsOn",label:off?"恢复武器":"关闭武器",help:"切换所选单位的总开关",danger:off},
     {key:"I",icon:"sight",label:"通视视野",help:"按住 Alt 查看鼠标位置",active:pinned},
   ];
+  const actions: [StrikeMode,string,OrderIconKey,string,string][]=[
+    ["strafe","I","strafingRun","扫射","点地或拖画航线，机炮与火箭可盲扫"],
+    ["bomb","O","bombingRun","轰炸","点选中心或拖画投弹线，自动调整高度"],
+    ["precision","P","precisionStrike","精确打击","点选落点，连按 P 增加数量，Shift 排队"],
+  ];
+  for (const [action,key,icon,label,help] of actions) {
+    if(!planes.some(u=>u.card.guns.some(g=>matches(g,action)))) continue;
+    const count=Math.max(...planes.map(u=>available(u,action)));
+    const tile:Tile={key,icon,label,help,active:mode===action,disabled:!count,
+      count:action==="precision" && mode===action ? selection.strikeCount??1 : undefined};
+    // Keep the command deck compact. Alt remains available for sight.
+    const slot=tiles.findIndex(t=>key==="I" ? t.icon==="sight" : squadron && t.icon==="forceFire");
+    if(slot>=0) tiles[slot]=tile;
+    else tiles.push(tile);
+  }
   const abilities:Tile[]=[];
   const now=s.sim.time;
   function timed(tile:Tile,users:Unit[],ready:(u:Unit)=>number,max:(u:Unit)=>number,stock?:(u:Unit)=>number) {

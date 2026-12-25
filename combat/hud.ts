@@ -6,6 +6,8 @@ import { arm, enabled, type Unit } from "./engine/engagement.ts";
 import { faults } from "./engine/drill-damage.ts";
 import type { UI } from "./input";
 import type { Session } from "./session";
+import { spotted } from "./perspective.ts";
+import { matches, available } from "./strike.ts";
 import { commandTiles, payloads, shells } from "./controls.ts";
 
 const esc=(text:string)=>text.replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;").replaceAll('"',"&quot;");
@@ -22,6 +24,13 @@ function label(u:Unit,s:Session) {
   if(u.routing) return "寻路中";
   if(order?.embark) return "登车中";
   if(order?.approach) return "前往阵地";
+  if(order?.strike) {
+    const r=order.strike;
+    if(r.mode==="precision") return r.aiming && r.aiming>s.sim.time ?
+      "瞄准 "+(r.aiming-s.sim.time).toFixed(1)+"s" : r.egress ? "重新进场" : "精确打击 ×"+r.remaining;
+    if(r.mode==="strafe") return r.progress!==undefined ? "扫射中" : "进入扫射航线";
+    return (r.low?"低空":"高空")+"投弹 ×"+r.remaining;
+  }
   if(order?.force?.mission) {
     const site=order.force, aim=site.pending?.[0];
     const g=aim && u.card.guns[aim.gun];
@@ -33,7 +42,13 @@ function label(u:Unit,s:Session) {
   if(u.designation) return "激光照射";
   if(order?.onArrival==="withdraw") return u.air ? "返航中" : "回撤中";
   if(u.lock) return u.lock.ready>s.sim.time ? "瞄准中":"交火中";
-  if(u.flight) return u.flight.target?"截击中":order?"飞行中":"盘旋中";
+  if(u.flight) {
+    if(u.waiting==="目标在射界外") return u.waiting;
+    if(!u.weaponsOff && !u.card.optics && !u.flight.target &&
+       u.card.guns.some((g,i)=>g.strafe && enabled(u,g) && u.ammo[i]) &&
+       !s.sim.units.some(v=>v.hp && !v.carrierId && !v.air && v.team!==u.team && spotted(s,v))) return "对地需友军视野";
+    return u.flight.target?"截击中":order?"飞行中":"盘旋中";
+  }
   if(s.houses.destination(u)) return "前往驻楼";
   if(s.houses.current(u)) return "驻楼";
   if(order?.onArrival==="unloadAll") return "前往卸载";
@@ -92,7 +107,7 @@ function card(u:Unit,s:Session) {
   const guns=c.guns.map((g,i)=>{
     const empty=!u.ammo[i], off=u.weaponsOff||!enabled(u,g), cycle=u.cycles.get(g.weaponId);
     const cd=Math.ceil((cycle?.reloaded??0)-now);
-    const tag=cd>0 && !off && !empty ? cd+"s" : g.fire?"燃烧":g.cqc?"CQC":g.laser?"制导":g.artillery?.screen?"烟幕":"";
+    const tag=cd>0 && !off && !empty ? cd+"s" : g.payload ? ({bomb:"高空",drag:"低空",guided:"制导",cruise:"巡航"}[g.payload.kind]) : g.fire?"燃烧":g.cqc?"CQC":g.laser?"制导":g.artillery?.screen?"烟幕":"";
     const name=esc(g.artillery || g.guidance ? g.ammo : g.name);
     return `<button type="button" class="ud-wpn${empty?" empty":""}${off?" off":""}" data-weapon="${g.weaponId}"
       title="${esc(g.name)} · ${esc(g.ammo)} · 点击开关整门武器" aria-pressed="${!off}">
@@ -163,7 +178,7 @@ export function instruments(s:Session,ui:UI,signal:AbortSignal,action:(key:strin
   let tiles:ReturnType<typeof commandTiles>=[];
   let hover="";
   function hint() {
-    const item=tiles.find(t=>t.key===hover)??tiles.find(t=>t.active&&["Q","F","R","G","L","U","T","Y"].includes(t.key));
+    const item=tiles.find(t=>t.key===hover)??tiles.find(t=>t.active&&["Q","F","R","G","L","U","T","Y","O","P"].includes(t.key));
     const text=item?`<b>${item.label} (${item.key})</b>${item.help}`:"";
     if(tip.innerHTML!==text) tip.innerHTML=text;
     tip.classList.toggle("show",!!text);
@@ -177,6 +192,12 @@ export function instruments(s:Session,ui:UI,signal:AbortSignal,action:(key:strin
   barrage.onclick=e=>{
     const button=(e.target as Element).closest("button");
     if(!button) return;
+    if(button.dataset.round!==undefined) {
+      ui.strikeAmmo=Number(button.dataset.round)||undefined;
+      ui.strikeCount=1;
+      update();
+      return;
+    }
     const {ammo,pattern,duration}=button.dataset,m=ui.mission;
     if (ammo) m.ammo=ammo as typeof m.ammo;
     if (pattern) { m.pattern=pattern as typeof m.pattern; m.start=undefined; }
@@ -207,6 +228,21 @@ export function instruments(s:Session,ui:UI,signal:AbortSignal,action:(key:strin
       b.innerHTML=`<kbd>${t.key}</kbd>${orderIconSvg(t.icon,18)}${t.count!==undefined?`<span class="cmd-qty${t.count?"":" zero"}">${t.count}</span>`:""}${t.cooldown?`<span class="cmd-cd">${t.cooldown}s</span>`:""}`;
     });
     hint();
+    if(ui.mode==="precision" || ui.mode==="bomb") {
+      const mode=ui.mode;
+      const rounds=new Map<number,string>();
+      for(const u of ui.units) for(const g of u.card.guns)
+        if(matches(g,mode) && available(u,mode,g.ammoId)) rounds.set(g.ammoId,g.ammo);
+      if(ui.strikeAmmo && !rounds.has(ui.strikeAmmo)) {
+        ui.strikeAmmo=undefined;
+        ui.strikeCount=1;
+      }
+      barrage.hidden=rounds.size<2 && mode==="bomb";
+      const choices=rounds.size<2 ? "" : `<div class="strike-rounds">${[[0,"默认"] as const,...rounds].map(([id,name])=>
+        `<button data-round="${id}" aria-pressed="${(ui.strikeAmmo??0)===id}">${esc(name)}</button>`).join("")}</div>`;
+      optionsHtml(choices+(mode==="precision" ? `<small>每机 ${ui.strikeCount??1} 枚 · 再按 P 增加</small>` : ""));
+      return;
+    }
     barrage.hidden=ui.mode!=="mission";
     if(!barrage.hidden) {
       const m=ui.mission;

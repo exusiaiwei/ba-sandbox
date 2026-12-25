@@ -25,9 +25,16 @@ import { InfantryCombat } from "../infantry.ts";
 import type { BuildingHit } from "../../src/scenery";
 import { gameSpeed, FOREST_TIME_FACTOR, type Point } from "../../src/route.ts";
 
+import { advanceGuard, defend } from "../air-defense.ts";
+import { advanceDrop, nearLane, precision, release, strikeStep, type Drop, type Payload, type Strike } from "../strike.ts";
+
 export type Team = "A" | "B";
 type Timing = "aim" | "burst" | "interval" | "reload";
+
 export type Gun = {
+  payload?: Payload;
+  strafe?: boolean;
+  defenseRange?: {cruise:number; radar:number};
   artillery?: Battery;
   guidance?: Guidance;
   laser?: Pick<Guidance, "cone" | "turn" | "acquire" | "reacquire">;
@@ -128,6 +135,7 @@ export type Card = {
 export type Terrain = Pick<HeightField, "lineOfSight" | "cover" | "ground"> &
   Partial<Pick<HeightField, "helicopterAltitude" | "building">> & { surface?: HeightField["ground"] };
 export type Order = {
+  strike?: Strike;
   embark?: string;
   onArrival?: "unload" | "deliver" | "withdraw" | "unloadAll";
   unloadAt?: Point | "here";
@@ -169,6 +177,7 @@ export type Unit = Placement & {
   smokeLeft: number;
   squad: ReturnType<typeof recruit>;
   parts?: ReturnType<typeof vehicleDamage>;
+  guardAim?: { target:Shot; gun:number; ready:number };
   support: Aim[];
   hp: number;
   fatalHit?: { amount: number; source: string };
@@ -199,6 +208,10 @@ export type Unit = Placement & {
 };
 export type Shot = Flight & {
   arc?: Arc;
+  drop?: Drop;
+  guard?: Shot;
+  intercepted?: boolean;
+  ended?: boolean;
   missile?: Missile;
   forcedTop: boolean;
   ground?: FirePoint;
@@ -209,7 +222,7 @@ export type Shot = Flight & {
   previous: Center;
   distance: number;
 };
-type Kind = "impact" | "intercept" | "laser" | "reacquire" | "lostLock" | "spot" | "lost" | "fire" | "hit" | "miss" | "blocked" | "kill" | "arrival" | "bounce" | "late";
+type Kind = "airIntercept" | "impact" | "intercept" | "laser" | "reacquire" | "lostLock" | "spot" | "lost" | "fire" | "hit" | "miss" | "blocked" | "kill" | "arrival" | "bounce" | "late";
 export type Event = {
   time: number;
   kind: Kind;
@@ -221,6 +234,7 @@ export type Event = {
   damage?: number;
   face?: number;
   casualties?: number;
+  blast?: number;
   faults?: string[];
   survivors?: number;
   point: Point;
@@ -260,6 +274,11 @@ export function stressLevel(u: Unit) {
         : 0;
 }
 const aimFactor = (u: Unit) => (u.squad ? [1, 1, 3] : [1, 1.5, 1]);
+export function opticsRange(u: Unit, target?: Unit, visibility = 1) {
+  const sensor = target?.flight ? (u.card.highOptics ?? 0) * (u.radar ? u.card.radar?.highOptics ?? 1 : 1) :
+    target?.air ? (u.card.lowOptics ?? 0) * (u.radar ? u.card.radar?.optics ?? 1 : 1) : u.card.optics;
+  return sensor > 0 ? Math.max(MIN_DETECT_DIST, sensor * visibility * [1, 0.66, 0.33][impairment(u, "观瞄")]) : 0;
+}
 export function enabled(u: Unit, g: Gun) {
   return !u.disabled?.includes(g.weaponId);
 }
@@ -398,7 +417,7 @@ function activate(u: Unit, order?: Order) {
   if (!order || order.stationary || order.force) u.exitRemaining = undefined;
   u.order = order;
   u.priority = order?.focus;
-  if (order?.force || (order?.focus && order.focus !== u.lock?.id)) {
+  if (order?.strike || order?.force || (order?.focus && order.focus !== u.lock?.id)) {
     u.lock = undefined;
     u.support = [];
   }
@@ -614,7 +633,7 @@ export class Encounter {
     u.designation=undefined;
     u.radarPending=false;
     u.lock=undefined;
-    if (u.order?.force || u.order?.approach || u.queue?.some(o=>o.force || o.approach)) command(u);
+    if (u.order?.strike || u.order?.force || u.order?.approach || u.queue?.some(o=>o.strike || o.force || o.approach)) command(u);
   }
   state() {
     return { time: this.time, ticks: this.ticks, nextSlot: this.nextSlot, units: this.units, freeAir:this.freeAir,
@@ -643,6 +662,20 @@ export class Encounter {
     this.events.push({ time: this.time, ...e });
     if (this.events.length > 1500) this.events.splice(0, 200);
   }
+  // Detection and a clear line of fire are separate. At deployment the view
+  // can query the former without ticking the simulation or acquiring locks.
+  detects(u: Unit, target: Unit | { pos: Point }, aimable?: Unit[]) {
+    const v = "card" in target ? target : undefined;
+    const d = distance(u.pos, target.pos);
+    const cover = v && !v.air && this.hf.cover(...v.pos) === FOREST ? FOREST_COVER : 1;
+    const visibility = v ? Math.min(1.5, (v.card.stealth * v.flash) / cover) : 1;
+    const optics = opticsRange(u, v, visibility);
+    const detectable = optics > 0 && d <= optics;
+    if (!detectable && !(aimable && v && u.card.guns.some(g => d <= rangeFor(g, u, v)))) return false;
+    const los = this.hf.lineOfSight(u.pos, target.pos, eye(u), v ? eye(v) : 1.8);
+    if (aimable && v && los.shootableWhenSpotted && los.physicalVisible) aimable.push(v);
+    return detectable && los.visible && los.requiredOptics <= optics;
+  }
   private sight(alive: Unit[]) {
     const seen = new Set<string>();
     const clear = new Map<Unit, Unit[]>();
@@ -651,24 +684,7 @@ export class Encounter {
       clear.set(u, aimable);
       for (const v of alive) {
         if (u.team === v.team) continue;
-        const d = distance(u.pos, v.pos);
-        const cover = !v.air && this.hf.cover(...v.pos) === FOREST ? FOREST_COVER : 1;
-        const visibility = Math.min(1.5, (v.card.stealth * v.flash) / cover);
-        const sensor = v.flight ? (u.card.highOptics ?? 0) * (u.radar ? u.card.radar?.highOptics ?? 1 : 1) :
-          v.air ? (u.card.lowOptics ?? 0) * (u.radar ? u.card.radar?.optics ?? 1 : 1) : u.card.optics;
-        const optics =
-          sensor > 0
-            ? Math.max(MIN_DETECT_DIST, sensor * visibility * [1, 0.66, 0.33][impairment(u, "观瞄")])
-            : 0;
-        if (d > optics && !u.card.guns.some((g) => d <= rangeFor(g, u, v))) continue;
-        const los = this.hf.lineOfSight(
-          u.pos,
-          v.pos,
-          eye(u),
-          eye(v),
-        );
-        if (optics && los.visible && los.requiredOptics <= optics && d <= optics) seen.add(v.id);
-        if (los.shootableWhenSpotted && los.physicalVisible) aimable.push(v);
+        if (this.detects(u, v, aimable)) seen.add(v.id);
       }
     }
     for (const v of alive) {
@@ -690,12 +706,16 @@ export class Encounter {
       // Show the furthest gate reached by any known target. No hidden target is identified.
       let gate = alive.some((v) => v.team !== u.team && v.seen) ? 1 : 0;
       for (const v of clear.get(u)!) {
-        if (!v.seen || (u.order?.focus && u.order.focus !== v.id)) continue;
+        const emitter=v.radar && u.card.guns.some((g,i)=>g.guidance?.seeker===200 && u.ammo[i] && enabled(u,g));
+        if ((!v.seen && !emitter) || (u.order?.focus && u.order.focus !== v.id)) continue;
         const d = distance(u.pos, v.pos);
         gate = Math.max(gate, 2);
         const side = this.infantry.top(u, v, this.center(u), this.center(v)) ? 3 : face(v, u.pos);
         const choices = new Map<number, { i: number; dealt: number; expected: number }>();
         for (const [i, g] of u.card.guns.entries()) {
+          if (!v.seen && g.guidance?.seeker!==200) continue;
+          const run=u.order?.strike;
+          if (run?.mode==="strafe" && g.strafe && (!g.guidance || !run.aligned || !nearLane(run,v.pos))) continue;
           const reach = rangeFor(g, u, v);
           if (!enabled(u, g) || !u.ammo[i] || d < g.min || !reach || d > reach) continue;
           gate = Math.max(gate, 3);
@@ -754,7 +774,7 @@ export class Encounter {
                   : gate <= 2
                     ? "射界受阻"
                     : gate === 3
-                      ? "需停车射击"
+                      ? u.flight ? "目标在射界外" : "需停车射击"
                       : "预计无法击穿";
       } else {
         u.waiting = undefined;
@@ -787,7 +807,9 @@ export class Encounter {
     const pos = v?.pos ?? ground!.point;
     const d = distance(u.pos, pos);
     const reach = v ? rangeFor(g, u, v) : g.range;
-    if (!reach || d > reach || d < g.min || (g.artillery && (d <= 0 || !ground)) || (g.guidance && (!v || !canGuide(this.shots, u, g, v)))) return;
+    if(g.payload && (!ground || !u.flight || !u.order?.strike || v)) return;
+    if (!reach || (d > reach && (!g.payload || precision(g))) || d < g.min) return;
+    if (g.artillery && (d <= 0 || !ground) || g.guidance && (!v || !canGuide(this.shots,u,g,v))) return;
     const from = this.center(u);
     const to: Center = v ? this.center(v) : [...pos, ground!.height];
     const dist = Math.hypot(d, to[2] - from[2]);
@@ -809,7 +831,7 @@ export class Encounter {
       if (committed >= v.hp) return;
     }
     const modifier = dispersionFactor[u.pressureBand] * dispersionFactor[impairment(u, "火控")];
-    const flight = g.artillery ? launchArc(from, to, g,
+    const flight = g.payload ? release(this,u,g,from,to) : g.artillery ? launchArc(from, to, g,
       scatter(u.draws.next(0,360)*Math.PI/180, u.draws.next(0,1000)), modifier, ground?.radius) :
       g.guidance ? missileLaunch(from, to, u, g, reach, this.time) : launch(
       from,
@@ -820,9 +842,8 @@ export class Encounter {
       deviation(u.draws.next(), u.draws.next()),
       modifier,
     );
-    if (!flight || !spend(u, index, lock.crew)) return;
-    if (this.freeAir && u.flight) u.ammo[index]=g.quantity;
-    this.shots.push({
+    if (!flight) return;
+    this.commit(u,index,lock.crew,{
       ground,
       forcedTop: !!v && (this.infantry.top(u, v, from, to) || topAttack(g, d, reach)),
       ...flight,
@@ -833,11 +854,18 @@ export class Encounter {
       distance: dist,
       gun: g,
     });
-    this.emit({ kind: "fire", who: u.id, to: v?.id, point: u.pos, ammo: g.ammo, distance: dist });
+  }
+  commit(u:Unit,index:number,crew:Soldier[],shot:Shot) {
+    if (!u.ammo[index] || !spend(u,index,crew)) return;
+    const g=shot.gun;
+    if (this.freeAir && u.flight) u.ammo[index]=g.quantity;
+    this.shots.push(shot);
+    this.emit({kind:"fire",who:u.id,to:shot.to || undefined,point:u.pos,ammo:g.ammo,distance:shot.distance});
     u.shots++;
     u.lastFire = this.time;
     u.flash = Math.min(4.5, u.flash + g.flash);
     u.lastGun = index;
+    if (g.payload?.kind==="drag" || g.payload?.kind==="bomb") return;
     // A round has its own inventory. The gun owns the burst and reload cycle.
     const cycle = u.cycles.get(g.weaponId)!;
     const hands = Math.max(1, cycle.hands);
@@ -852,8 +880,10 @@ export class Encounter {
     }
   }
   private advanceShot(s: Shot, spots: Spot[]) {
+    if(s.guard) return advanceGuard(this,this.hf,s);
     activateLaser(this,this.hf,s,spots,DT);
     const age = this.time - s.start;
+    if (s.drop && !s.missile) return advanceDrop(this,this.hf,s);
     if (s.arc && !s.missile) {
       advanceArc(s,this.time,DT);
       return shellImpact(this,this.hf,s);
@@ -975,12 +1005,14 @@ export class Encounter {
         if (c?.reloaded && !held.has(c)) { c.reloaded += DT; held.add(c); }
       }
       if (this.advanceShot(s, spots) === "flying") airborne.push(s);
+      else s.ended=true;
     }
-    this.shots = airborne;
+    this.shots = airborne.filter(s=>!s.intercepted && !s.guard?.intercepted);
     this.infantry.step(this.ticks);
     for (const u of this.units) if (u.hp) progress(u, this.time, this.ticks % Math.round(1 / DT) === 0);
     const alive = this.units.filter((u) => u.hp > 0 && !u.carrierId);
     if (this.ticks % 4 === 1) this.sight(alive);
+    defend(this,this.hf,alive);
     // Take the snapshot after both sides aim and before either fires. H keeps
     // aiming and gates the trigger on being targeted by a visible opponent.
     const threatened = new Set(alive.filter((v) => v.seen && v.lock).map((v) => v.lock!.id));
@@ -991,6 +1023,7 @@ export class Encounter {
         forceStep(this, this.hf, u, u.order.force);
         continue;
       }
+      if (u.order?.strike) strikeStep(this,u,u.order.strike);
       if (!u.lock || u.weaponsOff) continue;
       const v = alive.find((x) => x.id === u.lock!.id);
       if (!v) {
@@ -1004,6 +1037,9 @@ export class Encounter {
       const ready = locks.filter((l) => {
         const g = u.card.guns[l.gun],
           c = u.cycles.get(g.weaponId)!;
+        if (g.guidance?.seeker===200 && !v.radar) return false;
+        const run=u.order?.strike;
+        if(run?.mode==="strafe" && g.strafe && (!g.guidance || !run.aligned || !nearLane(run,v.pos))) return false;
         return !movingBlocks(u, g) && inArc(u,g,v.pos) && this.time + 1e-8 >= Math.max(c.nextShot, c.reloaded, l.ready);
       });
       if (!ready.length) continue;

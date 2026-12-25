@@ -10,6 +10,7 @@ import type { BuildingHit } from "../src/scenery";
 import { denied, doorstep, garrisons, type Deployed, type FindRoute } from "./garrison.ts";
 import { checkCargo, SEAT_WEIGHT, Transport } from "./transport.ts";
 import { Logistics, DEPOT_RADIUS, type Depot } from "./logistics.ts";
+import { planStrike, type StrikeRequest } from "./strike.ts";
 import { inUnloadRange, planMission, type FireMission } from "./commands.ts";
 import { Reinforcements, type Rules } from "./reinforcements.ts";
 
@@ -328,6 +329,16 @@ export function createSession(hf: Terrain, start: Deployed[] = [], report: (text
     };
   }
   return {
+    airStrike(u:Unit,point:Point,task:StrikeRequest,append=false) {
+      if (world.sim.finished || !world.sim.units.includes(u) || !u.flight || !u.hp) return false;
+      const valid=([x,y]:Point)=>Number.isFinite(x+y) && (!grid || (x>=0 && y>=0 && x<grid.w*grid.px && y<grid.h*grid.px));
+      if(!valid(point) || task.end && !valid(task.end) || task.count!==undefined && (!Number.isSafeInteger(task.count) || task.count<1)) return false;
+      const strike=planStrike(u,plans.origin(u,append),point,task);
+      if(!strike) return false;
+      if(!append) plans.cancel(u);
+      command(u,{kind:"move",path:[plans.origin(u,append),strike.end],strike},append);
+      return true;
+    },
     fireMission(u: Unit, point: Point, mission: FireMission, append = false) {
       if (world.sim.finished || !world.sim.units.includes(u) || !u.hp || u.carrierId) return false;
       const onMap = ([x,y]: Point) => !grid || (x>=0 && y>=0 && x<grid.w*grid.px && y<grid.h*grid.px);

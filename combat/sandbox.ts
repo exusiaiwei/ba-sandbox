@@ -209,7 +209,7 @@ export function createSandbox(source: Source, rules: Rules = {}) {
     return move(u, target.pos, append);
   }
   return {
-    session, sync, cards, settled, move, interact, enter, forceFire, fireMission:session.fireMission, reinforceAt, reinforceBatchAt, unload, unloadAt: session.unloadAt,
+    session, sync, cards, settled, move, interact, enter, forceFire, fireMission:session.fireMission, airStrike:session.airStrike, reinforceAt, reinforceBatchAt, unload, unloadAt: session.unloadAt,
     designate(u: Unit, target: Unit | Point | null) {
       if (Array.isArray(target) && !airbornePath(target, target, grid.w * grid.px, grid.h * grid.px)) return false;
       return designate(session.sim, session.houses.terrain, u, target);

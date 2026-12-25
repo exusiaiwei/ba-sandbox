@@ -1,4 +1,5 @@
 import { MOUSE } from "three";
+import { canCommand, type Perspective } from "./perspective.ts";
 import type { View } from "../src/view";
 import type { Point } from "../src/route";
 import { COLORS } from "../src/store";
@@ -15,11 +16,14 @@ import { assault, canEngage, doubleClick, dragFacing, fireGate, type Click, type
 import type { createLayer, Box, Preview } from "./layer";
 
 export type UI = {
+  perspective: Perspective;
   mission: { ammo: FireMission["ammo"]; duration: FireMission["duration"]; pattern:"point"|"line"|"creeping"; start?:Point };
   reinforcement?: { place: (point:Point, repeat:boolean)=>Promise<void>; cancel:()=>void };
   pinned?: boolean;
   units: Unit[];
-  mode?: Mode | "mission" | "laser" | "load" | "unload" | "reinforce";
+  strikeCount?:number;
+  strikeAmmo?:number;
+  mode?: Mode | "bomb" | "precision" | "strafe" | "mission" | "laser" | "load" | "unload" | "reinforce";
   box?: Box;
   arrow?: Box;
 };
@@ -47,11 +51,11 @@ export function bindOrders(ctx: Context) {
     for (const u of field()) {
       if (!u.hp || u.flight || !u.order?.focus || u.routing) continue;
       const v = sim.units.find(v => v.hp && v.id === u.order!.focus);
-      if (!v) continue;
+      if (!v?.seen) continue;
       const b = houses.current(v);
       if (b && assault(u, v, b, board.hf)) {
         void plans.redirect(u, houses.target(b), true);
-      } else if (!u.lock && v.seen && !canEngage(u, v, houses.terrain) &&
+      } else if (!u.lock && !canEngage(u, v, houses.terrain) &&
           (u.order.stationary || distance(u.order.path.at(-1)!, v.pos) > 10)) {
         void plans.redirect(u, v.pos, false);
       }
@@ -86,6 +90,7 @@ export function bindOrders(ctx: Context) {
   const oldCursor = canvas.style.cursor;
   function cursorKind(): CursorKind {
     const {mode,units} = selection;
+    if(mode==="strafe" || mode==="bomb" || mode==="precision") return "fire";
     if (mode === "mission") return selection.mission.ammo==="smoke" ? "smoke":"fire";
     if (mode === "reinforce") return "resupply";
     if (mode) return mode;
@@ -117,7 +122,7 @@ export function bindOrders(ctx: Context) {
       oldMiddle = controls.mouseButtons.MIDDLE;
     }
     controls.mouseButtons.MIDDLE = view.mode === "3d" ? MOUSE.ROTATE : MOUSE.PAN;
-    const next=[selection.mode,selection.mission.ammo,...selection.units.map(u=>u.id)].join("/");
+    const next=[selection.mode,selection.mission.ammo,selection.perspective,models.rosterVersion,...selection.units.map(u=>u.id)].join("/");
     if(next!==lastSelection) { lastSelection=next; refreshCursor(); }
     if (held || pinned || lastSight) sight();
   }
@@ -129,6 +134,8 @@ export function bindOrders(ctx: Context) {
   function disarm() {
     selection.mode = undefined;
     selection.mission.start = undefined;
+    selection.strikeCount=1;
+    selection.strikeAmmo=undefined;
     selection.reinforcement = undefined;
     world.unload.cancel();
   }
@@ -177,6 +184,13 @@ export function bindOrders(ctx: Context) {
       const result = await world.unload.confirm(building?.canEnterNow ? building : point, append);
       disarm();
       if(!result) notify("无法在此处卸载");
+      return;
+    }
+    if(mode==="strafe" || mode==="bomb" || mode==="precision") {
+      const results=units.map(u=>world.airStrike(u,point,{mode,ammo:selection.strikeAmmo,
+        count:selection.strikeCount,end:dragged && mode!=="precision" ? end : undefined},append));
+      if(!append) disarm();
+      if(!results.some(Boolean)) notify("请检查挂载、弹药和地图落点");
       return;
     }
     if (mode==="mission") {
@@ -295,7 +309,7 @@ export function bindOrders(ctx: Context) {
     const { rect, time, select } = gesture;
     rect.x2 = e.clientX;
     rect.y2 = e.clientY;
-    if (!select && (selection.mode==="mission" || e.timeStamp - time > 150) && selection.units.length) selection.arrow = rect;
+    if (!select && selection.mode!=="precision" && (selection.mode==="mission" || selection.mode==="bomb" || selection.mode==="strafe" || e.timeStamp - time > 150) && selection.units.length) selection.arrow = rect;
     view.requestRender();
   }, capture);
   canvas.addEventListener("pointercancel", () => { gesture = selection.arrow = selection.box = undefined; view.requestRender(); }, capture);
@@ -308,7 +322,7 @@ export function bindOrders(ctx: Context) {
     rect.y2 = e.clientY;
     const click = Math.hypot(rect.x2 - rect.x, rect.y2 - rect.y) < 5;
     const sim = encounter();
-    const hits = models.hits(field(), rect, select ? click : true);
+    const hits = models.hits(field(), rect, select ? click : true).filter(u => !select || canCommand(selection.perspective,u));
     const hit = hits.find(u => models.onPlate(u, rect.x, rect.y)) ?? hits[0];
     const current = { button: e.button, target: hit?.id ?? "ground", time: e.timeStamp };
     const twice = click && doubleClick(previous, current);

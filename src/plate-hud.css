@@ -208,7 +208,7 @@
   transition: width 160ms ease, background 160ms ease;
 }
 
-/* 无外框精雕 V 弧四部件微图标（火控 · 装填 · 观瞄 · 机动） */
+/* 标牌以下沿定位。部件损伤只画在血条上方，保持名称和缩略模式的高度不变。 */
 :is(.rlbl, .lbl.unit) .mc-crits {
   position: absolute;
   inset: 0;
@@ -233,10 +233,10 @@
   display: block;
   overflow: visible;
 }
-.rlbl .mc-aim  { left:  0px; top: 30px; }
-.rlbl .mc-load { left: 14px; top: 34px; }
-.rlbl .mc-opt  { left: 30px; top: 34px; }
-.rlbl .mc-mob  { left: 44px; top: 30px; }
+:is(.rlbl, .lbl.unit) .mc-aim  { left: 0; top: -20px; }
+:is(.rlbl, .lbl.unit) .mc-load { left: calc(50% - 8px); top: -23px; }
+:is(.rlbl, .lbl.unit) .mc-opt  { left: calc(50% + 8px); top: -23px; }
+:is(.rlbl, .lbl.unit) .mc-mob  { left: 100%; top: -20px; }
 
 :is(.rlbl, .lbl.unit) .mc-crit.sev-1 {
   color: #F4D42A;
@@ -370,14 +370,10 @@
   -webkit-text-stroke: 2px rgba(10, 14, 11, 0.9);
   paint-order: stroke fill;
   text-shadow: 0 1px 2px #070b08, 0 0 4px #070b08d9;
-  transition: margin-top 130ms ease;
 }
 .rlbl .nm {
   margin-top: 4px;
   padding-inline: 4px;
-}
-:is(.rlbl, .lbl.unit).has-parts .nm {
-  margin-top: 17.5px;
 }
 :is(.rlbl, .lbl.unit):is(.sel, .in-box) .nm {
   color: #fffef6;
@@ -385,12 +381,9 @@
 }
 
 /* 远距缩略 / 关闭文字显示 / 筛选淡出 / 迷雾虚影
-   关闭文字（.compact）时仅隐藏名称 .nm，完整保留剪影、血条、压力脉动与 V 弧四部件损伤图标 */
+   关闭文字（.compact）时仅隐藏名称 .nm，完整保留剪影、血条、压力脉动与四部件损伤图标 */
 .rlbl.compact {
   padding-bottom: 5px;
-}
-.rlbl.compact.has-parts {
-  padding-bottom: 15px;
 }
 .rlbl.compact .nm {
   display: none;

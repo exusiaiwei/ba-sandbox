@@ -6,7 +6,7 @@ import { altitude, position, sweep, type Center, type Flight } from "./engine/dr
 import { eye } from "./helicopters.ts";
 
 export type Guidance = {
-  seeker: 10 | 50 | 100;
+  seeker: 10 | 50 | 100 | 200;
   cone: number; acquire: number; reacquire: boolean;
   acceleration: number; maximum: number; burn: number;
   ignition: number; delay: number; turn: number; beforeIgnition: number; vertical: boolean;
@@ -43,7 +43,7 @@ export function topAttack(g: Gun, d: number, reach: number) {
 }
 
 export function rangeFor(g: Gun, u: Unit, v: Unit) {
-  if (g.radarOnly && !u.radar) return 0;
+  if (g.radarOnly && !u.radar || g.payload || g.guidance?.seeker===200 && !v.radar) return 0;
   if (g.targets && !(g.targets & (v.flight ? 16 : v.air ? 8 : v.squad ? 2 : 4))) return 0;
   // GetAmmoShootingDistance 27173 +1cb, +27b. Height mode doesn't change target class.
   if (v.flight) return (g.highRange ?? 0) * (u.radar ? u.card.radar?.highRange ?? 1 : 1);
@@ -111,7 +111,7 @@ export function requiresLink(s: Shot) {
 
 export function canGuide(shots: Shot[], u: Unit, g: Gun, v: Unit) {
   const m = g.guidance;
-  if (!m || m.seeker === 10) return true;
+  if (!m || m.seeker === 10 || m.seeker === 200) return true;
   const targets = new Set<string>();
   let count = 0;
   for (const s of shots) {
@@ -133,7 +133,7 @@ export function lead(line: Center, velocity: Center, speed: number, g: Guidance)
   return add(scaled(axis, Math.sqrt(1-sine*sine)), unit(lateral), sine);
 }
 
-function turn(a: Center, b: Center, angle: number) {
+export function turn(a: Center, b: Center, angle: number) {
   const c = Math.max(-1, Math.min(1,dot(a,b)));
   if (Math.acos(c) <= angle) return b;
   const lateral = add(b,a,-c);
@@ -156,7 +156,7 @@ export function missileLaunch(from: Center, to: Center, u: Unit, g: Gun, range: 
   const direction: Center = spec.vertical ? [0,0,1] : loft ? pitch(delta, spec.loft*rad) : unit(delta);
   const speed = Math.max(0,g.speed + dot(direction, [...u.velocity,u.air?.vertical ?? 0]));
   const missile: Missile = { launched: time, launchDistance: d, origin: from, pos: from, direction, speed, powered: 0,
-    terminal: spec.seeker === 10, loft, last: to, lost: 0 };
+    terminal: spec.seeker === 10 || spec.seeker === 200, loft, last: to, lost: 0 };
   return { missile, origin: [from[0],from[1]], altitude: from[2], velocity: [0,0], climb: 0, gravity: 0, duration: 0 };
 }
 
@@ -289,12 +289,12 @@ export function activateLaser(sim: Encounter, hf: Terrain, s: Shot, spots: Spot[
   const u = sim.units.find(v => v.id === s.from)!;
   const age = Math.max(0,sim.time - s.start - dt);
   const arc = s.arc && tangent(s.arc);
-  const p: Center = arc?.p ?? [...position(s,age),altitude(s,age)];
-  const velocity: Center = arc?.velocity ?? [...s.velocity,s.climb-s.gravity*age];
+  const p: Center = s.drop?.pos ?? arc?.p ?? [...position(s,age),altitude(s,age)];
+  const velocity: Center = s.drop ? [...s.drop.speed,s.drop.vertical] : arc?.velocity ?? [...s.velocity,s.climb-s.gravity*age];
   const m: Missile = { launched:sim.time-dt-(s.arc?.elapsed ?? age), origin:s.arc?.from ?? [...s.origin,s.altitude],
     launchDistance:s.distance,
     pos:p, direction:unit(velocity), speed:len(velocity), powered:0, terminal:true, loft:0, last:p, lost:0,
-    downward:arc?.downward ?? Math.atan2(s.gravity, flat(velocity)) };
+    downward:arc?.downward ?? Math.atan2(s.drop ? 70 : s.gravity, flat(velocity)) };
   const spot = laserSpot(s,u,m,spots,hf);
   if (!spot) return;
   s.missile = m;
@@ -358,6 +358,20 @@ function seeker(s: Shot, u: Unit, v: Unit | undefined, now: Center, hf: Terrain,
     return true;
   }
   if (!spec) return false;
+  // BattleSystemSettings #54863 SEAD_MISSILES_GO_TO_LAST_POSITION.
+  // Shutting down the radar freezes the aim point, even when the unit moves.
+  if (spec.seeker === 200) {
+    if (live && v?.radar && !m.lost) m.last = [...now];
+    else {
+      if (!m.lost) {
+        lose(s,sim);
+        s.to = "";
+        m.last[2] = hf.ground(m.last[0],m.last[1]);
+      }
+      m.lost += dt;
+    }
+    return true;
+  }
   const visible = live && spec.seeker !== 100 && inView(m,diff(now,m.pos),spec) && visibleFrom(m,hf,now,v);
   if (spec.seeker === 50 && visible) m.terminal = true;
   const supported = !m.terminal && live && support(u,v!,s,hf);
@@ -464,7 +478,8 @@ export function guide(s: Shot, u: Unit, v: Unit | undefined, now: Center, hf: Te
   s.climb = velocity[2];
   s.start = time - dt;
   s.duration = dt;
-  if (s.arc && sim) return shellImpact(sim,hf,s) ?? "impact";
+  if ((s.arc || s.gun.payload || spec?.seeker===200) && sim)
+    return shellImpact(sim,hf,s) ?? "impact";
   let hit = v?.hp && !v.carrierId ? sweep(s,0,dt,s.previous,now,v.heading,v.card) : undefined;
   // A ground spot is not itself a unit. Check for an actual hull on the
   // travelled segment instead of handing damage to a former target.

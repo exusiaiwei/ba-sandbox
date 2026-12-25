@@ -26,7 +26,8 @@ const close = (x, y) => assert.ok(Math.abs(x-y) < 1e-6, [x, y].join(" != "));
 test("1.5.0.2 默认卡组能区分直升机、对空弹、末段自主和半主动弹", () => {
   const all = [...cards.values()];
   assert.equal(all.filter(c => c.rotor).length, 42);
-  assert.equal(new Set(all.flatMap(c => c.guns.filter(g => g.guidance).map(g => g.ammoId))).size, 73);
+  assert.equal(new Set(all.flatMap(c => c.guns.filter(g => g.guidance).map(g => g.ammoId))).size, 75);
+  assert.deepEqual([...new Set(all.flatMap(c=>c.guns.filter(g=>g.guidance?.seeker===200).map(g=>g.ammoId)))].sort(),[271,298]);
   assert.ok(all.every(c => !c.rotor || (c.rotor.agility > 0 && c.rotor.climb > 0 && c.rotor.acceleration > 0)));
   const stinger = gun(10,18), longbow = gun(8,13), kornet = gun(459,63);
   assert.deepEqual([stinger.guidance.seeker, stinger.lowRange, stinger.range], [10,1000,0]);

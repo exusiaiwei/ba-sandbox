@@ -1,3 +1,4 @@
+import { approach } from "./strike.ts";
 import type { Point } from "../src/route";
 import type { Gun, Unit } from "./engine/engagement";
 import type { HelicopterMode } from "../src/helicopter";
@@ -61,15 +62,16 @@ export function flyPlane(u:Unit, units:Unit[], dt:number, unlimited:boolean) {
   if (withdrawing || f.fuel<=0) f.boost=false;
   if (!unlimited) f.fuel=Math.max(0,f.fuel-dt/(f.boost && w.burnEndurance ? w.burnEndurance : w.endurance));
   const mode=f.boost;
-  const point=order?.path[u.next];
+  const strike=order?.strike;
   const enemy=(v:Unit)=>v.team!==u.team && v.hp>0 && v.seen && !v.carrierId;
   const focus=order?.focus ?? u.priority;
   const target=focus ? units.find(v=>v.id===focus && enemy(v)) :
     ((!order && !f.holding) || order?.kind==="attack") && u.lock ? units.find(v=>v.id===u.lock!.id && enemy(v)) : undefined;
   f.target=target?.id;
-  const destination=target?.pos ?? point;
   const turnRate=yaw(w,f.speed,mode);
   const radius=f.speed/Math.max(.001,turnRate);
+  const point=strike ? approach(u,strike,radius) : order?.path[u.next];
+  const destination=target?.pos ?? point;
   if (f.extend && (f.extend!==point || target || distance(u.pos,f.extend)>radius*2)) f.extend=undefined;
   let desired:number;
   if (destination) {
@@ -102,6 +104,10 @@ export function flyPlane(u:Unit, units:Unit[], dt:number, unlimited:boolean) {
   u.velocity=[Math.sin(mid)*speed,-Math.cos(mid)*speed];
   const old=u.pos;
   u.pos=[old[0]+u.velocity[0]*dt,old[1]+u.velocity[1]*dt];
+  if (strike) {
+    if(point && point===strike.stage && distance(u.pos,point)<radius && Math.abs(angle)>Math.PI/2) f.extend=point;
+    return false;
+  }
   if (!point || order?.force || target && (focus || order?.kind==="attack")) return false;
   // A point inside the minimum turning circle cannot be reached by pure
   // pursuit. Fly past it once and re-approach from a tangent.
