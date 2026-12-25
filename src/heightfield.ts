@@ -179,6 +179,9 @@ export class HeightField {
   private rubbleMask: Uint8Array;
   private rubbleSig = "";
   private smokes: SmokePuff[] = [];
+  /** 建筑栅格变化时，已有视域缓存也失效。 */
+  get rubbleSignature() { return this.rubbleSig; }
+
   /** 渲染网格的采样间隔（米），标注贴地用同一套网格，避免浮空或钻地 */
   meshStep = 1;
   meshW = 1;
@@ -274,6 +277,19 @@ export class HeightField {
 
   helicopterAltitude(x: number, y: number, mode: HelicopterMode): number {
     return helicopterAltitude(mode, this.cover(x, y) === FOREST, this.building(x, y));
+  }
+
+  /** 只保留与搜索圆相交的烟幕，边界处仍按采样点精确判定。 */
+  smokesInRange(x: number, y: number, radius: number, extra?: readonly SmokePuff[]): readonly SmokePuff[] {
+    if (!this.smokes.length && !extra?.length) return this.smokes;
+    const intersects = (s: SmokePuff) => {
+      const dx = x - s.x, dy = y - s.y;
+      const reach = radius + s.r;
+      return dx * dx + dy * dy <= reach * reach;
+    };
+    const nearby = this.smokes.filter(intersects);
+    if (extra) for (const s of extra) if (intersects(s)) nearby.push(s);
+    return nearby;
   }
 
   smokeAt(x: number, y: number, sm: readonly SmokePuff[] = this.smokes): boolean {
@@ -376,7 +392,8 @@ export class HeightField {
     const igPad = Math.max(px * 1.5, 4.5);
     let igMinX = 0, igMaxX = -1, igMinY = 0, igMaxY = -1;
     if (ignoreFp) [igMinX, igMaxX, igMinY, igMaxY] = footprintsBounds(ignoreFp, igPad);
-    const hasSmokes = this.smokes.length > 0 || !!opts.extraSmokes?.length;
+    const smokes = this.smokesInRange(p[0], p[1], rings * ringStep, opts.extraSmokes);
+    const hasSmokes = smokes.length > 0;
     const H = this.data.height;
     const B = this.activeBuilding;
     const LC = this.data.landcover;
@@ -414,7 +431,7 @@ export class HeightField {
             + (H[gi + w] * (1 - ax) + H[gi + w + 1] * ax) * ay;
 
           // 近环本身可能免衰减，仍需为更远的目标保留从起点到当前环的全部林段和烟段。
-          if (hasSmokes && (this.smokeAt(x, y) || (opts.extraSmokes && this.smokeAt(x, y, opts.extraSmokes)))) {
+          if (hasSmokes && this.smokeAt(x, y, smokes)) {
             const cs = (g + SMOKE_HEIGHT - z0) / d;
             smokeSlopes[nSmoke++] = cs;
             if (cs < minTopSlope) minTopSlope = cs;
