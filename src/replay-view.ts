@@ -6,7 +6,7 @@ import { helicopterEye } from "./helicopter";
 import { activityBins } from "./replay-activity";
 import { downloadReplay } from "./replay-sync";
 import { ReplayColors, teamColor, type Team } from "./replay-colors";
-import { unitIcon } from "./icons";
+import { iconMode, prepareFaIcons, setIconMode, unitIcon, type IconMode } from "./icons";
 import type { MapEntry } from "./maps";
 import { DEFAULT_SUPPLY_R, formatDist, VIEWSHED_PRESETS, type Overlay, type ViewshedPreset } from "./overlay";
 import {
@@ -26,6 +26,7 @@ import {
   matchReplayMap,
   parseReplayStream,
   peekReplayZip,
+  replaySourceLabel,
   samplePlayerEcon,
   sampleReplayFrame,
   sampleUnitAt,
@@ -51,7 +52,7 @@ import {
 import type { Store } from "./store";
 import { UI_ICONS } from "./ui-icons";
 import { statIconSvg } from "./game-icons";
-import { CAT_ORDER, CAT_ZH, unitDef, unitModSummary, type UnitDef } from "./units";
+import { CAT_ORDER, CAT_ZH, prepareFreedomArrowUnits, setFreedomArrowUnits, unitDef, unitModSummary, type UnitDef } from "./units";
 import type { View } from "./view";
 import { TeamFog, type GroundObserver } from "./team-fog";
 
@@ -147,6 +148,8 @@ export class ReplayPlayer {
   private labelRoot: HTMLElement;
 
   private replay: ParsedReplay | null = null;
+  /** 进入 FA 回放时临时覆盖的图标模式；退出或加载失败时恢复。 */
+  private faIconRestore: IconMode | null = null;
   private frame: ReplayFrame | null = null;
   private resolvedBuildings: { t: number; idx: number }[] = [];
   private lastRubbleCount = -1;
@@ -738,6 +741,22 @@ export class ReplayPlayer {
 
   // ---------- 加载回放 ----------
 
+  /** 仅在 FA 回放进入后启用 FA 单位注册表与 SVG 标牌；原版回放不调用。 */
+  private enterFaReplayMode() {
+    setFreedomArrowUnits(true);
+    if (this.faIconRestore === null) this.faIconRestore = iconMode;
+    setIconMode("fa");
+  }
+
+  /** 退出 FA 回放或切换到原版回放时恢复原版数据与玩家原来的图标模式。 */
+  private leaveFaReplayMode() {
+    setFreedomArrowUnits(false);
+    if (this.faIconRestore !== null) {
+      setIconMode(this.faIconRestore);
+      this.faIconRestore = null;
+    }
+  }
+
   async loadFile(file: File) {
     if (this.store.watchingLecture) return;
     const signal = this.beginLoad(null);
@@ -771,20 +790,42 @@ export class ReplayPlayer {
   private async loadArrayBuffer(ab: ArrayBuffer, fileName: string, fileId: string, fromRemote: boolean, signal: AbortSignal) {
     const { zip, header } = await peekReplayZip(ab);
     signal.throwIfAborted();
-    const matched = matchReplayMap(header, this.host.maps());
-    await this.host.ensureMap(matched?.slug, signal);
-    signal.throwIfAborted();
-    const hf = this.view.hf;
-    if (!hf) throw new Error("尚未加载地图");
-    this.host.setLoading(`解码战局时间轴（${Math.round(header.durationMs / 60000)} 分钟）…`);
-    const parsed = await parseReplayStream(zip, header, hf.H, this.overlay.caps);
-    signal.throwIfAborted();
-    if (hf !== this.view.hf) throw new Error("地图已切换，请重新加载回放");
-    this.enterReplay(parsed, fileId, fileName, fromRemote);
+    const previousWasFa = this.replay?.header.isFreedomArrow === true;
+    if (header.isFreedomArrow) {
+      // 原版录制包完全跳过这里；FA 的单位/图标数据包只在加载 FA 回放时才首次请求。
+      this.host.setLoading("加载 Freedom Arrow 数据…");
+      await Promise.all([prepareFreedomArrowUnits(), prepareFaIcons()]);
+      signal.throwIfAborted();
+      this.enterFaReplayMode();
+    }
+    let suspendedFa = false;
+    try {
+      // 从已打开的 FA 回放切换到原版回放：解析原版前先恢复原版注册表，失败则恢复旧 FA 视图。
+      if (!header.isFreedomArrow && previousWasFa) {
+        this.leaveFaReplayMode();
+        suspendedFa = true;
+      }
+      const matched = matchReplayMap(header, this.host.maps());
+      await this.host.ensureMap(matched?.slug, signal);
+      signal.throwIfAborted();
+      const hf = this.view.hf;
+      if (!hf) throw new Error("尚未加载地图");
+      this.host.setLoading(`解码战局时间轴（${Math.round(header.durationMs / 60000)} 分钟）…`);
+      const parsed = await parseReplayStream(zip, header, hf.H, this.overlay.caps);
+      signal.throwIfAborted();
+      if (hf !== this.view.hf) throw new Error("地图已切换，请重新加载回放");
+      this.enterReplay(parsed, fileId, fileName, fromRemote);
+    } catch (err) {
+      // 解析失败或取消时不能把临时 FA 模式留给仍然打开的原版回放/地图。
+      if (header.isFreedomArrow && !previousWasFa) this.leaveFaReplayMode();
+      else if (suspendedFa) this.enterFaReplayMode();
+      throw err;
+    }
   }
 
   private enterReplay(parsed: ParsedReplay, fileId: string, fileName: string, fromRemote: boolean) {
     this.exit(true, true);
+    if (parsed.header.isFreedomArrow) this.enterFaReplayMode();
     this.replay = parsed;
     this.initColors(parsed);
     this.loadedFileId = fileId;
@@ -944,6 +985,7 @@ export class ReplayPlayer {
   exit(silent = false, fromRemote = false) {
     if (!fromRemote && this.store.watchingLecture) return;
     if (!silent) this.cancelLoad();
+    this.leaveFaReplayMode();
     const hadSynced = Boolean(this.loadedFileId);
     this.stopLoop();
     if (this.scrubRaf) {
@@ -1993,7 +2035,7 @@ export class ReplayPlayer {
         <span class="ms">${unitIcon(def, colKey, 18, pHex)}</span>
         <div class="uc-title">
           <div class="uc-title-top"><h3>${esc(def.name)}</h3><span class="uc-cost-pill">${track.cost || def.cost} 点</span></div>
-          <div class="sub"><i class="pdot" style="background:${pHex}"></i>${teamTag} · <span style="color:color-mix(in srgb, ${pHex}, white 48%)">${esc(pl?.name ?? "未知玩家")}</span> · ${lifeTxt}</div>
+          <div class="sub"><i class="pdot" style="background:${pHex}"></i>${teamTag} · <span style="color:color-mix(in srgb, ${pHex}, white 48%)">${esc(pl?.name ?? (track.clientId < 0 ? "场景单位" : "未知玩家"))}</span> · ${lifeTxt}</div>
         </div>
         <button type="button" class="icon uc-close" data-act="close" aria-label="关闭">${UI_ICONS.close}</button>
       </div>
@@ -2186,6 +2228,7 @@ export class ReplayPlayer {
     if (this.activeTab === "overview") {
       const alphas = [...r.players.values()].filter((p) => p.team === 0).sort((a, b) => a.slotIdx - b.slotIdx);
       const bravos = [...r.players.values()].filter((p) => p.team === 1).sort((a, b) => a.slotIdx - b.slotIdx);
+      const source = replaySourceLabel(r.header);
       const scopeHint = this.kdScope === "live" ? "实时点数 K/D" : "全场点数 K/D";
       const renderTeam = (title: string, cls: string, list: typeof alphas) => `
         <div class="rp-sec-h ${cls}"><b>${title}</b><span>${scopeHint}</span></div>
@@ -2213,7 +2256,7 @@ export class ReplayPlayer {
       const smTip = r.stats.artySmokes > 0 ? `含炮击烟幕弹 ${r.stats.artySmokes} 发 + 载具/步兵自烟 ${r.smokes.length - r.stats.artySmokes} 次` : "";
       body.innerHTML = `
         <div class="rp-meta">
-          <div><b>#${r.header.fightId}</b> · ${esc(r.header.lobbyType || "对局")}${r.header.eloLow ? ` · Elo ${r.header.eloLow}–${r.header.eloHigh}` : ""}</div>
+          <div><b>#${r.header.fightId}</b> · ${esc(r.header.lobbyType || "对局")}${source ? ` · <span title="录制器版本">${esc(source)}</span>` : ""}${r.header.eloLow ? ` · Elo ${r.header.eloLow}–${r.header.eloHigh}` : ""}</div>
           <div class="sub" title="${esc(smTip)}">全场 · 补给${r.supplies.length} · 烟幕${r.smokes.length} · 拆楼${r.stats.buildingDestroys}</div>
         </div>
         <div class="rp-kd-card">

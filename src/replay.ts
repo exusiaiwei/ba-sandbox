@@ -19,10 +19,20 @@ export interface ReplayHeader {
   winnerTeam: number;
   eloLow: number;
   eloHigh: number;
+  /** ArrowReplay / Freedom Arrow 模组录制器标识（原版回放为空） */
+  recorder?: string;
+  recorderVersion?: string;
+  recordingGameVersion?: string;
+  scenarioName?: string;
+  isFreedomArrow?: boolean;
 }
 
 /** 游戏内全部可玩专精 ID → 规范中文简写（统一复用 units.ts 的 SPEC_SHORT） */
 export const SPEC_ZH: Record<number, string> = SPEC_SHORT;
+/** ArrowReplay 的 FA 玩家卡组可含新增专精；只在识别为 FA 回放时使用，不扩展原版专精表。 */
+const FA_SPEC_ZH: Record<number, string> = { ...SPEC_SHORT, 17: "空军", 18: "重合成", 19: "火箭预备", 20: "两栖", 21: "中合成", 70: "轻合成", 23: "蓝龙", 24: "法国", 25: "德国", 80: "英国" };
+/** FA 回放中飞行员/机组乘员是载具或飞机的内部附属实体，不作为独立单位上屏或计入出动数。 */
+const CREW_ONLY_UNIT_IDS = new Set([322, 323, 324, 325, 326, 327, 487]);
 
 export interface ReplayPlayer {
   id: number;
@@ -446,6 +456,10 @@ interface RawMeta {
   matchDurationSeconds?: number;
   savedUtc?: string;
   lobbyType?: string;
+  aaRecorder?: string;
+  aaVersion?: string;
+  aaGame?: string;
+  scenarioName?: string;
 }
 
 interface RawPlayers {
@@ -467,6 +481,10 @@ interface RawModel {
   Summary?: {
     Participants?: {
       Id: number;
+      Name?: string;
+      TeamSide?: number;
+      Country?: number | string;
+      IsBot?: boolean;
       Specs?: string;
       OldRating?: number;
     }[];
@@ -496,6 +514,8 @@ export async function peekReplayZip(buf: ArrayBuffer): Promise<{ zip: ZipReader;
   const zip = new ZipReader(new Uint8Array(buf));
   const meta = zip.has("metadata.json") ? await zip.readJSON<RawMeta>("metadata.json") : {};
   const model = zip.has("replay_model.json") ? await zip.readJSON<RawModel>("replay_model.json") : {};
+  const recorderVersion = meta.aaVersion ?? "";
+  const isFreedomArrow = /(?:^|[._\-])fa(?:[._\-]|\d|$)/i.test(recorderVersion) || /自由之箭|freedom\s*arrow/i.test(meta.scenarioName ?? "");
   const header: ReplayHeader = {
     clientVersion: model.ClientVersion,
     fightId: meta.fightId ?? model.Id ?? 0,
@@ -508,8 +528,19 @@ export async function peekReplayZip(buf: ArrayBuffer): Promise<{ zip: ZipReader;
     winnerTeam: model.WinnerTeam ?? -1,
     eloLow: Math.round(model.EloLow ?? 0),
     eloHigh: Math.round(model.EloHigh ?? 0),
+    recorder: meta.aaRecorder,
+    recorderVersion: meta.aaVersion,
+    recordingGameVersion: meta.aaGame,
+    scenarioName: meta.scenarioName,
+    isFreedomArrow,
   };
   return { zip, header };
+}
+
+/** 回放标题附近显示的来源标签：识别 Freedom Arrow / ArrowReplay 模组录制包。 */
+export function replaySourceLabel(header: Pick<ReplayHeader, "isFreedomArrow" | "recorder" | "recorderVersion">): string {
+  if (header.isFreedomArrow) return `Freedom Arrow${header.recorderVersion ? ` ${header.recorderVersion}` : ""}`;
+  return header.recorder && header.recorder !== "ArrowReplay" ? header.recorder : "";
 }
 
 interface MutableUnit {
@@ -650,6 +681,50 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
       if (zh && !spNames.includes(zh)) spNames.push(zh);
     }
     pl.specs = spNames;
+  }
+  // ArrowReplay / Freedom Arrow 录制包常没有 players.json，Participants 也包含负 ID 的 AI。
+  // 仅在识别到 FA 录制器时补建这些玩家、国家与新增专精，原版回放保持上面的原始路径。
+  if (header.isFreedomArrow) {
+    const countryLabel = (c: number | string | undefined): string => {
+      const code = typeof c === "number" ? c : /^\d+$/.test(String(c ?? "").trim()) ? Number(c) : NaN;
+      if (code === 1) return "俄罗斯";
+      if (code === 2) return "美国";
+      if (code === 4) return "中国";
+      if (code === 5) return "欧洲预览";
+      return typeof c === "string" ? c : "";
+    };
+    for (const part of model.Summary?.Participants ?? []) {
+      let pl = players.get(part.Id);
+      if (!pl) {
+        const team: 0 | 1 = part.TeamSide === 1 ? 1 : 0;
+        pl = {
+          id: part.Id,
+          name: part.Name ?? `Player ${part.Id}`,
+          team,
+          country: countryLabel(part.Country),
+          slotIdx: [...players.values()].filter((p) => p.team === team).length,
+          elo: 0,
+          specs: [],
+          unitsSpawned: 0,
+          kills: 0,
+          losses: 0,
+          killPts: 0,
+          lossPts: 0,
+        };
+        players.set(part.Id, pl);
+      } else if (part.Name && /^(Alpha|Bravo) \d+$/.test(pl.name)) {
+        pl.name = part.Name;
+      }
+      if (part.TeamSide === 0 || part.TeamSide === 1) pl.team = part.TeamSide;
+      if (!pl.country) pl.country = countryLabel(part.Country);
+      if (part.OldRating) pl.elo = Math.round(part.OldRating);
+      const spNames: string[] = [];
+      for (const id of decodeBase64Bytes(part.Specs)) {
+        const zh = FA_SPEC_ZH[id];
+        if (zh && !spNames.includes(zh)) spNames.push(zh);
+      }
+      pl.specs = spNames;
+    }
   }
   const unitInfos = model.Details?.UnitInfos ?? [];
   const detailUnits = model.Details?.Units ?? {};
@@ -837,16 +912,29 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
         let cost = info?.Cost ?? 0;
         let maxHp = 0;
         let inTransport = false;
+        /** cdata 的 fn4 才是实体的实际归属（玩家 clientId，或 -BotId 的绝对值/场景 AI 编号）；包头的 clientId 只是生成者。 */
+        let cdataOwner = 0;
         const cdataOpts: number[] = [];
         for (const f of cf) {
           if (f.fn === 1 && f.v !== undefined && !unitId) unitId = f.v;
+          else if (f.fn === 4 && f.v !== undefined) cdataOwner = f.v;
           else if (f.fn === 6 && f.f !== undefined) maxHp = f.f;
           else if (f.fn === 7 && f.v !== undefined) cdataOpts.push(f.v);
           else if (f.fn === 9 && f.b && f.b.length > 0) inTransport = true;
           else if (f.fn === 30 && f.v !== undefined && !cost) cost = f.v;
         }
         const optionIds = info?.Options?.length ? [...info.Options] : cdataOpts;
-        const owner = det?.ClientId ?? clientId;
+        if (header.isFreedomArrow && CREW_ONLY_UNIT_IDS.has(unitId)) continue;
+        let owner = det?.ClientId ?? clientId;
+        if (header.isFreedomArrow && !det && cdataOwner > 0) {
+          // 原版回放的 Details.Units 直接给出 ClientId；ArrowReplay 的 Details 为空。
+          // 实测服务器/主机代发的 AI 实体在包头写的是生成者（常为房主），cdata.fn4 才写真正的 AI 编号：
+          // 人类玩家为自己 11 万多的正 clientId，Bot 为 |负数 Id|（如 8 → -8、6 → -6）。
+          // 场景自带的平民/友军 AI 还可能使用不在参赛名单里的小编号，统一映射到负的内部归属。
+          if (players.has(cdataOwner)) owner = cdataOwner;
+          else if (players.has(-cdataOwner)) owner = -cdataOwner;
+          else if (cdataOwner < 1000) owner = -cdataOwner;
+        }
         const team = teamOf(owner);
         const death = deathByVictim.get(netId);
         const u: MutableUnit = {

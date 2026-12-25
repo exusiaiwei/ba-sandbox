@@ -1200,6 +1200,21 @@ button:disabled { opacity: 0.36; cursor: default; }
 .lbl.ringlbl small { font-weight: 500; margin-left: 3px; opacity: 0.85; }
 
 /* 彩色线稿保留原图细节，背后只压暗一点地图纹理。 */
+.fi {
+  display: inline-flex;
+  flex: none;
+  width: var(--fiw, 56px);
+  height: var(--fih, 29px);
+  box-sizing: border-box;
+  overflow: hidden;
+  border: 1.5px solid var(--gc, #fff);
+  border-radius: 5px;
+  background: #10151b;
+  box-shadow: 0 1px 3px rgb(0 0 0 / 65%), 0 0 0 1px rgb(0 0 0 / 45%);
+  line-height: 0;
+}
+.fi img { display: block; width: 100%; height: 100%; object-fit: contain; border-radius: 3.5px; }
+
 .gl {
   display: inline-block;
   position: relative;

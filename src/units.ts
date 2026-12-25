@@ -1,4 +1,5 @@
-// 单位库、改装解析与射程。数据见 scripts/build_units.py；距离都是引擎单位（和地图坐标一致），显示时乘 UI_SCALE。
+// 单位库、改装解析与射程。默认数据见 scripts/build_units.py；距离都是引擎单位（和地图坐标一致），显示时乘 UI_SCALE。
+// 加载 Freedom Arrow 回放时临时切换到按需读取的 FA 数据包，退出后恢复原版，不改写默认注册表。
 import type { AirLaunch } from "./cruise";
 import type { FlightAmmo } from "./flight";
 import type { HeightField } from "./heightfield";
@@ -53,6 +54,9 @@ export interface UnitMod {
   opts: UnitModOpt[];
 }
 
+/** 原版 ru/us；FA 回放数据额外包含 cn（解放军）、eu（欧洲预览）与仅用于场景单位的 other。 */
+export type Nation = "ru" | "us" | "cn" | "eu" | "other";
+
 export interface UnitDef {
   flight?: FlightAmmo[];
   airLaunch?: AirLaunch;
@@ -60,7 +64,7 @@ export interface UnitDef {
   name: string;
   /** 未叠加默认改型名时的原始底盘 HUDName（仅当默认配置改名时存在） */
   baseName?: string;
-  nation: "ru" | "us";
+  nation: Nation;
   cat: "Recon" | "Infantry" | "Combat" | "Support" | "Helicopters" | "Air";
   role: string;
   type: "Vehicle" | "Infantry" | "Helicopter" | "Plane";
@@ -91,6 +95,8 @@ export interface UnitDef {
   specs: number[];
   /** 游戏标牌名（见 icons.ts） */
   label?: string;
+  /** Freedom Arrow 图标键，例如 fa-pla-veh-zbd04；对应 public/fa/icons/<icon>.svg */
+  icon?: string;
   /** 未叠加默认标牌覆盖时的原始底盘标牌名 */
   baseLabel?: string;
   /** 改装子单位或无可选专精的记录，保留供旧方案和回放按 ID 查询。 */
@@ -99,7 +105,7 @@ export interface UnitDef {
 
 export interface Spec {
   id: number;
-  nation: "ru" | "us";
+  nation: Nation;
   name: string;
   nameZh: string;
   shortZh: string;
@@ -119,7 +125,7 @@ export const CAT_ZH: Record<UnitDef["cat"], string> = {
 export const CAT_GLYPH: Record<UnitDef["cat"], string> = {
   Recon: "◇", Infantry: "✕", Combat: "◼", Support: "◎", Helicopters: "⌖", Air: "✈",
 };
-export const NATION_ZH = { ru: "俄", us: "美" };
+export const NATION_ZH: Record<Nation, string> = { ru: "俄", us: "美", cn: "中", eu: "欧", other: "场" };
 
 /** 规范化全部 12 个专精简写（俄：近坦/机步/摩步/国近/VDV/海步；美：装甲/斯崔克/特种/空降/马润/波罗的海） */
 export const SPEC_SHORT: Record<number, string> = {
@@ -182,6 +188,65 @@ export async function loadUnits(): Promise<UnitDef[]> {
   }));
   defs = new Map(list.map((u) => [u.id, u]));
   return list;
+}
+
+interface UnitDataset {
+  defs: Map<number, UnitDef>;
+  list: UnitDef[];
+  specs: Spec[];
+  gameVersion: string;
+  artillerySmoke: SmokeAmmo;
+}
+
+// Freedom Arrow 回放专用数据包：只有检测到 FA 录制包时才读取，原版流程永远不请求它。
+let faUnits: UnitDataset | null = null;
+let faLoading: Promise<void> | null = null;
+let vanillaUnits: UnitDataset | null = null;
+
+/** 按需预取 FA 单位、专精与图标数据；不改变当前正在使用的原版数据。 */
+export async function prepareFreedomArrowUnits(): Promise<void> {
+  if (faUnits) return;
+  faLoading ??= (async () => {
+    const r = await fetch(assetUrl("fa/units.json"));
+    if (!r.ok) throw new Error(`Freedom Arrow 单位数据加载失败：${r.status}`);
+    const d: { gameVersion: string; modName?: string; modVersion?: string; specs: Spec[]; units: UnitDef[]; artillerySmoke: SmokeAmmo } = await r.json();
+    if (!d.modName || d.modName !== "Freedom Arrow" || !d.units?.length) throw new Error("Freedom Arrow 数据包格式不匹配");
+    const faList = d.units;
+    faUnits = {
+      defs: new Map(faList.map((u) => [u.id, u])),
+      list: faList,
+      specs: d.specs.map((s) => ({
+        ...s,
+        nameZh: s.id === 12 ? "国民近卫军" : s.nameZh,
+        shortZh: SPEC_SHORT[s.id] ?? s.shortZh ?? s.nameZh.slice(0, 2),
+      })),
+      gameVersion: d.gameVersion,
+      artillerySmoke: d.artillerySmoke,
+    };
+  })().finally(() => { faLoading = null; });
+  await faLoading;
+}
+
+/** 进入 FA 回放时临时启用 FA 注册表；退出时原样恢复原版对象与绑定。 */
+export function setFreedomArrowUnits(active: boolean): void {
+  if (active) {
+    if (vanillaUnits) return;
+    if (!faUnits) throw new Error("Freedom Arrow 单位数据尚未加载");
+    if (!defs) throw new Error("原版单位数据尚未加载");
+    vanillaUnits = { defs, list, specs: SPECS, gameVersion: unitGameVersion, artillerySmoke };
+    defs = faUnits.defs;
+    list = faUnits.list;
+    SPECS = faUnits.specs;
+    unitGameVersion = faUnits.gameVersion;
+    artillerySmoke = faUnits.artillerySmoke;
+  } else if (vanillaUnits) {
+    defs = vanillaUnits.defs;
+    list = vanillaUnits.list;
+    SPECS = vanillaUnits.specs;
+    unitGameVersion = vanillaUnits.gameVersion;
+    artillerySmoke = vanillaUnits.artillerySmoke;
+    vanillaUnits = null;
+  }
 }
 
 /** 专精全称（例如「国民近卫军」「近卫坦克旅」「美国海军陆战队」） */
