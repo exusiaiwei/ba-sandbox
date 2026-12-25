@@ -53,6 +53,7 @@ import { UI_ICONS } from "./ui-icons";
 import { statIconSvg } from "./game-icons";
 import { CAT_ORDER, CAT_ZH, unitDef, unitModSummary, type UnitDef } from "./units";
 import type { View } from "./view";
+import { TeamFog, type GroundObserver } from "./team-fog";
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -125,14 +126,7 @@ export class ReplayPlayer {
   private linePos = new Float32Array(MAX_LINES * 6);
   private lineCol = new Float32Array(MAX_LINES * 6);
   private lineObj: THREE.LineSegments;
-  private fogMesh: THREE.Mesh | null = null;
-  private fogCanvas: HTMLCanvasElement;
-  private fogCtx: CanvasRenderingContext2D;
-  private fogOuterCanvas: HTMLCanvasElement;
-  private fogOuterCtx: CanvasRenderingContext2D;
-  private fogInnerCanvas: HTMLCanvasElement;
-  private fogInnerCtx: CanvasRenderingContext2D;
-  private fogTex: THREE.CanvasTexture;
+  private fog: TeamFog;
   private labelPool = new Map<number, {
     el: HTMLElement;
     cache: PlateStatusCache;
@@ -335,25 +329,7 @@ export class ReplayPlayer {
     this.lineObj.renderOrder = 9;
     this.group.add(this.lineObj);
 
-    // 6. 阵营固定视角战争迷雾离屏画布（512×384，双掩码合成避免多单位叠透伪影）
-    const makeCanvas = () => {
-      const c = document.createElement("canvas");
-      c.width = 512;
-      c.height = 384;
-      return { c, ctx: c.getContext("2d")! };
-    };
-    const f0 = makeCanvas();
-    const f1 = makeCanvas();
-    const f2 = makeCanvas();
-    this.fogCanvas = f0.c;
-    this.fogCtx = f0.ctx;
-    this.fogOuterCanvas = f1.c;
-    this.fogOuterCtx = f1.ctx;
-    this.fogInnerCanvas = f2.c;
-    this.fogInnerCtx = f2.ctx;
-    this.fogTex = new THREE.CanvasTexture(this.fogCanvas);
-    this.fogTex.minFilter = THREE.LinearFilter;
-    this.fogTex.magFilter = THREE.LinearFilter;
+    this.fog = new TeamFog(view, this.group);
 
     this.labelRoot = $("replayLabels");
     ensurePlateDefs();
@@ -432,62 +408,12 @@ export class ReplayPlayer {
     return this.hideUnspotted ? "hide" : "ghost";
   }
 
-  private buildFogMesh() {
-    if (this.fogMesh) {
-      this.group.remove(this.fogMesh);
-      this.fogMesh.geometry.dispose();
-      (this.fogMesh.material as THREE.Material).dispose();
-      this.fogMesh = null;
-    }
-    const hf = this.view.hf;
-    if (!hf) return;
-    const verts = hf.buildMesh(160);
-    const nw = hf.meshW, nh = hf.meshH;
-    const pos = new Float32Array(nw * nh * 3);
-    const uv = new Float32Array(nw * nh * 2);
-    const sx = hf.W / (nw - 1), sy = hf.H / (nh - 1);
-    for (let j = 0, k = 0; j < nh; j++) {
-      const v = 1 - j / (nh - 1);
-      for (let i = 0; i < nw; i++, k++) {
-        pos[k * 3] = i * sx;
-        pos[k * 3 + 1] = verts[k] + 2.4;
-        pos[k * 3 + 2] = j * sy;
-        uv[k * 2] = i / (nw - 1);
-        uv[k * 2 + 1] = v;
-      }
-    }
-    const idx = new Uint32Array((nw - 1) * (nh - 1) * 6);
-    for (let j = 0, k = 0; j < nh - 1; j++) {
-      for (let i = 0; i < nw - 1; i++) {
-        const a = j * nw + i, b = a + 1, c = a + nw, d = c + 1;
-        idx.set([a, c, b, b, c, d], k);
-        k += 6;
-      }
-    }
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
-    geo.setAttribute("uv", new THREE.BufferAttribute(uv, 2));
-    geo.setIndex(new THREE.BufferAttribute(idx, 1));
-    const mat = new THREE.MeshBasicMaterial({
-      map: this.fogTex,
-      transparent: true,
-      depthWrite: false,
-      depthTest: this.view.mode === "3d",
-      side: THREE.DoubleSide,
-    });
-    this.fogMesh = new THREE.Mesh(geo, mat);
-    this.fogMesh.scale.y = this.view.exag;
-    this.fogMesh.renderOrder = 3;
-    this.fogMesh.visible = false;
-    this.group.add(this.fogMesh);
-  }
-
   private syncTeamVision(force = false) {
     const hf = this.view.hf;
     if (!this.replay || !this.frame || !hf || this.teamView === "all") {
       this.spottedUnits.clear();
       this.spottedSupplies.clear();
-      if (this.fogMesh) this.fogMesh.visible = false;
+      this.fog.hide();
       return;
     }
     const now = performance.now();
@@ -500,114 +426,21 @@ export class ReplayPlayer {
     this.spottedSupplies = sp.spottedSupplies;
 
     // 2. 若开启阵营迷雾，用离屏双画布渲染全队联合 3D 视域（含地形/建筑/林地/烟幕遮挡）
-    if (!this.showTeamFog || !this.fogMesh) {
-      if (this.fogMesh) this.fogMesh.visible = false;
+    if (!this.showTeamFog) {
+      this.fog.hide();
       return;
     }
 
-    const cw = this.fogCanvas.width;
-    const ch = this.fogCanvas.height;
-    const sx = cw / hf.W;
-    const sy = ch / hf.H;
-    const oCtx = this.fogOuterCtx;
-    const iCtx = this.fogInnerCtx;
-    oCtx.clearRect(0, 0, cw, ch);
-    iCtx.clearRect(0, 0, cw, ch);
-    oCtx.fillStyle = "#fff";
-    iCtx.fillStyle = "#fff";
-
-    const rays = 96;
-    const dA = (Math.PI * 2) / rays;
-    const halfA = dA * 0.56;
-    const cos0 = new Float32Array(rays);
-    const sin0 = new Float32Array(rays);
-    const cos1 = new Float32Array(rays);
-    const sin1 = new Float32Array(rays);
-    for (let i = 0; i < rays; i++) {
-      const a = i * dA;
-      cos0[i] = Math.cos(a - halfA);
-      sin0[i] = Math.sin(a - halfA);
-      cos1[i] = Math.cos(a + halfA);
-      sin1[i] = Math.sin(a + halfA);
-    }
-
-    oCtx.beginPath();
-    iCtx.beginPath();
+    const observers: GroundObserver[] = [];
     for (const u of this.frame.units) {
       if (u.track.team !== this.teamView || u.inTransport) continue;
       if (!hf.inside(u.x, u.y)) continue;
       const def = trackUnitDef(u.track);
       if (!def || def.vision[0] <= 0) continue;
       const { eye, inBuilding, footprints } = this.resolveUnitEye(u);
-      const vs = hf.viewshed([u.x, u.y], eye, def.vision[0], {
-        rays,
-        targetH: 2,
-        inBuilding,
-        ignoreFootprints: footprints,
-        outerMul: 1,
-        innerMul: 3,
-        ringStep: 18,
-        sampleStep: 6,
-      });
-      const cx = u.x * sx;
-      const cy = u.y * sy;
-      // 首个可见扇区可从圆心开始，不能用实心圆覆盖近距离的建筑和地形遮挡。
-      const rings = vs.rings;
-      const stride = rings + 1;
-      const step = vs.ringStep;
-      const vis = vs.vis;
-      for (let i = 0; i < rays; i++) {
-        const base = i * stride;
-        const c0 = cos0[i], s0 = sin0[i], c1 = cos1[i], s1 = sin1[i];
-        // 外圈可见段（vis >= 1）
-        let k = 1;
-        while (k <= rings) {
-          if (vis[base + k] < 1) { k++; continue; }
-          const k0 = k;
-          while (k <= rings && vis[base + k] >= 1) k++;
-          const r0 = (k0 - 1) * step;
-          const r1 = (k - 1) * step;
-          oCtx.moveTo(cx + c0 * r0 * sx, cy + s0 * r0 * sy);
-          oCtx.lineTo(cx + c0 * r1 * sx, cy + s0 * r1 * sy);
-          oCtx.lineTo(cx + c1 * r1 * sx, cy + s1 * r1 * sy);
-          oCtx.lineTo(cx + c1 * r0 * sx, cy + s1 * r0 * sy);
-          oCtx.closePath();
-        }
-        // 内圈高确定性可见段（vis === 2）
-        k = 1;
-        while (k <= rings) {
-          if (vis[base + k] < 2) { k++; continue; }
-          const k0 = k;
-          while (k <= rings && vis[base + k] >= 2) k++;
-          const r0 = (k0 - 1) * step;
-          const r1 = (k - 1) * step;
-          iCtx.moveTo(cx + c0 * r0 * sx, cy + s0 * r0 * sy);
-          iCtx.lineTo(cx + c0 * r1 * sx, cy + s0 * r1 * sy);
-          iCtx.lineTo(cx + c1 * r1 * sx, cy + s1 * r1 * sy);
-          iCtx.lineTo(cx + c1 * r0 * sx, cy + s1 * r0 * sy);
-          iCtx.closePath();
-        }
-      }
+      observers.push({ x: u.x, y: u.y, eye, inBuilding, footprints, optics: def.vision[0] });
     }
-    oCtx.fill();
-    iCtx.fill();
-
-    // 合成最终战争迷雾纹理（未照亮区深暗 0.68，外圈载具视野 74% 清除，内圈高确定性视野 100% 清透）
-    const ctx = this.fogCtx;
-    ctx.globalCompositeOperation = "source-over";
-    ctx.globalAlpha = 1;
-    ctx.clearRect(0, 0, cw, ch);
-    ctx.fillStyle = "rgba(6, 9, 13, 0.68)";
-    ctx.fillRect(0, 0, cw, ch);
-    ctx.globalCompositeOperation = "destination-out";
-    ctx.globalAlpha = 0.74;
-    ctx.drawImage(this.fogOuterCanvas, 0, 0);
-    ctx.globalAlpha = 1;
-    ctx.drawImage(this.fogInnerCanvas, 0, 0);
-    ctx.globalCompositeOperation = "source-over";
-
-    this.fogTex.needsUpdate = true;
-    this.fogMesh.visible = true;
+    this.fog.paint(observers);
   }
 
   private initColors(replay: ParsedReplay) {
@@ -693,10 +526,7 @@ export class ReplayPlayer {
   /** 地形高差夸张或视角变更后刷新回放 3D 对象高度 */
   refresh3D() {
     if (!this.replay || !this.frame) return;
-    if (this.fogMesh) {
-      this.fogMesh.scale.y = this.view.exag;
-      (this.fogMesh.material as THREE.MeshBasicMaterial).depthTest = this.view.mode === "3d";
-    }
+    this.fog.refresh3D();
     this.sync3D(true);
     this.placeLabels();
     this.view.requestRender();
@@ -980,7 +810,7 @@ export class ReplayPlayer {
     this.drawerOpen = true;
     $<HTMLInputElement>("rpFowMesh").checked = true;
     $<HTMLInputElement>("rpFowHide").checked = true;
-    this.buildFogMesh();
+    this.fog.build();
 
     // 预解析 0x00 0x54 建筑摧毁事件对应的真实 3D 建筑索引（去重避免同次轰炸重复命中同一栋楼）
     const usedBld = new Set<number>();
@@ -1135,7 +965,7 @@ export class ReplayPlayer {
     this.teamView = "all";
     this.spottedUnits.clear();
     this.spottedSupplies.clear();
-    if (this.fogMesh) this.fogMesh.visible = false;
+    this.fog.hide();
     $("rpFowBar").hidden = true;
     this.loadedFileId = "";
     this.loadedFileName = "";
