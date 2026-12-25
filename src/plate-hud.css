@@ -240,18 +240,23 @@
   text-shadow: 0 1px 2px #060807, 0 0 5px rgba(255, 228, 170, 0.48);
 }
 
-/* 远距缩略 / 筛选淡出 / 迷雾虚影 */
+/* 远距缩略 / 关闭文字显示 / 筛选淡出 / 迷雾虚影
+   关闭文字（.compact）时仅隐藏名称 .nm，完整保留剪影、血条、压力脉动与 V 弧四部件损伤图标 */
+.rlbl.compact {
+  padding-bottom: 5px;
+}
+.rlbl.compact.has-parts {
+  padding-bottom: 15px;
+}
 .rlbl.compact .nm {
   display: none;
 }
-.rlbl.compact:not(.sel):not(:hover) .mc-crits {
-  display: none;
+.rlbl.compact:hover {
+  padding-bottom: 0;
+  z-index: 7;
 }
 .rlbl.compact:hover .nm {
   display: block;
-}
-.rlbl.compact:hover {
-  z-index: 7;
 }
 .rlbl.dim {
   opacity: 0.18;

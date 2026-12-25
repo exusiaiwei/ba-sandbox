@@ -1698,8 +1698,8 @@ export class ReplayPlayer {
       if (!isStack || expanded) {
         const widths = items.map((it, idx) => {
           const isSel = it.u.track.netId === this.selectedNetId;
-          const hideName = !this.showUnitNames || (compact && !expanded && !isSel && !it.u.firing);
-          return hideName ? 48 : Math.max(50, Math.min(88, entries[idx].nameLen * 6.2 + 10));
+          const hideName = !this.showUnitNames || (compact && !isStack && (brief || !it.u.firing));
+          return !isSel && hideName ? 54 : Math.max(54, Math.min(88, entries[idx].nameLen * 6.2 + 10));
         });
         const layout = layoutRoofSquads(widths, leadIdx, 6, 48);
         roofSpan = layout.span;
