@@ -41,7 +41,8 @@ import type { BuildingHit, Scenery } from "./scenery";
 import { smokeCloudTexture, smokeRingTexture } from "./smoke-tex";
 import type { Store } from "./store";
 import { UI_ICONS } from "./ui-icons";
-import { CAT_ORDER, CAT_ZH, NATION_ZH, unitDef, unitModSummary, type UnitDef } from "./units";
+import { statIconSvg } from "./game-icons";
+import { CAT_ORDER, CAT_ZH, unitDef, unitModSummary, type UnitDef } from "./units";
 import type { View } from "./view";
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -2060,44 +2061,45 @@ export class ReplayPlayer {
     const hpVal = track.maxHp ? Math.round(track.maxHp) : def.arm?.[0];
     const hasArmor = Boolean(def.arm && (def.arm[1] > 0 || def.arm[2] > 0));
     const armHtml = hasArmor || def.ab?.length
-      ? `<div class="uc-armor">${hasArmor ? `<span class="arm-v">正面 动<b>${def.arm![1]}</b> / 破<b>${def.arm![2]}</b></span>` : ""}${def.ab?.length ? `<span class="uc-abs">${def.ab.map((t) => `<i class="uc-ab">${esc(t)}</i>`).join("")}</span>` : ""}</div>`
+      ? `<div class="uc-armor">${hasArmor ? `<span class="arm-v"><span class="arm-face">${statIconSvg("kineticArmor", 10)}<b>${def.arm![1]}</b>/${statIconSvg("heatArmor", 10)}<b>${def.arm![2]}</b></span></span>` : ""}${def.ab?.length ? `<span class="uc-abs">${def.ab.map((t) => `<i class="uc-ab">${esc(t)}</i>`).join("")}</span>` : ""}</div>`
       : "";
     const weaponsHtml = def.weapons.length
-      ? `<table>${def.weapons.map((w) => {
+      ? `<div class="uc-sec"><table class="uc-wpn-tbl">${def.weapons.map((w) => {
           const air = Math.max(w.r[1], w.r[2]);
-          return `<tr><td>${esc(w.n)}<br><span class="sub">${esc(w.a ?? "")}${w.g ? " · 制导" : ""}${w.at ? " · 攻顶" : ""}${w.pen ? ` · 穿深 ${w.pen}` : ""}</span></td>
+          return `<tr><td>${esc(w.n)}<br><span class="sub">${esc(w.a ?? "")}${w.g ? " · 制导" : ""}${w.at ? " · 攻顶" : ""}${w.pen ? ` · 穿深&nbsp;${w.pen}` : ""}</span></td>
             <td class="r">${w.r[0] ? `对地 ${km(w.r[0])}` : ""}${air ? `<br>对空 ${km(air)}` : ""}${w.min ? `<br>最小 ${km(w.min)}` : ""}</td></tr>`;
-        }).join("")}</table>`
+        }).join("")}</table></div>`
       : "";
 
     card.hidden = false;
     card.innerHTML = `<div class="uc-head">
-        <span class="ms">${unitIcon(def, colKey, 28, pHex)}</span>
+        <span class="ms">${unitIcon(def, colKey, 18, pHex)}</span>
         <div class="uc-title">
-          <h3>${esc(def.name)}</h3>
-          <div class="sub"><i class="pdot" style="background:${pHex}"></i>${teamTag} · <span style="color:color-mix(in srgb, ${pHex}, white 48%)">${esc(pl?.name ?? "未知玩家")}</span> · ${track.cost || def.cost} 点</div>
-          <div class="sub">${NATION_ZH[def.nation] ?? ""} · ${CAT_ZH[def.cat] ?? def.cat} · 出动 ${fmtTime(track.spawnMs)} · ${lifeTxt}</div>
+          <div class="uc-title-top"><h3>${esc(def.name)}</h3><span class="uc-cost-pill">${track.cost || def.cost} 点</span></div>
+          <div class="sub"><i class="pdot" style="background:${pHex}"></i>${teamTag} · <span style="color:color-mix(in srgb, ${pHex}, white 48%)">${esc(pl?.name ?? "未知玩家")}</span> · ${lifeTxt}</div>
         </div>
         <button type="button" class="icon uc-close" data-act="close" aria-label="关闭">${UI_ICONS.close}</button>
       </div>
       <div class="uc-stats">
-        <div class="uc-stat"><span>基础隐蔽</span><b>${def.stealth}</b>${def.type === "Helicopter" || def.type === "Plane" ? "" : "<small>林/楼 ×2</small>"}</div>
-        <div class="uc-stat"><span>对地视野</span><b>${km(def.vision[0])}</b><small>低 ${km(def.vision[1])}</small></div>
-        <div class="uc-stat"><span>生命值</span><b>${hpVal ?? "—"}</b><small>Net #${track.netId}</small></div>
+        <div class="uc-stat"><span>隐蔽</span><b>${def.stealth}</b>${def.type === "Helicopter" || def.type === "Plane" ? "" : "<small>林楼×2</small>"}</div>
+        <div class="uc-stat"><span>视野</span><b>${km(def.vision[0])}</b><small>低 ${km(def.vision[1])}</small></div>
+        <div class="uc-stat"><span>生命</span><b>${hpVal ?? "—"}</b><small>#${track.netId}</small></div>
       </div>
       ${armHtml}
       <div class="uc-eye" id="rcEyeBox"></div>
       ${modsHtml}
       ${weaponsHtml}
-      <div class="opts">
-        <label class="chk"><input type="checkbox" data-opt="rings" ${this.inspectOpts.rings ? "checked" : ""}/>射程圈</label>
-        <label class="chk"><input type="checkbox" data-opt="viewshed" ${this.inspectOpts.viewshed ? "checked" : ""}/>真实视野（含烟幕）</label>
-      </div>
-      ${this.inspectOpts.viewshed ? `<div class="vsrow"><span>视野目标</span><select data-opt="preset">${presetOpts}</select></div>` : ""}
-      <div class="btns">
-        <button type="button" data-act="focus">定位</button>
-        <button type="button" data-act="follow" class="${this.followSelected ? "on" : ""}">${this.followSelected ? "跟随中" : "跟随视角"}</button>
-        <button type="button" data-act="filter">${this.filterPlayerId === track.clientId ? "全员" : "仅看此人"}</button>
+      <div class="uc-foot">
+        <div class="opts">
+          <label class="chk"><input type="checkbox" data-opt="rings" ${this.inspectOpts.rings ? "checked" : ""}/>射程圈</label>
+          <label class="chk"><input type="checkbox" data-opt="viewshed" ${this.inspectOpts.viewshed ? "checked" : ""}/>真实视野</label>
+        </div>
+        ${this.inspectOpts.viewshed ? `<div class="vsrow"><span>目标</span><select data-opt="preset">${presetOpts}</select></div>` : ""}
+        <div class="btns">
+          <button type="button" data-act="focus">定位</button>
+          <button type="button" data-act="follow" class="${this.followSelected ? "on" : ""}">${this.followSelected ? "跟随中" : "跟随视角"}</button>
+          <button type="button" data-act="filter">${this.filterPlayerId === track.clientId ? "全员" : "仅看此人"}</button>
+        </div>
       </div>`;
 
     this.updateSelectedCardLive();

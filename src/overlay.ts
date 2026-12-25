@@ -19,6 +19,8 @@ import type { View } from "./view";
 
 /** 3D 下线条离地高度（米），避免和地面抢深度 */
 const LIFT = 3;
+// 避开正上方单位名牌，按右上/右下/左上/左下错开，同半径双圈也互不遮挡
+const RING_LABEL_ANGLES = [-0.52, 0.52, -2.58, 2.58, -1.05, 1.05];
 const UNIT_GLYPH: Record<string, string> = { ground: "地", helicopter: "直", aircraft: "空" };
 
 /** 默认单团烟幕半径（引擎 m，界面直径 180 m） */
@@ -313,7 +315,7 @@ export class Overlay {
       rings.forEach((r, i) => {
         const col = RING_COLORS[r.kind];
         this.line("selection", circlePts(pos, r.r, 160), col, r.kind === "vision" ? 1.8 : 2.2, 0.95, r.kind === "vision" || r.kind === "air");
-        const a = -Math.PI / 2 + (i - (rings.length - 1) / 2) * 0.22;
+        const a = RING_LABEL_ANGLES[i % RING_LABEL_ANGLES.length];
         this.label("selection", pos[0] + Math.cos(a) * r.r, pos[1] + Math.sin(a) * r.r,
           `${formatDist(r.r)}<small>${escapeHtml(r.label)}</small>`, "ringlbl", col);
       });
@@ -927,7 +929,7 @@ export class Overlay {
       rings.forEach((r, i) => {
         const col = RING_COLORS[r.kind];
         this.line("selection", circlePts(c, r.r, 160), col, r.kind === "vision" ? 1.8 : 2.2, 0.95, r.kind === "vision" || r.kind === "air");
-        const a = -Math.PI / 2 + (i - (rings.length - 1) / 2) * 0.22;
+        const a = RING_LABEL_ANGLES[i % RING_LABEL_ANGLES.length];
         this.label("selection", c[0] + Math.cos(a) * r.r, c[1] + Math.sin(a) * r.r,
           `${formatDist(r.r)}<small>${escapeHtml(r.label)}</small>`, "ringlbl", col);
       });
