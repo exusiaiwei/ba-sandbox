@@ -398,6 +398,20 @@ export class Scenery {
     return this.findBuilding(x, y, 10, { includeNonEnterable: false, includeDestroyed: true });
   }
 
+  /** 斜视下点屋顶或外墙，先确定可见实例，再用与摆放相同的楼体、残骸和观察点数据。 */
+  pickBuilding(camera: THREE.Camera, ndcX: number, ndcY: number): BuildingHit | null {
+    if (!this.buildings || !this.showBuildings) return null;
+    const ray = new THREE.Raycaster();
+    ray.setFromCamera(new THREE.Vector2(ndcX, ndcY), camera);
+    const buckets = this.buildings.buckets;
+    const hit = ray.intersectObjects(buckets.map(b => b.mesh), false)[0];
+    if (hit?.instanceId === undefined) return null;
+    const bucket = buckets.find(b => b.mesh === hit.object)!;
+    const idx = bucket.bIdx[hit.instanceId];
+    return this.findBuilding(hit.point.x, hit.point.z, 3,
+      { onlyIdx: idx, includeNonEnterable: true, includeDestroyed: true });
+  }
+
   private footprintsOf(idx: number): RubbleFootprint[] {
     if (!this.buildings || idx < 0 || idx >= this.buildings.count) return [];
     const { src, types } = this.buildings;
@@ -434,7 +448,7 @@ export class Scenery {
     x: number,
     y: number,
     R: number,
-    opts?: { includeNonEnterable?: boolean; includeDestroyed?: boolean; exclude?: ReadonlySet<number> },
+    opts?: { includeNonEnterable?: boolean; includeDestroyed?: boolean; exclude?: ReadonlySet<number>; onlyIdx?: number },
   ): BuildingHit | null {
     if (!this.buildings) return null;
     const { src, types } = this.buildings;
@@ -444,7 +458,9 @@ export class Scenery {
     let best: { idx: number; x: number; y: number; top: number; dist: number; name: string } | null = null;
     let hit = -1;
 
-    for (let i = 0; i < src.length; i += 8) {
+    const first = (opts?.onlyIdx ?? 0) * 8;
+    const end = opts?.onlyIdx === undefined ? src.length : first + 8;
+    for (let i = first; i < end; i += 8) {
       const px = src[i], pz = src[i + 1];
       if (Math.abs(px - x) > 300 || Math.abs(pz - y) > 300) continue;
       const t = types[src[i + 7]];

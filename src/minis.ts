@@ -35,12 +35,14 @@ export function modelKey(u: UnitDef): string {
   return `ifv_${n}`;
 }
 
-export function altitudeOf(u: UnitDef, m: Mark, hf: HeightField | null): number {
+export function altitudeOf(u: UnitDef, m: Mark & { liveAltitude?: number }, hf: HeightField | null): number {
   if (u.type === "Helicopter") {
+    // A transient preview may supply an intermediate climb/landing height.
+    if (m.liveAltitude !== undefined) return m.liveAltitude;
     const mode = m.alt ?? "low";
     return hf?.helicopterAltitude(...m.pts[0], mode) ?? ALTITUDE.heli[mode];
   }
-  if (u.type === "Plane") return ALTITUDE.plane[m.alt ?? "high"];
+  if (u.type === "Plane") return m.liveAltitude ?? ALTITUDE.plane[m.alt ?? "high"];
   return 0;
 }
 
@@ -137,7 +139,11 @@ export class Minis {
   private drop(id: string) {
     const m = this.minis.get(id);
     if (!m) return;
-    this.group.remove(m.root);
+    // The altitude line and shadow are siblings of the model. Disposing
+    // their resources alone leaves both objects in the render traversal.
+    m.root.removeFromParent();
+    m.stem?.removeFromParent();
+    m.shadow?.removeFromParent();
     m.base?.material && (m.base.material as THREE.Material).dispose();
     m.stem?.geometry.dispose();
     (m.stem?.material as THREE.Material | undefined)?.dispose();
@@ -226,6 +232,10 @@ export class Minis {
       const yy = alt > 0 ? g + alt : top;
       mini.root.position.set(x, yy, y);
       mini.root.rotation.y = m.yaw ?? 0;
+      if (u.type==="Plane") {
+        const pose=m as Mark & { liveBank?:number; livePitch?:number };
+        mini.body.rotation.set(pose.livePitch??0,0,pose.liveBank??0);
+      }
       mini.root.scale.setScalar(s);
       if (mini.base) mini.base.visible = alt === 0;
       if (mini.stem) {

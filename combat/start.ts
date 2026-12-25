@@ -1,0 +1,348 @@
+import { localBoard } from "../src/main";
+import { orderIconSvg } from "../src/game-icons";
+import { fireControl, type Team } from "./engine/engagement.ts";
+import { boost } from "./flight";
+import { ability, modes } from "./commands.ts";
+import { bindOrders, type UI } from "./input.ts";
+import { acceptsAbility, commandTiles, payloads, returnToBase } from "./controls.ts";
+import { instruments } from "./hud.ts";
+import { refitEditor } from "./refit";
+import { reserveQueue } from "./reserve";
+import { loadoutPanel } from "./loadout";
+import { playbar } from "./playbar";
+import { combat } from "./live";
+import { createLayer, type Preview } from "./layer";
+import { scenario } from "./scenes.ts";
+import { configuredCard, sampleMap } from "./session.ts";
+import "./style.css";
+
+const board=localBoard!, view=board.view;
+const entry=document.createElement("button");
+entry.className="pill-btn";
+entry.innerHTML=orderIconSvg("attack",16)+"<span>战斗模拟</span>";
+if (import.meta.env.MODE==="combat-preview") entry.append(" · 预览");
+entry.title="在本地推演当前部署";
+const message=document.createElement("div");
+message.id="battle-message";
+message.setAttribute("role","status");
+document.body.append(message);
+let timer=0;
+function notify(text:string) {
+  clearTimeout(timer);
+  message.textContent=text;
+  timer=window.setTimeout(()=>message.replaceChildren(),3400);
+}
+let draw:(()=>void)|undefined;
+view.onFrame(()=>draw?.());
+
+async function enter(name?:string) {
+  if(entry.disabled) return;
+  entry.disabled=true;
+  const controller=new AbortController(), {signal}=controller;
+  const capture={capture:true,signal};
+  let preview:Preview|undefined, layer:ReturnType<typeof createLayer>|undefined;
+  const owned=!combat.current;
+  function exit() { leave(false); }
+  function leave(detached:boolean) {
+    if(signal.aborted) return;
+    controller.abort();
+    draw=undefined;
+    if(!detached) {
+      if(owned) combat.close(); else combat.pause();
+    }
+    layer?.close();
+    message.replaceChildren();
+    document.body.classList.remove("combat-open");
+    preview?.close();
+    entry.disabled=false;
+  }
+  function block(e:Event) { e.preventDefault(); e.stopImmediatePropagation(); }
+  try {
+    const host=preview=board.beginPreview(exit);
+    document.body.classList.add("combat-open");
+    const toolbar=playbar(signal,exit);
+    message.replaceChildren();
+    for (const event of ["drop","dragover","dragenter"]) window.addEventListener(event,block,capture);
+    const demo=name ? scenario(name,host) : undefined;
+    function loading(e:KeyboardEvent) {
+      block(e);
+      if(e.code==="Escape") exit();
+    }
+    window.addEventListener("keydown",loading,capture);
+    const world=await combat.open({freeAir:name==="airshow"}, {scenario:demo?.prepare,report:notify});
+    if(signal.aborted) return;
+    window.removeEventListener("keydown",loading,true);
+    const {session:s}=world;
+    const models=layer=createLayer(view,host,s);
+    const selected=demo?.seed(world)??s.field.filter(u=>u.id===host.selectedId);
+    const ui:UI={units:selected,mission:{ammo:"he",duration:"short",pattern:"point"}};
+    const input=bindOrders({selection:ui,view,board:host,models,world,update,notify,signal});
+    const render=instruments(s,ui,signal,dispatch,input.choose,update);
+    const side=document.createElement("div");
+    side.id="reserve-team";
+    side.innerHTML='<button data-team="A">蓝方</button><button data-team="B">红方</button>';
+    const free=document.createElement("button");
+    free.textContent="自由空战";
+    free.title="固定翼免费出动，无排队和数量限制，燃油和武器弹药无限";
+    free.className="free-air";
+    free.onclick=()=>{
+      s.sim.freeAir=!s.sim.freeAir;
+      if (s.sim.freeAir) for (const u of s.field) if (u.flight) {
+        u.flight.fuel=1;
+        u.ammo=u.card.guns.map(g=>g.quantity);
+      }
+      queue.render();
+      update();
+    };
+    side.append(free);
+    const reserveActions=document.createElement("div");
+    reserveActions.id="reserve-actions";
+    reserveActions.innerHTML=`<span></span><button data-order="refill" title="在己方入口停稳后装满补给">${orderIconSvg("resupply",13)} 装满</button>
+      <button data-order="retreat" title="${returnToBase.help}">${orderIconSvg(returnToBase.icon,13)} ${returnToBase.label}</button>`;
+    const budget=reserveActions.querySelector("span")!;
+    const retreat=reserveActions.querySelector<HTMLButtonElement>('[data-order="retreat"]')!;
+    const refill=reserveActions.querySelector<HTMLButtonElement>('[data-order="refill"]')!;
+    document.getElementById("unitSearch")!.before(side,reserveActions);
+    signal.addEventListener("abort",()=>reserveActions.remove());
+    signal.addEventListener("abort",()=>side.remove());
+    let library=false, team:Team="A";
+    const editor=refitEditor(world,signal);
+    const cargo=loadoutPanel(world,signal,editor,(order,existing)=>{
+      try {
+        s.outfit(existing,order.passengers??[],order.freight);
+        picker(false);
+        update();
+      } catch(error) { notify((error as Error).message); }
+    },()=>{ picker(false); update(); });
+    const queue=reserveQueue(world,ui,signal,editor,()=>picker(false),update,notify);
+    const bar=toolbar.bind(world,view,ui,()=>{
+      picker(false);
+      input.reset();
+      message.replaceChildren();
+    },dispatch,notify);
+    function picker(open:boolean,sideTeam:Team=team) {
+      if (!library && !open) return;
+      cargo.close();
+      queue.clear();
+      library=open; team=sideTeam;
+      for(const b of side.querySelectorAll("button")) b.setAttribute("aria-pressed",String(b.dataset.team===team));
+      host.library(!open?null:{
+        allowed:id=>world.cards.has(id), enemy:team==="B",
+        choose(id) {
+          const card=id && world.cards.get(id);
+          if (!card) { picker(false); update(); return; }
+          queue.add(card);
+        },
+      });
+      if(open) queue.open(team);
+    }
+    side.onclick=e=>{
+      const key=(e.target as Element).closest("button")?.dataset.team;
+      if((key==="A"||key==="B") && key!==team) { picker(true,key); update(); }
+    };
+    refill.onclick=()=>{
+      const kg=ui.units.reduce((n,u)=>n+s.reinforcements.refill(u),0);
+      notify(kg>0?"已装载 "+Math.floor(kg)+" kg 补给":"请在己方入口停稳，检查剩余载重和点数");
+      update();
+    };
+    retreat.onclick=e=>{
+      picker(false);
+      dispatch("KeyB",e.shiftKey);
+    };
+    let lastSim=s.sim;
+    let lastEvent:typeof s.sim.events[number]|undefined;
+    function update() {
+      if(signal.aborted)return;
+      if(s.sim.finished)return exit();
+      if(lastSim!==s.sim) {
+        lastSim=s.sim;
+        picker(false);
+        input.reset();
+        ui.units=ui.units.map(u=>s.sim.units.find(v=>v.id===u.id)!).filter(Boolean);
+        lastEvent=s.sim.events.at(-1);
+      }
+      const {sim}=s;
+      if(ui.units.length) {
+        const ids=new Set(ui.units.map(u=>u.carrierId??u.id));
+        ui.units=s.field.filter(u=>ids.has(u.id));
+        if(!ui.units.length && ui.mode!=="reinforce") input.disarm();
+      }
+      input.track();
+      models.sync();
+      input.camera();
+      bar.render(library);
+      if (library) {
+        free.setAttribute("aria-pressed",String(s.sim.freeAir));
+        const selected=ui.units.length>0 && ui.units[0].team===team;
+        const {funds}=s.reinforcements.status(team);
+        budget.textContent=Number.isFinite(funds)?Math.floor(funds)+" 点":selected?"场上已选 "+ui.units.length+" 个单位":"";
+        retreat.hidden=!selected;
+        refill.hidden=!selected || !ui.units.some(u=>u.card.freightCapacity);
+        reserveActions.hidden=!selected && !budget.textContent;
+      }
+      render(library);
+      const recent=sim.events.at(-1);
+      if(recent && lastEvent!==recent) {
+        const index=lastEvent?sim.events.lastIndexOf(lastEvent):-1;
+        lastEvent=recent;
+        for(const e of sim.events.slice(index+1)) {
+          if(!ui.units.some(u=>u.id===e.who||u.id===e.designator||u.id===e.to)) continue;
+          if(e.kind==="laser") notify(e.ammo+" 捕获激光点");
+          if(e.kind==="intercept") notify("主动防护拦截 · "+e.ammo);
+          if(e.kind==="lostLock") notify(e.ammo+" 失锁");
+          if(e.kind==="reacquire") notify(e.ammo+" 重新锁定");
+        }
+      }
+    }
+    async function action(key:string,shift:boolean) {
+      if(key==="exit") return exit();
+      if(key==="Escape" && cargo.active) return cargo.back();
+      if(key==="Escape" && library && queue.back()) return;
+      if(key==="refit") {
+        const unit=ui.units[0];
+        if(!unit || !s.canRefit(unit))return;
+        input.disarm();
+        editor.open([unit.card],unit.team,([card])=>{
+          s.refit(unit,card);
+          update();
+        });
+        return;
+      }
+      if(key==="outfit") {
+        const unit=ui.units[0];
+        if(!unit || !s.canOutfit(unit)) return;
+        input.reset();
+        picker(true,unit.team);
+        cargo.open(unit);
+        return;
+      }
+      if(key==="KeyL" && shift) key="load";
+      if(bar.owns(key)) {
+        if(cargo.active && ["Space","step","ArrowRight"].includes(key)) return notify("请先确认配载或返回单位库");
+        return bar.action(key,shift);
+      }
+      if(key==="Escape" && library) { picker(false); return; }
+      if(key==="KeyN") {
+        input.reset();
+        picker(!library,ui.units[0]?.team??team);
+        return;
+      }
+      if(key==="Escape"){
+        if(!ui.mode) ui.units=[];
+        input.reset();
+      } else {
+        if (library) return;
+        const {units}=ui;
+        const tile=commandTiles(s,ui).find(t=>"Key"+t.key===key);
+        if(!tile || tile.disabled)return;
+        if(key==="KeyI") { input.sight("toggle"); return; }
+        if(key==="KeyU") {
+          if(ui.mode!=="unload") input.disarm();
+          const result=await world.unload.press(units,shift);
+          ui.mode=result===undefined?"unload":undefined;
+          if(result===0) notify("没有可卸载的乘员或物资");
+          return;
+        }
+        const previous=ui.mode;
+        input.disarm();
+        if(key==="KeyB"){
+          const results=await Promise.all(units.map(u=>s.reinforcements.retreat(u,undefined,shift)));
+          const failed=results.filter(ok=>!ok).length;
+          if (!signal.aborted && failed) notify(`${failed} 个单位无法返回基地，请检查己方入口和路线`);
+        } else if(key==="KeyE"){
+          for(const u of units) { s.stop(u); if(u.designation)world.designate(u,null); }
+        } else if(key==="KeyH"){
+          const hold=!units.every(u=>u.returnFire);
+          for(const u of units) u.returnFire=hold;
+        } else if(key==="KeyK"){
+          const off=!units.every(u=>u.weaponsOff);
+          for(const u of units) fireControl(u,off);
+        } else if(key==="KeyZ"||key==="KeyX"||key==="KeyV"){
+          const users=units.filter(u=>acceptsAbility(u,tile.icon));
+          if (tile.icon==="afterburner") {
+            const on=!users.every(u=>u.flight?.boost);
+            for(const u of users) boost(u,on);
+            return;
+          }
+          const radar=key==="KeyZ" && users.some(u=>u.card.radar);
+          const turnOn=!users.every(u=>u.radar);
+          const used=users.map(u=>radar ? world.radar(u,turnOn) : ability(u,key,s.sim.time,s.houses)).some(Boolean);
+          if(!used) notify("能力暂不可用");
+        } else if(tile.icon==="laser"){
+          if(units.some(u=>u.designation)) for(const u of units)world.designate(u,null);
+          else if(previous!=="laser") ui.mode="laser";
+        } else if(tile.icon==="load"){
+          if(previous!=="load")ui.mode="load";
+        } else if(key==="KeyT"){
+          if(previous!=="mission"){
+            const ammo=payloads(units);
+            if(!ammo.includes(ui.mission.ammo)) ui.mission.ammo=ammo[0];
+            ui.mode="mission";
+          }
+        } else if(key in modes){
+          const mode=modes[key as keyof typeof modes];
+          if(previous!==mode) ui.mode=mode;
+        }
+      }
+    }
+    function dispatch(key:string,shift=false) {
+      void action(key,shift).catch(e=>{ if(!signal.aborted) notify(e.message); }).finally(update);
+    }
+    window.addEventListener("keydown",e=>{
+      if(editor.active) { e.stopImmediatePropagation(); return; }
+      const field=e.target instanceof HTMLInputElement||e.target instanceof HTMLSelectElement;
+      if(field && e.code!=="Escape") { e.stopImmediatePropagation(); return; }
+      if(e.code==="AltLeft") { block(e); input.sight("hold"); return; }
+      if(!e.ctrlKey&&!e.metaKey&&["KeyW","KeyA","KeyS","KeyD"].includes(e.code))return;
+      e.stopImmediatePropagation();
+      if(e.metaKey||e.altKey||e.repeat)return;
+      if(library && (e.code==="Tab"||/^Digit[1-9]$/.test(e.code)))return;
+      if(/^Digit[1-9]$/.test(e.code)||e.code==="Tab"){
+        e.preventDefault();
+        input.groupKey(e.code,e.ctrlKey);
+        return;
+      }
+      if(e.ctrlKey)return;
+      if(["Space","Pause","ArrowRight","BracketLeft","BracketRight"].includes(e.code))e.preventDefault();
+      dispatch(e.code==="Pause"?"Space":e.code,e.shiftKey);
+    },capture);
+    window.addEventListener("keyup",e=>{
+      if(e.code==="AltLeft"){block(e);input.sight("release");}
+      if(e.code.startsWith("Shift") && ui.mode && !ui.mission.start && ui.mode!=="unload" && ui.mode!=="reinforce") { input.disarm();update(); }
+    },capture);
+    window.addEventListener("blur",()=>input.sight("release"),capture);
+    document.addEventListener("visibilitychange",()=>{ if(document.hidden){combat.pause();update();} },{signal});
+    draw=()=>models.draw(s.sim,ui.units,ui.box,ui.arrow,ui.mode==="mission"?ui.mission:undefined);
+    signal.addEventListener("abort",combat.subscribe(update));
+    signal.addEventListener("abort",combat.onClose(()=>leave(true)));
+    if(demo)view.flyTo({...demo.camera,mode:view.mode},true);
+    if(world.skipped.length) {
+      const badMods=new Set<string>();
+      for(const m of host.marks) {
+        const base=world.cards.get(m.unitId!);
+        if(m.mods && base && world.skipped.includes(m.id) && !configuredCard(base,m.mods)) badMods.add(base.name);
+      }
+      const reason=badMods.size?" · 请检查改装选项 "+[...badMods].slice(0,3).join("、"):" · 请检查阵营、落点和楼内容量";
+      notify("已带入 "+s.field.length+" 个单位，跳过 "+world.skipped.length+" 个部署"+reason);
+    }
+    if(!s.field.length) {
+      picker(true);
+      if(!world.skipped.length && name!=="convoy") notify("当前地图没有部署 · 点单位加入队列，再点地图派出整批");
+    }
+    update();
+  } catch(error) {
+    if(signal.aborted)return;
+    exit();
+    notify((error as Error).message);
+  }
+}
+
+await board.ready;
+board.actions.prepend(entry);
+entry.onclick=()=>void enter();
+const params=new URLSearchParams(location.search);
+const scene=params.get("combat");
+if(scene==="mixed"||scene==="garrison"||scene==="assault"||scene==="top") {
+  if(view.hf?.data.info.slug===sampleMap)void enter(scene==="mixed"?params.get("trial")||scene:scene);
+  else notify("示例需要加载半岛地图");
+}

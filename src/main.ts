@@ -68,6 +68,7 @@ let loadSeq = 0;
 let loadingMap: Promise<void> = Promise.resolve();
 let loadingSlug = "";
 let readySlug = "";
+let previewActive = false;
 
 const tools = new Tools(view, overlay, store, {
   map: () => slug,
@@ -295,6 +296,7 @@ view.onFrame(() => {
 });
 
 function redrawMarks() {
+  if (previewActive) return;
   if (slug) {
     const list = store.forMap(slug);
     const rubbleIds: number[] = [];
@@ -367,7 +369,7 @@ async function loadScene(s: string, byFollow: boolean) {
     savePrefs({ map: slug });
     writeHash();
     readySlug = slug;
-    document.title = `${entry.nameZh} · 断箭战术沙盘`;
+    document.title = `${entry.nameZh} · 断箭战术沙盘` + (import.meta.env.MODE === "combat-preview" ? " · 战斗预览" : "");
   } catch (err) {
     if (seq !== loadSeq) return;
     console.error(err);
@@ -910,8 +912,70 @@ for (const layerId of ["labels", "replayLabels"]) {
   }, { passive: false });
 }
 
-start().catch((err) => {
+const ready = start();
+ready.catch((err) => {
   console.error(err);
   $("loading").hidden = false;
   $("loading").textContent = `启动失败：${(err as Error).message}`;
 });
+
+// 本机预览只借用当前地图和兵模层。原始标注、房间和撤销栈仍由编辑器持有。
+export const localBoard = (import.meta.env.DEV || import.meta.env.MODE === "combat-preview") ? {
+  store, scenery, replay,
+  ready, view, setMode,
+  actions: $("hudActions"),
+  beginPreview(onExit: () => void) {
+    if (!hf || !readySlug || readySlug !== slug) throw new Error("请等待地图加载完成");
+    if (previewActive) throw new Error("请先退出当前预览");
+    if (replay.active || store.room) throw new Error("请先退出回放或房间，再在本地沙盘试演");
+    const marks = structuredClone(store.forMap(slug));
+    const camera = view.getCam();
+    const selectedId = overlay.selectedId;
+    const previous = { marks: minis.marks, visible: minis.visible, roof: minis.effectiveRoof };
+    const models = new Map<string, Mark>();
+    setTool("pan");
+    unitUI.select(null);
+    const background = marks.filter(m => m.type !== "unit" && m.type !== "supply");
+    overlay.setMarks(background);
+    previewActive = true;
+    minis.marks = models;
+    minis.effectiveRoof = null;
+    minis.sync([]);
+    minis.setVisible(true);
+    window.addEventListener("hashchange", onExit, { capture: true });
+    return {
+      map: slug, hf, marks, selectedId,
+      library: unitUI.setPicker.bind(unitUI),
+      showEffects(effects: Mark[]) { overlay.setMarks([...background,...effects]); },
+      showSight: overlay.showReplayUnit.bind(overlay),
+      clearSight: () => overlay.clearSelection(),
+      garrisonAt: (p: [number, number]) => scenery.garrisonAt(...p),
+      pickBuilding(x: number, y: number) {
+        const hit = scenery.pickBuilding(view.camera, x * 2 / view.canvas.clientWidth - 1,
+          1 - y * 2 / view.canvas.clientHeight);
+        if (hit) return hit;
+        const p = view.pick(x, y);
+        return p && scenery.findBuilding(...p, 1, { includeNonEnterable: true, includeDestroyed: true });
+      },
+      topOf: (mark: Mark) => minis.topOf(mark),
+      show(units: Mark[]) {
+        models.clear();
+        for (const m of units) models.set(m.id, m);
+        minis.sync(units);
+      },
+      close() {
+        window.removeEventListener("hashchange", onExit, { capture: true });
+        unitUI.setPicker(null);
+        previewActive = false;
+        overlay.clearSelection();
+        minis.marks = previous.marks;
+        minis.effectiveRoof = previous.roof;
+        minis.setVisible(previous.visible);
+        redrawMarks();
+        tools.syncInput();
+        if (selectedId && store.marks.get(selectedId)?.map === slug) unitUI.select(selectedId);
+        if (view.mode === camera.mode) view.flyTo(camera, true);
+      },
+    };
+  },
+} : undefined;

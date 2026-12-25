@@ -20,6 +20,7 @@ export function labelKey(name: string | undefined): string {
 
 /** 检测有没有游戏标牌；有就默认用标牌 */
 export async function initIcons(): Promise<boolean> {
+  if (import.meta.env.MODE === "combat-preview") return false;
   try {
     const r = await fetch(`${base}index.json`);
     if (r.ok) labels = new Set(await r.json());

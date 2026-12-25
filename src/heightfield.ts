@@ -51,6 +51,7 @@ export interface RubbleFootprint {
 }
 
 export interface ViewshedOptions {
+  extraSmokes?: readonly SmokePuff[];
   rays?: number;
   targetH?: number;
   /** 直升机的目标高度随落点处的林区和屋顶变化，优先于固定 targetH。 */
@@ -79,6 +80,8 @@ export interface ViewshedResult {
 }
 
 export interface LosOptions {
+  /** 仅本次通视使用的临时烟幕，保留沙盘标注和回放自己的烟幕。 */
+  extraSmokes?: readonly SmokePuff[];
   clearA?: number;
   clearB?: number;
   /** 起点/终点驻楼时的精确自身建筑足迹，避免大跨度/高层建筑屋顶反向遮挡进出视线 */
@@ -273,8 +276,7 @@ export class HeightField {
     return helicopterAltitude(mode, this.cover(x, y) === FOREST, this.building(x, y));
   }
 
-  smokeAt(x: number, y: number): boolean {
-    const sm = this.smokes;
+  smokeAt(x: number, y: number, sm: readonly SmokePuff[] = this.smokes): boolean {
     for (let i = 0; i < sm.length; i++) {
       const s = sm[i];
       const dx = x - s.x, dy = y - s.y;
@@ -374,7 +376,7 @@ export class HeightField {
     const igPad = Math.max(px * 1.5, 4.5);
     let igMinX = 0, igMaxX = -1, igMinY = 0, igMaxY = -1;
     if (ignoreFp) [igMinX, igMaxX, igMinY, igMaxY] = footprintsBounds(ignoreFp, igPad);
-    const hasSmokes = this.smokes.length > 0;
+    const hasSmokes = this.smokes.length > 0 || !!opts.extraSmokes?.length;
     const H = this.data.height;
     const B = this.activeBuilding;
     const LC = this.data.landcover;
@@ -412,7 +414,7 @@ export class HeightField {
             + (H[gi + w] * (1 - ax) + H[gi + w + 1] * ax) * ay;
 
           // 近环本身可能免衰减，仍需为更远的目标保留从起点到当前环的全部林段和烟段。
-          if (hasSmokes && this.smokeAt(x, y)) {
+          if (hasSmokes && (this.smokeAt(x, y) || (opts.extraSmokes && this.smokeAt(x, y, opts.extraSmokes)))) {
             const cs = (g + SMOKE_HEIGHT - z0) / d;
             smokeSlopes[nSmoke++] = cs;
             if (cs < minTopSlope) minTopSlope = cs;
@@ -514,7 +516,7 @@ export class HeightField {
     if (ignoreA) [aMinX, aMaxX, aMinY, aMaxY] = footprintsBounds(ignoreA, igPad);
     if (ignoreB) [bMinX, bMaxX, bMinY, bMaxY] = footprintsBounds(ignoreB, igPad);
     const ignoreForest = opts.ignoreForest ?? false;
-    const hasSmokes = this.smokes.length > 0;
+    const hasSmokes = this.smokes.length > 0 || !!opts.extraSmokes?.length;
 
     // 地形和建筑按相同的水平分段双向采样，保留原有的边缘容差和地图遮挡位置。
     const n = Math.max(2, Math.ceil(dist));
@@ -554,7 +556,8 @@ export class HeightField {
           }
         }
       }
-      if (hasSmokes && this.smokeAt(x, y) && g + SMOKE_HEIGHT > ray) {
+      if (hasSmokes && g + SMOKE_HEIGHT > ray &&
+          (this.smokeAt(x, y) || (opts.extraSmokes && this.smokeAt(x, y, opts.extraSmokes)))) {
         smokeMeters += ds;
         if (firstSmokeAt === null && smokeMeters > 0.5) firstSmokeAt = s;
       }

@@ -6,3 +6,6 @@ dist/
 assets_src/
 public/game/
 release/
+
+/dist-combat-preview/
+/.combat-local/

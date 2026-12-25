@@ -1,0 +1,164 @@
+// Local combat session. No scene, inputs or DOM ownership.
+// const board = await sb.combat.open({ economy: { A: {}, B: {} } })
+// sb.combat.subscribe(w => draw(w.marks(), w.session))
+// await board.interact(squad, carrier)
+// await board.fireMission(gun, target.pos, { ammo: "guided", duration: "short" })
+// board.designate(observer, target)        // may also be issued after launch
+// await board.fireMission(gun, a, { ammo: "smoke", duration: "normal", mode: "creeping", end: b }, true)
+// await board.unloadAt(carrier, [x, y])     // "here" for an immediate unload
+// await board.reinforceAt("A", [x, y], { card: board.cards.get(235) })
+// await sb.combat.play()
+// const save = await sb.combat.checkpoint()
+// await sb.combat.step(10)
+// save.restore()
+// A clock is shared by all callers on this board, including when it is empty.
+// Reacquire unit references by id after restore/reset. Close before changing
+// the rules. Omitting economy lets the editor add reinforcements freely.
+import { localBoard } from "../src/main";
+import type { Mark } from "../src/store";
+import { readCatalog } from "./catalog.ts";
+import type { Card } from "./engine/engagement.ts";
+import { navigation } from "./navigation";
+import { createSandbox } from "./sandbox";
+import { Playback, speeds, type Rate } from "./time.ts";
+import type { Rules } from "./reinforcements";
+
+
+export type Sandbox = ReturnType<typeof createSandbox>;
+type Options = {
+  scenario?: (cards: Map<number,Card>, nav: ReturnType<typeof navigation>) => Promise<Mark[]>;
+  report?: (msg: string) => void;
+};
+const host = localBoard!;
+const board = host;
+
+function localClock() {
+  let world: Sandbox | undefined;
+  let opening: Promise<Sandbox> | undefined;
+  let cleanup: (() => void) | undefined;
+  let valid: (() => boolean) | undefined;
+  let generation = 0;
+  let frame = 0;
+  const clock = new Playback();
+  const listeners = new Set<(state: Sandbox) => void>();
+  const onClose = new Set<() => void>();
+  function notify() {
+    if (world) for (const listener of listeners) listener(world);
+  }
+  function pause() {
+    cancelAnimationFrame(frame);
+    const dt = clock.stop(performance.now());
+    if (world?.session.running && dt) world.session.tick(dt);
+    world?.session.pause();
+  }
+  function close() {
+    generation++;
+    pause();
+    clock.speed = 1;
+    world?.session.close();
+    cleanup?.();
+    cleanup = valid = world = opening = undefined;
+    listeners.clear();
+    const closing = [...onClose];
+    onClose.clear();
+    for (const listener of closing) listener();
+  }
+  function refresh() {
+    if (valid && !valid()) return close();
+    if (world) { world.sync(); notify(); }
+  }
+  board.store.onChange(refresh);
+  board.store.onDocChange(refresh);
+  window.addEventListener("hashchange", refresh);
+  async function connect(token: number, rules: Rules, options: Options) {
+    await host.ready;
+    const hf = host.view.hf, doc = board.store.doc;
+    const local = () => generation === token && host.view.hf === hf && board.store.doc === doc &&
+      !board.store.room && !board.replay.active;
+    if (!hf || !local()) throw new Error("请在本地地图中启用推演");
+    const response = await fetch(new URL("./data/cards.json", import.meta.url));
+    if (!response.ok) throw new Error("无法读取战斗数据");
+    const catalogue = readCatalog(await response.json());
+    if (!local()) throw new Error("地图或方案已切换");
+    const { slug, spawns } = hf.data.info;
+    const nav = navigation(hf, slug);
+    try {
+      const scenario = await options.scenario?.(catalogue, nav);
+      if (!local()) throw new Error("地图或方案已切换");
+      world = createSandbox({ map: slug, spawns, hf, grid: nav.grid, route: nav.route, costs: nav.costs,
+        cards: catalogue, marks: () => scenario ?? board.store.forMap(slug),
+        garrisonAt: p => board.scenery.garrisonAt(...p), report: options.report ?? (text => console.warn(text)),
+      }, rules);
+      cleanup = nav.close;
+      valid = local;
+      return world;
+    } catch (e) { nav.close(); throw e; }
+  }
+  function open(rules: Rules = {}, options: Options = {}) {
+    if (valid && !valid()) close();
+    if (world) return Promise.resolve(world);
+    if (!opening) {
+      const token = generation;
+      opening = connect(token, rules, options).finally(() => { if (token === generation) opening = undefined; });
+    }
+    return opening;
+  }
+  function setSpeed(speed: Rate) {
+    if (!speeds.includes(speed)) throw new Error("倍速无效");
+    if (world?.session.running) world.session.tick(clock.elapsed(performance.now()));
+    clock.speed = speed;
+    notify();
+  }
+  return {
+    open, close, pause, setSpeed,
+    get speed() { return clock.speed; },
+    cycleSpeed() { setSpeed(clock.speed === 1 ? 2 : clock.speed === 2 ? 4 : 1); },
+    get current() { if (valid && !valid()) close(); return world; },
+    onClose(listener: () => void) {
+      onClose.add(listener);
+      return () => onClose.delete(listener);
+    },
+    subscribe(listener: (state: Sandbox) => void) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    async play() {
+      const s = await open();
+      if (s !== world) return;
+      cancelAnimationFrame(frame);
+      if (!s.session.running) clock.start(performance.now());
+      s.session.play();
+      function tick() {
+        if (s !== world || !s.session.running) return;
+        if (!valid?.()) return close();
+        s.session.tick(clock.elapsed(performance.now()));
+        frame = requestAnimationFrame(tick);
+        notify();
+      }
+      frame = requestAnimationFrame(tick);
+    },
+    async step(seconds = 1) {
+      const s = await open();
+      if (s !== world) return;
+      pause();
+      await s.session.advanceAsync(seconds);
+      notify();
+    },
+    async checkpoint() {
+      const s = await open();
+      pause();
+      await s.settled();
+      if (s !== world) throw new Error("地图或方案已切换");
+      const saved = s.checkpoint();
+      return { time: saved.time, restore() {
+        if (s !== world || !valid?.()) throw new Error("地图或方案已切换");
+        pause();
+        saved.restore();
+        notify();
+      } };
+    },
+  };
+}
+
+export const combat = localClock();
+if (import.meta.env.DEV) Object.assign((window as unknown as {sb:object}).sb, {combat});

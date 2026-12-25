@@ -6,6 +6,10 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "combat": "node combat/serve.mjs",
+    "test:combat": "tsc -p combat && node --experimental-transform-types --test combat/*.test.mjs",
+    "build:preview": "tsc -p combat && vite build --config combat/preview.config.mjs --mode combat-preview",
+    "preview:combat": "vite preview --config combat/preview.config.mjs --mode combat-preview --host 127.0.0.1",
     "build": "tsc --noEmit && vite build",
     "test": "node --experimental-strip-types --test tests/*.test.mjs",
     "preview": "vite preview",

@@ -3,7 +3,8 @@ import { formatDist, VIEWSHED_PRESETS, type Overlay, type ViewshedPreset } from 
 import { COLORS, type Mark, type MarkColor, type Store } from "./store";
 import type { Tools } from "./tools";
 import { unitIcon } from "./icons";
-import { CAT_ORDER, CAT_ZH, eyeHeight, hasCustomMods, loadUnits, NATION_ZH, observer, resolveUnit, SPECS, specName, unitDef, unitGameVersion, type UnitDef } from "./units";
+import { CAT_ORDER, CAT_ZH, eyeHeight, loadUnits, NATION_ZH, observer, resolveUnit, SPECS, specName, unitDef, unitGameVersion, type UnitDef } from "./units";
+import { bindModFields, modFields } from "./mod-editor";
 import { altitudeOf } from "./minis";
 import type { BuildingHit } from "./scenery";
 import { UI_ICONS } from "./ui-icons";
@@ -19,6 +20,17 @@ function esc(s: string) {
 export class UnitUI {
   private units: UnitDef[] = [];
   private pending: number | null = null;
+  private picker: { allowed: (id: number) => boolean; choose: (id: number | null) => void; enemy: boolean } | null = null;
+
+  /** Reuse the catalogue and its filters without entering placement mode. */
+  setPicker(picker: typeof this.picker) {
+    if (!picker && !this.picker) return;
+    this.picker = picker;
+    this.setPanel(!!picker);
+    this.renderList();
+    if (picker) $("unitHint").textContent = "点单位加入队列，再点地图派出整批";
+    else this.updateHint();
+  }
   private continuous = false;
   private opts: { rings: boolean; viewshed: boolean; preset: ViewshedPreset } = { rings: true, viewshed: true, preset: "dual" };
   private drag: { id: string; moved: boolean } | null = null;
@@ -53,6 +65,7 @@ export class UnitUI {
       this.updateHint();
     });
     $("unitClose").addEventListener("click", () => {
+      if (this.picker) return this.picker.choose(null);
       this.clearPending();
       this.onExit?.();
     });
@@ -61,6 +74,7 @@ export class UnitUI {
       const el = (e.target as HTMLElement).closest<HTMLElement>(".uitem");
       if (!el) return;
       const id = Number(el.dataset.id);
+      if (this.picker) return this.picker.choose(id);
       this.setPending(this.pending === id ? null : id);
     });
 
@@ -220,11 +234,11 @@ export class UnitUI {
     const q = $<HTMLInputElement>("unitSearch").value.trim().toLowerCase();
     const nation = $<HTMLSelectElement>("unitNation").value, cat = $<HTMLSelectElement>("unitCat").value;
     const spec = Number($<HTMLSelectElement>("unitSpec").value) || 0;
-    const rows = this.units.filter((u) => !u.hidden && (!nation || u.nation === nation) && (!cat || u.cat === cat) && (!spec || u.specs.includes(spec))
+    const rows = this.units.filter((u) => !u.hidden && (!this.picker || this.picker.allowed(u.id)) && (!nation || u.nation === nation) && (!cat || u.cat === cat) && (!spec || u.specs.includes(spec))
       && (!q || u.name.toLowerCase().includes(q) || (u.baseName?.toLowerCase().includes(q) ?? false)));
     $("unitList").innerHTML = rows
       .map((u) => `<div class="uitem${u.id === this.pending ? " on" : ""}" data-id="${u.id}">
-        <span class="g">${unitIcon(u, "own", 18)}</span>
+        <span class="g">${unitIcon(u, this.picker?.enemy ? "enemy" : "own", 18)}</span>
         <span>${esc(u.name)}<small>${NATION_ZH[u.nation] ?? ""} · ${CAT_ZH[u.cat] ?? u.cat} · ${u.specs.map(specName).join(" / ")}</small></span>
         <span class="c">${u.cost}</span></div>`)
       .join("");
@@ -245,7 +259,6 @@ export class UnitUI {
     const prevScroll = this.lastCardId === id ? card.scrollTop : 0;
     this.lastCardId = id;
     const u = resolveUnit(base, m.mods);
-    const modded = hasCustomMods(base, m.mods);
     const km = (v: number) => (v > 0 ? formatDist(v) : "—");
     const weapons = u.weapons
       .map((w) => {
@@ -295,22 +308,7 @@ export class UnitUI {
     const armHtml = u.arm || u.ab?.length
       ? `<div class="uc-armor">${u.arm ? `<span class="arm-v"><span>HP <b>${u.arm[0]}</b></span>${u.arm[1] || u.arm[2] ? `<span class="arm-face">${statIconSvg("kineticArmor", 10)}<b>${u.arm[1]}</b>/${statIconSvg("heatArmor", 10)}<b>${u.arm[2]}</b></span>` : ""}</span>` : ""}${u.ab?.length ? `<span class="uc-abs">${u.ab.map((t) => `<i class="uc-ab">${esc(t)}</i>`).join("")}</span>` : ""}</div>`
       : "";
-    const modsHtml = base.mods?.length
-      ? `<div class="uc-mods">
-          <div class="uc-mod-head">
-            <span>改装配置</span>
-            ${modded ? `<button type="button" class="uc-mod-reset" data-act="resetMods">重置</button>` : ""}
-          </div>
-          ${base.mods.map((mod) => {
-            const curOpt = m.mods?.[mod.id] ?? mod.def;
-            const changed = curOpt !== mod.def;
-            const optsHtml = mod.opts
-              .map((o) => `<option value="${o.id}"${o.id === curOpt ? " selected" : ""}>${esc(o.n)}${o.c > 0 ? ` (+${o.c})` : ""}</option>`)
-              .join("");
-            return `<label class="uc-mod-row"><span>${esc(mod.slot)}</span><select data-mod="${mod.id}" class="${changed ? "changed" : ""}">${optsHtml}</select></label>`;
-          }).join("")}
-        </div>`
-      : "";
+    const modsHtml = modFields(base, m.mods);
 
     const eyeNoteClean = eyeNote.replace(/^（|）$/g, "");
     const visionNote = `${presetInfo.desc}。两点相距 90 m 以内免穿林衰减，更远时沿整条视线累计林厚，超过 42 m 后衰减递增。${inB ? "驻楼观察高度取自建筑数据，楼塌后随之降低。" : ""}`;
@@ -347,20 +345,7 @@ export class UnitUI {
         <div class="btns">${colors}<span class="grow"></span><button type="button" data-act="dup" title="复制（Ctrl+D）">${UI_ICONS.copy}复制</button><button type="button" data-act="del" class="danger" title="删除（Delete）">${UI_ICONS.trash}删除</button></div>
       </div>`;
     card.querySelector<HTMLButtonElement>('[data-act="close"]')?.addEventListener("click", () => this.select(null));
-    card.querySelector<HTMLButtonElement>('[data-act="resetMods"]')?.addEventListener("click", () => {
-      this.store.update(id!, { mods: undefined });
-    });
-    card.querySelectorAll<HTMLSelectElement>("select[data-mod]").forEach((sel) => {
-      sel.addEventListener("change", () => {
-        const modId = Number(sel.dataset.mod);
-        const optId = Number(sel.value);
-        const modDef = base.mods?.find((x) => x.id === modId);
-        const next: Record<number, number> = { ...(m.mods ?? {}) };
-        if (modDef && optId === modDef.def) delete next[modId];
-        else next[modId] = optId;
-        this.store.update(id!, { mods: Object.keys(next).length ? next : undefined });
-      });
-    });
+    bindModFields(card, base, m.mods, mods => this.store.update(id!, { mods }));
     card.querySelectorAll<HTMLInputElement>("input[data-opt]").forEach((el) =>
       el.addEventListener("change", () => {
         if (el.dataset.opt === "garrison") return this.store.update(id!, { garrison: el.checked });

@@ -308,6 +308,7 @@ export class Overlay {
       preset: ViewshedPreset;
       fast?: boolean;
       ignoreFootprints?: readonly RubbleFootprint[];
+      extraSmokes?: readonly SmokePuff[];
     },
   ) {
     this.selected = null;
@@ -316,6 +317,7 @@ export class Overlay {
     if (!hf) return this.view.requestRender();
     if (opts.viewshed) {
       const vs = this.viewshedParams(u, opts.preset, inBuilding, opts.fast ?? false, opts.ignoreFootprints);
+      vs.opts.extraSmokes = opts.extraSmokes;
       if (vs.optics > 0) this.viewshedMesh(pos, eye, vs.optics, vs.opts, colorHex);
     }
     if (opts.rings) {
