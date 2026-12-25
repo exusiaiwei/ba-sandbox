@@ -1,0 +1,435 @@
+/* 珐琅微缩兵棋状态标牌（回放模式实时战损、压力脉动、黄铜选中扣与驻楼叠牌） */
+@keyframes plate-stress-breathe {
+  0%, 100% { opacity: 0.14; transform: scale(0.95); }
+  50% { opacity: 0.44; transform: scale(1.04); }
+}
+@keyframes plate-stress-panic {
+  0%, 100% { opacity: 0.16; transform: scale(0.95); }
+  45% { opacity: 0.62; transform: scale(1.06); }
+}
+@keyframes plate-enamel-rim-mid {
+  0%, 100% { filter: drop-shadow(0 0.9px 0 #070a09) drop-shadow(0 1.8px 2.2px rgba(4, 7, 6, 0.78)); }
+  50% { filter: drop-shadow(0 0.9px 0 #070a09) drop-shadow(0 0 2.8px rgba(255, 173, 46, 0.78)) drop-shadow(0 1.8px 2.2px rgba(4, 7, 6, 0.78)); }
+}
+@keyframes plate-enamel-rim-panic {
+  0%, 100% { filter: drop-shadow(0 0.9px 0 #070a09) drop-shadow(0 1.8px 2.2px rgba(4, 7, 6, 0.78)); }
+  45% { filter: drop-shadow(0 0.9px 0 #140505) drop-shadow(0 0 3.2px rgba(255, 42, 31, 0.92)) drop-shadow(0 2px 2.8px rgba(4, 7, 6, 0.82)); }
+}
+
+.rlbl {
+  --paper: #fdf9ef;
+  position: absolute;
+  left: 0;
+  top: 0;
+  padding-top: 6px;
+  pointer-events: auto;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  user-select: none;
+  translate: -50% -100%;
+  will-change: transform;
+  transition: opacity 130ms ease;
+}
+
+/* 剪影核心层（z-index: 2，始终位于压力底晕之上） */
+.rlbl .ms {
+  position: relative;
+  z-index: 2;
+  line-height: 0;
+  display: inline-grid;
+  place-items: center;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.72));
+  transition: transform 140ms cubic-bezier(0.2, 0.9, 0.3, 1), filter 140ms ease;
+}
+
+/* 珐琅小徽针剪影工艺：深烤漆底釉 + 顶光金属拉丝线稿 */
+.rlbl .gl::before {
+  background: linear-gradient(
+    158deg,
+    color-mix(in srgb, var(--ink) 32%, #242b2d) 0%,
+    color-mix(in srgb, var(--ink) 18%, #0d1315) 56%,
+    rgba(6, 9, 10, 0.94) 100%
+  );
+}
+.rlbl .gl::after {
+  background: linear-gradient(
+    172deg,
+    color-mix(in srgb, var(--ink) 66%, #fff8e4) 0%,
+    color-mix(in srgb, var(--ink) 92%, #fff4d8) 46%,
+    color-mix(in srgb, var(--ink) 88%, #000) 100%
+  );
+}
+.rlbl .ms:has(.gl) {
+  filter: drop-shadow(0 0.9px 0 #070a09) drop-shadow(0 1.8px 2.2px rgba(4, 7, 6, 0.78));
+}
+
+/* 选中与开火反馈 */
+.rlbl.sel {
+  z-index: 6;
+}
+.rlbl.sel .ms {
+  transform: translateY(-1.5px);
+}
+.rlbl.sel .ms:has(.gl) {
+  filter: drop-shadow(0 1px 0 #070a09) drop-shadow(0 3.5px 4px rgba(4, 7, 6, 0.86));
+}
+.rlbl.fire:not(.critical-stress) .ms:has(.gl) {
+  filter: drop-shadow(0 0.9px 0 #070a09) drop-shadow(0 0 2.5px rgba(253, 224, 71, 0.72)) drop-shadow(0 1.8px 2.2px rgba(4, 7, 6, 0.78));
+}
+.rlbl.fire:not(.critical-stress) .ms:not(:has(.gl)) {
+  filter: drop-shadow(0 0 3px #fde047) drop-shadow(0 0 6px rgba(250, 204, 21, 0.75));
+}
+
+/* 压力底晕：严格处于 .ms 背后（z-index: 0），收敛不遮糊剪影 */
+.rlbl .mh-stress-back {
+  position: absolute;
+  top: 4px;
+  left: 50%;
+  translate: -50% 0;
+  width: 52px;
+  height: 28px;
+  border-radius: 50%;
+  opacity: 0;
+  pointer-events: none;
+  z-index: 0;
+  background: radial-gradient(ellipse at 50% 56%, var(--pressure) 0%, color-mix(in srgb, var(--pressure) 40%, transparent) 44%, transparent 72%);
+  filter: blur(2.8px);
+}
+.rlbl.pressured:not(.critical-stress):not(.unspotted) .mh-stress-back {
+  animation: plate-stress-breathe 1.6s ease-in-out infinite;
+}
+.rlbl.pressured:not(.critical-stress):not(.unspotted) .ms:has(.gl) {
+  animation: plate-enamel-rim-mid 1.6s ease-in-out infinite;
+}
+.rlbl.critical-stress:not(.unspotted) .mh-stress-back {
+  animation: plate-stress-panic 0.68s ease-in-out infinite;
+}
+.rlbl.critical-stress:not(.unspotted) .ms:has(.gl) {
+  animation: plate-enamel-rim-panic 0.68s ease-in-out infinite;
+}
+
+/* 悬浮前景状态层（对齐回放 43×23 兵牌） */
+.rlbl .mini-hud {
+  position: absolute;
+  top: 6px;
+  left: 50%;
+  translate: -50% 0;
+  width: 44px;
+  height: 23px;
+  pointer-events: none;
+  z-index: 3;
+}
+
+/* 珐琅黄铜切角选中扣 */
+.rlbl .mh-clasp {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 54px;
+  height: 30px;
+  translate: -50% -50%;
+  opacity: 0;
+  pointer-events: none;
+  overflow: visible;
+  transition: opacity 130ms ease, transform 140ms cubic-bezier(0.2, 0.9, 0.3, 1);
+  filter: drop-shadow(0 1px 1.6px rgba(4, 7, 6, 0.85));
+}
+.rlbl:hover .mh-clasp {
+  opacity: 0.42;
+}
+.rlbl.sel .mh-clasp {
+  opacity: 1;
+  transform: translateY(-1.5px);
+}
+
+/* 圆润微胶囊血条（受损才显现，选中时随剪影和黄铜扣同步轻抬） */
+.rlbl .mh-hp {
+  position: absolute;
+  left: 4px;
+  right: 4px;
+  top: -10px;
+  height: 4px;
+  background: rgba(11, 15, 13, 0.9);
+  border: 1px solid rgba(5, 8, 7, 0.96);
+  border-radius: 99px;
+  overflow: hidden;
+  display: none;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  transition: transform 140ms cubic-bezier(0.2, 0.9, 0.3, 1);
+}
+.rlbl.has-hp .mh-hp {
+  display: block;
+}
+.rlbl.sel .mh-hp {
+  transform: translateY(-1.5px);
+}
+.rlbl .mh-hp-fill {
+  display: block;
+  height: 100%;
+  width: var(--life, 100%);
+  border-radius: 99px;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--health) 85%, #fff) 0%, var(--health) 55%, color-mix(in srgb, var(--health) 82%, #000) 100%);
+  transition: width 160ms ease, background 160ms ease;
+}
+
+/* 无外框精雕 V 弧四部件微图标（火控 · 装填 · 观瞄 · 机动） */
+.rlbl .mc-crits {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.rlbl .mc-crit {
+  position: absolute;
+  width: 12.5px;
+  height: 12.5px;
+  translate: -50% -50%;
+  display: grid;
+  place-items: center;
+  pointer-events: auto;
+  z-index: 4;
+}
+#replayLabels.passthrough .mc-crit {
+  pointer-events: none;
+}
+.rlbl .mc-crit svg {
+  width: 12px;
+  height: 12px;
+  display: block;
+  overflow: visible;
+}
+.rlbl .mc-aim  { left:  0px; top: 30px; }
+.rlbl .mc-load { left: 14px; top: 34px; }
+.rlbl .mc-opt  { left: 30px; top: 34px; }
+.rlbl .mc-mob  { left: 44px; top: 30px; }
+
+.rlbl .mc-crit.sev-1 {
+  color: #F4D42A;
+  filter: drop-shadow(0 1px 1.1px rgba(0, 0, 0, 0.78));
+}
+.rlbl .mc-crit.sev-2 {
+  color: #FF2E24;
+  filter: drop-shadow(0 0 1.8px rgba(255, 42, 31, 0.58)) drop-shadow(0 1px 1.1px rgba(0, 0, 0, 0.85));
+}
+
+/* 单位名称：通透注记描边字 */
+.rlbl .nm {
+  position: relative;
+  z-index: 2;
+  margin-top: 4px;
+  padding: 1px 4px;
+  background: none;
+  border: 0;
+  border-radius: 0;
+  color: var(--paper);
+  font: 700 10.5px/1.15 "IBM Plex Sans", "Lato", "Noto Sans SC", system-ui, sans-serif;
+  font-variant-numeric: tabular-nums lining-nums;
+  letter-spacing: 0.015em;
+  white-space: nowrap;
+  -webkit-text-stroke: 2px rgba(10, 14, 11, 0.9);
+  paint-order: stroke fill;
+  text-shadow: 0 1px 2px #070b08, 0 0 4px #070b08d9;
+  transition: margin-top 130ms ease;
+}
+.rlbl.has-parts .nm {
+  margin-top: 17.5px;
+}
+.rlbl.sel .nm {
+  color: #fffef6;
+  text-shadow: 0 1px 2px #060807, 0 0 5px rgba(255, 228, 170, 0.48);
+}
+
+/* 远距缩略 / 筛选淡出 / 迷雾虚影 */
+.rlbl.compact .nm {
+  display: none;
+}
+.rlbl.compact:not(.sel):not(:hover) .mc-crits {
+  display: none;
+}
+.rlbl.compact:hover .nm {
+  display: block;
+}
+.rlbl.compact:hover {
+  z-index: 7;
+}
+.rlbl.dim {
+  opacity: 0.18;
+}
+.rlbl.unspotted {
+  opacity: 0.30;
+  filter: grayscale(0.75);
+}
+
+/* 驻楼步兵多队归组：被折叠在后的虚影牌与共享底托微徽（.rroof） */
+.rlbl.roof-member .nm {
+  padding-inline: 2px;
+  max-width: 88px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rlbl.roof-lead {
+  z-index: 4;
+}
+.rlbl.roof-lead.sel {
+  z-index: 6;
+}
+.rlbl.roof-stacked {
+  z-index: calc(3 - var(--stack-idx, 1));
+  opacity: calc(0.64 - var(--stack-idx, 1) * 0.16);
+  pointer-events: none;
+}
+.rlbl.roof-stacked :is(.nm, .mini-hud, .mh-stress-back) {
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* 同楼底托锚点（独立对象池元素，居于底托细线与落地针正中，展开时原地零跳动） */
+.rroof {
+  position: absolute;
+  left: 0;
+  top: 0;
+  translate: -50% -100%;
+  width: 0;
+  height: 0;
+  z-index: 5;
+  pointer-events: none;
+  will-change: transform;
+}
+.rroof.dim {
+  opacity: 0.2;
+}
+.rroof.unspotted {
+  opacity: 0.32;
+  filter: grayscale(0.75);
+}
+/* 横向象牙色底托细线（贯通人数微徽腰部） */
+.rroof::before {
+  content: "";
+  position: absolute;
+  left: calc(var(--roof-span, 76px) / -2);
+  top: -15.5px;
+  width: var(--roof-span, 76px);
+  height: 1.25px;
+  background: linear-gradient(90deg, transparent, #f8f0dc 14%, #f8f0dc 86%, transparent);
+  box-shadow: 0 1px 2px #050807ee, 0 0 1px #050807;
+  transition: left 170ms cubic-bezier(0.2, 0.9, 0.3, 1), width 170ms cubic-bezier(0.2, 0.9, 0.3, 1);
+}
+/* 紧贴微徽正下方的屋顶指向小三角 */
+.rroof::after {
+  content: "";
+  position: absolute;
+  left: -4px;
+  top: -8px;
+  border: solid transparent;
+  border-width: 4.5px 4px 0;
+  border-top-color: #f8f0dc;
+  filter: drop-shadow(0 1px 1.5px #050807ee);
+}
+.rroof.sel::before,
+.rroof.expanded::before {
+  background: linear-gradient(90deg, transparent, #ffe4aa 14%, #ffe4aa 86%, transparent);
+}
+.rroof.sel::after,
+.rroof.expanded::after {
+  border-top-color: #ffe4aa;
+}
+
+.rroof .roof-pill {
+  position: absolute;
+  left: 0;
+  top: -23px;
+  translate: -50% 0;
+  height: 15px;
+  padding: 0 5.5px;
+  border-radius: 99px;
+  border: 1px solid color-mix(in srgb, var(--c, #f0c786) 55%, #f4dcac);
+  background: linear-gradient(180deg, rgba(26, 31, 30, 0.95), rgba(12, 16, 15, 0.97));
+  color: #fff6e0;
+  font: 700 9.5px/1 "IBM Plex Sans", system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  white-space: nowrap;
+  box-shadow: 0 1px 2.5px rgba(0, 0, 0, 0.8), inset 0 1px 0 rgba(255, 248, 224, 0.14);
+  pointer-events: auto;
+  transition: transform 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+#replayLabels.passthrough .rroof .roof-pill {
+  pointer-events: none;
+}
+.rroof button.roof-pill {
+  cursor: pointer;
+}
+.rroof button.roof-pill:hover {
+  transform: scale(1.06);
+  border-color: #ffe4aa;
+}
+.rroof .roof-pill b {
+  font-weight: 700;
+}
+.rroof .roof-pill i {
+  width: 1px;
+  height: 7px;
+  background: rgba(248, 238, 212, 0.28);
+}
+.rroof .roof-pill span {
+  display: inline-flex;
+  align-items: center;
+  gap: 1.5px;
+  color: #f0d7a2;
+}
+.rroof.sel .roof-pill,
+.rroof.expanded .roof-pill {
+  border-color: #ffe4aa;
+  color: #ffe4aa;
+}
+.rroof .roof-pill.has-alert::after {
+  content: "";
+  position: absolute;
+  top: -2px;
+  right: -2px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: #FFAD2E;
+  border: 1px solid #090c0a;
+}
+
+/* 回放单位详情卡中的实时战况小行 */
+.rc-live-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.rc-live-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  color: var(--text);
+}
+.rc-live-chip.warn {
+  border-color: rgba(244, 212, 42, 0.45);
+  color: #fde68a;
+}
+.rc-live-chip.danger {
+  border-color: rgba(255, 51, 38, 0.55);
+  color: #fca5a5;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rlbl, .rlbl *, .rroof, .rroof * {
+    animation: none !important;
+  }
+  .rlbl.pressured:not(.unspotted) .mh-stress-back { opacity: 0.34; }
+  .rlbl.critical-stress:not(.unspotted) .mh-stress-back { opacity: 0.50; }
+}

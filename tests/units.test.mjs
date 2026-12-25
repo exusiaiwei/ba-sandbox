@@ -37,8 +37,10 @@ test("新版机械化步兵的回放改装能切换班组、武器、生命与�
     const changed = resolveUnit(base, optionIdsToMods(base, [opt]));
     assert.equal(base.cost, cost);
     assert.equal(base.arm[0], 30);
+    assert.equal(base.men, 6);
     assert.equal(changed.cost, 60);
     assert.equal(changed.arm[0], 35);
+    assert.equal(changed.men, 7);
     assert.equal(changed.name, child.name);
     assert.deepEqual(changed.weapons, child.weapons);
     assert.ok(changed.weapons.some(w => w.n === weapon));

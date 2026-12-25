@@ -18,11 +18,12 @@
 """
 import hashlib
 import json
+import os
 import pathlib
 import re
 
 HERE = pathlib.Path(__file__).resolve().parent.parent
-GAME = HERE.parent / "data/game"
+GAME = pathlib.Path(os.environ.get("BA_GAME_DIR") or (HERE.parent / "data/game"))
 OUT = HERE / "public/units.json"
 # 沙盘使用的兵种和角色名称。键为客户端枚举值。
 CATEGORY = {0: "Recon", 1: "Infantry", 2: "Combat", 3: "Support", 5: "Helicopters", 6: "Air"}
@@ -400,6 +401,7 @@ def main():
         base_vision = unit_sensor_vec(uid)
         base_speed = unit_speed_vec(uid)
         base_arm = unit_armor_vec(uid)
+        base_men = len(sm_by_u.get(uid, [])) if UNIT_TYPE[du["Type"]] == "Infantry" else 0
         base_stealth = du["Stealth"]
         base_cost = int(du["Cost"])
         base_hud = (du["HUDName"] or du["Name"]).strip()
@@ -429,6 +431,8 @@ def main():
             }
             if base_arm:
                 rec["arm"] = base_arm
+            if base_men > 0:
+                rec["men"] = base_men
             if ab_tags:
                 rec["ab"] = ab_tags
             out.append(rec)
@@ -517,6 +521,9 @@ def main():
                     ra = unit_armor_vec(rep_uid)
                     if ra:
                         o_entry["arm"] = ra
+                    rm = len(sm_by_u.get(rep_uid, []))
+                    if rm > 0 and rm != base_men:
+                        o_entry["men"] = rm
                     rs = unit_speed_vec(rep_uid)
                     if any(rs):
                         o_entry["spd"] = rs
@@ -564,8 +571,8 @@ def main():
                     def_opts_chosen.append(o_entry)
                 mod_opt_count += 1
 
-            # 保证同一槽位里若默认选项覆盖了 vis/spd/arm/stl，未显式覆盖的兄弟选项回落到单位基础值
-            for field, bval in (("vis", base_vision), ("spd", base_speed), ("arm", base_arm), ("stl", base_stealth)):
+            # 保证同一槽位里若默认选项覆盖了 vis/spd/arm/stl/men，未显式覆盖的兄弟选项回落到单位基础值
+            for field, bval in (("vis", base_vision), ("spd", base_speed), ("arm", base_arm), ("stl", base_stealth), ("men", base_men or None)):
                 if bval is None:
                     continue
                 if any(field in x for x in opts_out) and not all(field in x for x in opts_out):
@@ -589,6 +596,7 @@ def main():
         def_vis = list(base_vision)
         def_spd = list(base_speed)
         def_arm = list(base_arm) if base_arm else None
+        def_men = base_men
         def_stl = base_stealth
         def_ab = list(fixed_ab)
         rep_opt = next((o for o in def_opts_chosen if o.get("rep")), None)
@@ -614,6 +622,8 @@ def main():
                 def_spd = list(o["spd"])
             if "arm" in o:
                 def_arm = list(o["arm"])
+            if "men" in o:
+                def_men = int(o["men"])
             if "stl" in o:
                 def_stl = o["stl"]
             if not o.get("rep") and "ab" in o:
@@ -639,6 +649,8 @@ def main():
             rec["baseAb"] = fixed_ab
         if def_arm:
             rec["arm"] = def_arm
+        if def_men > 0:
+            rec["men"] = def_men
         if def_ab:
             rec["ab"] = def_ab
         out.append(rec)
