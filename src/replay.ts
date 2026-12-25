@@ -78,6 +78,18 @@ export interface ReplayUnitTrack {
   /** 四部件损伤关键帧（来自 0x02 0x18 JSON，按 2-bit 打包：火控 | 装填<<2 | 观瞄<<4 | 机动<<6） */
   critT?: Uint32Array;
   critV?: Uint8Array;
+  /** 步战车/装甲车随车步兵补给池容量与实时余量关键帧（来自 0xdd 属性块 key=8 float32） */
+  ifvSupplyMax?: number;
+  ifvSupplyT?: Uint32Array;
+  ifvSupplyV?: Float32Array;
+  /** 飞机/直升机热诱满载发数与实时余量关键帧（来自 0x02 0xaa ability=2） */
+  flareMax?: number;
+  flareT?: Uint32Array;
+  flareV?: Uint16Array;
+  /** 武器弹药槽总数与实时打空种数关键帧（来自开火 fn9 与 0xd1 code=181 补给回弹） */
+  ammoSlots?: number;
+  ammoT?: Uint32Array;
+  ammoV?: Uint8Array;
 }
 
 export interface ReplayMissileTrack {
@@ -180,8 +192,25 @@ export interface ReplayPlayerEcon {
 
 export type CritLevel = 0 | 1 | 2;
 export type CritParts = [CritLevel, CritLevel, CritLevel, CritLevel];
+/** 随车步兵补给档位：0 无随车补给 / 1 绿(充足) / 2 黄(快吃完 ≤30%) / 3 红(吃空) */
+export type IfvSupplyTier = 0 | 1 | 2 | 3;
+/** 热诱 / 弹药预警档位：0 充足(隐藏) / 1 黄(偏低或部分打光) / 2 红(打光) */
+export type DepletionTier = 0 | 1 | 2;
 
-export interface SampledUnit {
+export interface SampledUnitStatus {
+  hp: number;
+  hpPct: number;
+  stressPct: number;
+  crit: number;
+  ifvSupply: number;
+  ifvSupplyTier: IfvSupplyTier;
+  flares: number;
+  flareTier: DepletionTier;
+  ammoEmpty: number;
+  ammoTier: DepletionTier;
+}
+
+export interface SampledUnit extends SampledUnitStatus {
   track: ReplayUnitTrack;
   x: number;
   y: number;
@@ -190,11 +219,6 @@ export interface SampledUnit {
   inBuilding: boolean;
   inTransport: boolean;
   firing: boolean;
-  /** 实时生命值、生命百分比（0-100）、压力百分比（0-100）与打包四部件损伤 */
-  hp: number;
-  hpPct: number;
-  stressPct: number;
-  crit: number;
 }
 
 export interface SampledShot {
@@ -528,6 +552,15 @@ interface MutableUnit {
   stressV: number[];
   critT: number[];
   critV: number[];
+  ifvSupplyMax: number;
+  ifvSupplyT: number[];
+  ifvSupplyV: number[];
+  flareMax: number;
+  flareT: number[];
+  flareV: number[];
+  ammoRem: Map<number, number>;
+  ammoT: number[];
+  ammoV: number[];
 }
 
 interface MutableMissile {
@@ -690,6 +723,43 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
     u.yaws.push(yaw);
   };
 
+  const recordAmmo = (u: MutableUnit | undefined, tMs: number, ammoId: number, rem: number) => {
+    if (!u || !ammoId) return;
+    const clamped = Math.max(0, rem);
+    if (u.ammoRem.get(ammoId) === clamped) return;
+    u.ammoRem.set(ammoId, clamped);
+    let empty = 0;
+    for (const v of u.ammoRem.values()) if (v === 0) empty++;
+    const capped = Math.min(255, empty);
+    const prev = u.ammoV.length ? u.ammoV[u.ammoV.length - 1] : 0;
+    if (capped !== prev) {
+      u.ammoT.push(tMs);
+      u.ammoV.push(capped);
+    }
+  };
+
+  const parseWeaponShotAmmo = (buf: Uint8Array, start: number, end: number, fallbackNet: number, tMs: number) => {
+    const pf = parseProto(buf, start, end);
+    let code = 0;
+    let shooter = fallbackNet;
+    let inner: Uint8Array | undefined;
+    for (const f of pf) {
+      if (f.fn === 1 && f.v !== undefined) code = f.v;
+      else if (f.fn === 3 && f.b) inner = f.b;
+      else if (f.fn === 4 && f.v !== undefined && f.v > 0) shooter = f.v;
+    }
+    if (code !== 101 || !inner) return;
+    const shotBuf = parseProto(inner).find((f) => f.fn === 1 && f.b)?.b;
+    if (!shotBuf) return;
+    let ammoId = 0;
+    let ammoRem = 0;
+    for (const f of parseProto(shotBuf)) {
+      if (f.fn === 3 && f.v !== undefined) ammoId = f.v;
+      else if (f.fn === 9 && f.v !== undefined) ammoRem = f.v;
+    }
+    if (ammoId > 0) recordAmmo(unitsMap.get(shooter), tMs, ammoId, ammoRem);
+  };
+
   while (pos < n) {
     const [, pTag] = readVarint(sb, pos);
     const [recLen, pLen] = readVarint(sb, pTag);
@@ -800,6 +870,9 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
           hpT: [], hpV: [],
           stressT: [], stressV: [],
           critT: [], critV: [],
+          ifvSupplyMax: 0, ifvSupplyT: [], ifvSupplyV: [],
+          flareMax: 0, flareT: [], flareV: [],
+          ammoRem: new Map(), ammoT: [], ammoV: [],
         };
         pushUnitKf(u, tMs, true);
         unitsMap.set(netId, u);
@@ -828,6 +901,8 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
           ptV: [pts],
         });
       } else {
+        // 导弹生成 cdata 中内嵌 WeaponMessage（fn4=发射者 netId，fn3->fn1->fn3=弹药ID / fn9=剩余发数）
+        if (cdata.length > 0) parseWeaponShotAmmo(cdata, 0, cdata.length, 0, tMs);
         const m: MutableMissile = {
           netId,
           clientId,
@@ -841,6 +916,52 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
           es: [py],
         };
         missilesMap.set(netId, m);
+      }
+    } else if (op === 0xd1 && pkt.length >= 5 && pdv.getUint16(2, true) === pkt.length - 4) {
+      // 批处理实体事件：捕获 code=100 开火余弹 与 code=181 补给回弹
+      let off = 4;
+      const [cnt, o1] = readVarint(pkt, off);
+      off = o1;
+      for (let i = 0; i < cnt && off < pkt.length; i++) {
+        const [nidR, oN] = readVarint(pkt, off);
+        const netId = zigzag(nidR);
+        const [evCnt, oE] = readVarint(pkt, oN);
+        off = oE;
+        for (let e = 0; e < evCnt && off < pkt.length; e++) {
+          const code = pkt[off++];
+          if (code === 255) {
+            if (off + 2 > pkt.length) { off = pkt.length; break; }
+            off += 2;
+          }
+          const [sz, oS] = readVarint(pkt, off);
+          const evEnd = oS + sz;
+          if (evEnd > pkt.length) { off = pkt.length; break; }
+          if (code === 100) {
+            parseWeaponShotAmmo(pkt, oS, evEnd, netId, tMs);
+          } else if (code === 181) {
+            for (const f of parseProto(pkt, oS, evEnd)) {
+              if (f.fn !== 1 || !f.b) continue;
+              let uNet = 0;
+              const uFields = parseProto(f.b);
+              for (const uf of uFields) {
+                if (uf.fn === 1 && uf.v !== undefined) uNet = uf.v;
+              }
+              const u = unitsMap.get(uNet);
+              if (!u) continue;
+              for (const uf of uFields) {
+                if (uf.fn !== 2 || !uf.b) continue;
+                let aid = 0;
+                let rem = 0;
+                for (const af of parseProto(uf.b)) {
+                  if (af.fn === 1 && af.v !== undefined) aid = af.v;
+                  else if (af.fn === 2 && af.v !== undefined) rem = af.v;
+                }
+                if (aid > 0) recordAmmo(u, tMs, aid, rem);
+              }
+            }
+          }
+          off = evEnd;
+        }
       }
     } else if (op === 0xd6) {
       // netEntityFrameTransform（100% 精确位掩码解析）
@@ -975,6 +1096,19 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
                     u.stressT.push(tMs);
                     u.stressV.push(val);
                   }
+                } else if (u && key === 8 && Number.isFinite(val) && val >= -10 && val <= 100000) {
+                  // 步战车/装甲车随车步兵补给池（常见初值 250 / 400 / 800）
+                  const clamped = val <= 0.05 ? 0 : val;
+                  if (u.ifvSupplyMax <= 0 && clamped > 0) u.ifvSupplyMax = clamped;
+                  else if (clamped > u.ifvSupplyMax) u.ifvSupplyMax = clamped;
+                  const maxS = u.ifvSupplyMax;
+                  const prevLen = u.ifvSupplyV.length;
+                  const prevV = prevLen ? u.ifvSupplyV[prevLen - 1] : -1;
+                  const tierOf = (v: number) => (v <= 0.5 ? 3 : maxS > 0 && v <= maxS * 0.3 ? 2 : 1);
+                  if (prevLen === 0 || tierOf(clamped) !== tierOf(prevV) || Math.abs(clamped - prevV) >= 5) {
+                    u.ifvSupplyT.push(tMs);
+                    u.ifvSupplyV.push(clamped);
+                  }
                 }
               }
               j += len;
@@ -1033,6 +1167,7 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
             const sp = parseProto(shotBuf);
             let targetNetId = 0;
             let weaponSlot = 0;
+            let ammoRem = 0;
             let pitchDeg = 315;
             let gx = 0;
             let gy = 0;
@@ -1042,7 +1177,9 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
               else if (f.fn === 3 && f.v !== undefined) weaponSlot = f.v;
               else if (f.fn === 5 && f.b && f.b.length > 0) gBuf = f.b;
               else if (f.fn === 6 && f.v !== undefined) targetNetId = f.v;
+              else if (f.fn === 9 && f.v !== undefined) ammoRem = f.v;
             }
+            if (weaponSlot > 0) recordAmmo(unitsMap.get(netId), tMs, weaponSlot, ammoRem);
             if (gBuf) {
               const gp = parseProto(gBuf);
               let rawX = 0;
@@ -1114,6 +1251,19 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
                 });
               } else {
                 prev.count = count;
+              }
+            }
+          } else if (ability === 2) {
+            // 飞机/直升机热诱（Flares）：fn3 为剩余发数，缺省为 0（打光）；首次释放即为满载 - 1
+            const count = ap.find((f) => f.fn === 3)?.v ?? 0;
+            const u = unitsMap.get(netId);
+            if (u) {
+              if (u.flareMax <= 0) u.flareMax = count + 1;
+              else if (count > u.flareMax) u.flareMax = count;
+              const prev = u.flareV.length ? u.flareV[u.flareV.length - 1] : -1;
+              if (count !== prev) {
+                u.flareT.push(tMs);
+                u.flareV.push(Math.min(65535, count));
               }
             }
           }
@@ -1264,6 +1414,7 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
     }
 
     const maxHp = u.maxHp || def?.arm?.[0] || u.hpV[0] || 0;
+    const ammoSlots = Math.max(1, def?.weapons?.length ?? 1, u.ammoRem.size);
     const track: ReplayUnitTrack = {
       netId: u.netId,
       unitId: u.unitId,
@@ -1289,6 +1440,15 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
       stressV: u.stressV.length ? Float32Array.from(u.stressV) : undefined,
       critT: u.critT.length ? Uint32Array.from(u.critT) : undefined,
       critV: u.critV.length ? Uint8Array.from(u.critV) : undefined,
+      ifvSupplyMax: u.ifvSupplyMax > 0 ? u.ifvSupplyMax : undefined,
+      ifvSupplyT: u.ifvSupplyT.length ? Uint32Array.from(u.ifvSupplyT) : undefined,
+      ifvSupplyV: u.ifvSupplyV.length ? Float32Array.from(u.ifvSupplyV) : undefined,
+      flareMax: u.flareMax > 0 ? u.flareMax : undefined,
+      flareT: u.flareT.length ? Uint32Array.from(u.flareT) : undefined,
+      flareV: u.flareV.length ? Uint16Array.from(u.flareV) : undefined,
+      ammoSlots,
+      ammoT: u.ammoT.length ? Uint32Array.from(u.ammoT) : undefined,
+      ammoV: u.ammoV.length ? Uint8Array.from(u.ammoV) : undefined,
     };
     units.push(track);
     unitByNetId.set(track.netId, track);
@@ -1552,8 +1712,8 @@ export function squadAliveMen(def: UnitDef | undefined, hp: number, maxHp: numbe
   return [alive, def.men];
 }
 
-/** O(log K) 采样单位在 tMs 时刻的血量、压力百分比与四部件损伤位图。 */
-export function sampleUnitStatus(track: ReplayUnitTrack, tMs: number): { hp: number; hpPct: number; stressPct: number; crit: number } {
+/** O(log K) 采样单位在 tMs 时刻的血量、压力、四部件损、随车补给、热诱与弹药耗尽状态。 */
+export function sampleUnitStatus(track: ReplayUnitTrack, tMs: number): SampledUnitStatus {
   const maxHp = track.maxHp > 0 ? track.maxHp : 0;
   let hp = maxHp;
   if (track.hpT && track.hpV && track.hpT.length > 0) {
@@ -1574,7 +1734,43 @@ export function sampleUnitStatus(track: ReplayUnitTrack, tMs: number): { hp: num
     const ci = upperBound(track.critT, tMs);
     if (ci > 0) crit = track.critV[ci - 1];
   }
-  return { hp, hpPct, stressPct, crit };
+
+  let ifvSupply = -1;
+  let ifvSupplyTier: IfvSupplyTier = 0;
+  if (track.ifvSupplyMax && track.ifvSupplyMax > 0) {
+    ifvSupply = track.ifvSupplyMax;
+    if (track.ifvSupplyT && track.ifvSupplyV && track.ifvSupplyT.length > 0) {
+      const vi = upperBound(track.ifvSupplyT, tMs);
+      if (vi > 0) ifvSupply = track.ifvSupplyV[vi - 1];
+    }
+    ifvSupplyTier = ifvSupply <= 0.5 ? 3 : ifvSupply <= track.ifvSupplyMax * 0.3 ? 2 : 1;
+  }
+
+  let flares = -1;
+  let flareTier: DepletionTier = 0;
+  if (track.flareMax && track.flareMax > 0 && track.flareT && track.flareV && track.flareT.length > 0) {
+    const fi = upperBound(track.flareT, tMs);
+    if (fi > 0) {
+      flares = track.flareV[fi - 1];
+      const lowCap = Math.max(2, Math.floor(track.flareMax * 0.25));
+      flareTier = flares === 0 ? 2 : flares <= lowCap ? 1 : 0;
+    }
+  }
+
+  let ammoEmpty = 0;
+  let ammoTier: DepletionTier = 0;
+  if (track.ammoT && track.ammoV && track.ammoT.length > 0) {
+    const ai = upperBound(track.ammoT, tMs);
+    if (ai > 0) {
+      ammoEmpty = track.ammoV[ai - 1];
+      if (ammoEmpty > 0) {
+        const slots = track.ammoSlots && track.ammoSlots > 0 ? track.ammoSlots : 1;
+        ammoTier = ammoEmpty >= slots ? 2 : 1;
+      }
+    }
+  }
+
+  return { hp, hpPct, stressPct, crit, ifvSupply, ifvSupplyTier, flares, flareTier, ammoEmpty, ammoTier };
 }
 
 export function sampleUnitAt(track: ReplayUnitTrack, tMs: number): { x: number; y: number; elev: number; yaw: number; inBuilding: boolean; inTransport: boolean } | null {
@@ -1662,10 +1858,7 @@ export function sampleReplayFrame(replay: ParsedReplay, tMs: number): ReplayFram
       inBuilding: s.inBuilding,
       inTransport: s.inTransport,
       firing: firingSet.has(track.netId),
-      hp: st.hp,
-      hpPct: st.hpPct,
-      stressPct: st.stressPct,
-      crit: st.crit,
+      ...st,
     });
   }
 
