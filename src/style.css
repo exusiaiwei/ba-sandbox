@@ -103,7 +103,8 @@ button:disabled { opacity: 0.36; cursor: default; }
 #stage canvas[data-tool="pan"]:active { cursor: grabbing; }
 #stage canvas:not([data-tool="pan"]) { cursor: crosshair; }
 #labels { position: absolute; inset: 0; pointer-events: none; overflow: hidden; z-index: 2; }
-#labels.passthrough .lbl.unit { pointer-events: none !important; }
+#labels.passthrough .lbl.unit,
+#labels.passthrough .rroof { pointer-events: none !important; }
 
 #loading {
   position: absolute; z-index: 25; left: 50%; top: 50%; transform: translate(-50%, -50%);
@@ -996,21 +997,7 @@ button:disabled { opacity: 0.36; cursor: default; }
 .lbl.supply svg { color: var(--c); flex: none; }
 .lbl.supply.preview { opacity: 0.65; }
 
-/* 单位名牌：军标在上，名字在下，锚点在兵模正上方 */
-.lbl.unit {
-  pointer-events: auto; cursor: grab; transform-origin: 0 0;
-  display: flex; flex-direction: column; align-items: center; user-select: none;
-  translate: -50% -100%;
-}
-.lbl.unit .ms { line-height: 0; filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.65)); }
-.lbl.unit .nm {
-  margin-top: 2px; padding: 1px 6px; border-radius: 4px; font-size: 10.5px; font-weight: 600; white-space: nowrap;
-  background: rgba(18, 19, 17, 0.84); border: 1px solid var(--c);
-}
-.lbl.unit.sel .ms { filter: drop-shadow(0 0 3px var(--accent)) drop-shadow(0 0 6px var(--accent)); }
-.lbl.unit.sel .nm { background: #362e12; border-color: var(--accent); color: #fff; }
-.lbl.unit.preview { opacity: 0.72; pointer-events: none !important; }
-.lbl.unit.preview .nm .roof { margin-left: 4px; color: var(--accent); font-weight: 700; }
+/* 单位名牌样式由 plate-hud.css 与回放模式统一维护 */
 .lbl.ringlbl {
   margin: -9px 0 0 6px; font-size: 11px; font-weight: 700; color: var(--c);
   text-shadow: 0 1px 3px #000, 0 0 2px #000; white-space: nowrap;
