@@ -2,7 +2,7 @@
 import type { MapData, MapInfo, MapSource } from "./maps.ts";
 import type { loadScenery } from "./scenery.ts";
 import type { CamState } from "./view.ts";
-import { createVisionRules, DEFAULT_VISION_RULES, type VisionRules } from "./vision-rules.ts";
+import { createVisionRules, DEFAULT_VISION_RULES, sameVisionRules, type VisionRules } from "./vision-rules.ts";
 
 export interface SceneBinding extends MapSource {
   readonly rulesRevision: string;
@@ -10,7 +10,6 @@ export interface SceneBinding extends MapSource {
 }
 
 const site: SceneBinding = Object.freeze({ mapRevision: "site", rulesRevision: "site", rules: DEFAULT_VISION_RULES });
-const ruleKeys = Object.keys(DEFAULT_VISION_RULES) as (keyof VisionRules)[];
 
 function snapshot({ mapRevision, mapRoot, rulesRevision, rules }: SceneBinding): SceneBinding {
   if (!mapRevision?.trim() || !rulesRevision?.trim() || !rules) throw new Error("缺少地图或视野规则修订");
@@ -112,7 +111,7 @@ export class SceneSession {
   private replace(next: MapAssets) {
     const current = this.current;
     if (current?.data === next.data && current.binding.rulesRevision === next.binding.rulesRevision
-      && ruleKeys.every(key => current.binding.rules[key] === next.binding.rules[key])) return;
+      && sameVisionRules(current.binding.rules, next.binding.rules)) return;
     try {
       this.install({ ...next, rules: next.binding.rules });
     } catch (error) {

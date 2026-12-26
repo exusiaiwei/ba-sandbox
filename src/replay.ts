@@ -247,34 +247,10 @@ export function matchReplayMap(header: Pick<ReplayHeader, "mapSceneName" | "mapN
   const qName = norm(header.mapName || "");
   const queries = [qScene, qName].filter((q, i, arr) => q.length > 0 && arr.indexOf(q) === i);
 
-  // 1. 优先精确匹配 scene 字段或内置场景兜底表
-  for (const q of queries) {
-    const byScene = maps.find((m) => {
-      const sc = norm(m.scene ?? "");
-      return sc.length > 0 && sc === q;
-    });
-    if (byScene) return byScene;
-    const mappedSlug = SCENE_TO_SLUG[q];
-    if (mappedSlug) {
-      const byTable = maps.find((m) => m.slug === mappedSlug);
-      if (byTable) return byTable;
-    }
-  }
-
-  // 2. 精确匹配英文名 / slug
-  for (const q of queries) {
-    const exact = maps.find((m) => norm(m.name) === q || norm(m.slug) === q);
-    if (exact) return exact;
-  }
-
-  // 两个字段的子串线索合并后仍须指向同一张图，避免按目录顺序猜测坐标系。
-  const partial = maps.filter((m) => {
-    const nm = norm(m.name);
-    const sc = norm(m.scene ?? "");
-    return queries.some(q => q.length >= 3 && (nm.includes(q) ||
-      (sc.length >= 3 && (sc.includes(q) || q.includes(sc)))));
-  });
-  return partial.length === 1 ? partial[0] : null;
+  // 绑定会决定坐标系。局部重名不能用来猜地图，多个完整匹配也须一致。
+  const matches = maps.filter(m => queries.some(q =>
+    norm(m.scene ?? "") === q || norm(m.name) === q || norm(m.slug) === q || SCENE_TO_SLUG[q] === m.slug));
+  return matches.length === 1 ? matches[0] : null;
 }
 
 function pointInPoly(x: number, y: number, poly: [number, number][]): boolean {

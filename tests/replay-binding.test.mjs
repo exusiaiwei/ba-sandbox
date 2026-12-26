@@ -1,4 +1,5 @@
 import test from "node:test";
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { createUnitCatalog } from "../src/units.ts";
 import { trackUnitDef } from "../src/replay.ts";
@@ -55,7 +56,7 @@ test("错误地图、错配修订、共享换表均被拒绝，缺失单位不�
   assert.throws(() => replayMap({ mapSceneName: "Delta", mapName: "Coast" }, site), /冲突/);
   assert.throws(() => bindReplayScene(recording, site, { ...map, size: [1, 2] }, true), /坐标/);
   assert.throws(() => createPlanningSession({ id: "p", environment: site, map: data, mapRevision: "other" }), /修订/);
-  for (const change of [{ rulesRevision: "other" }, { decoderRevision: "other" }, { mapRevisions: { delta: "other" } }]) {
+  for (const change of [{ rules: { ...local.rules, forestCover: 4 } }, { rulesRevision: "other" }, { decoderRevision: "other" }, { mapRevisions: { delta: "other" } }]) {
     assert.throws(() => rebindReplayUnits(a, { ...local, ...change }), /不能更换/);
   }
   assert.throws(() => bindReplayScene(recording, local, map, false), /共享回放/);
@@ -96,4 +97,17 @@ test("扩展录像与原版使用同图同单位时保留声明，选图与直�
     assert.throws(() => bindReplayScene(raw, local, map, true), /扩展/);
     assert.throws(() => bindReplay(raw, site.catalog, 10), /扩展/);
   }
+});
+
+test("真实地图索引只按完整名称和已登记别名绑定录像", () => {
+  const maps = JSON.parse(readFileSync("public/maps/index.json", "utf8"));
+  const catalog = { ...site, maps, mapRevisions: Object.fromEntries(maps.map(m => [m.slug, "r"])) };
+  for (const mapSceneName of ["Rotterdam", "Riverdale", "Coast2027"]) {
+    assert.throws(() => replayMap({ mapSceneName }, catalog), /无法确认/);
+  }
+  for (const m of maps) {
+    assert.equal(replayMap({ mapName: m.name }, catalog).slug, m.slug);
+    if (m.scene) assert.equal(replayMap({ mapSceneName: m.scene }, catalog).slug, m.slug);
+  }
+  assert.equal(replayMap({ mapSceneName: "LeninPowerPlant" }, catalog).slug, "nuclear-lenin");
 });

@@ -47,6 +47,11 @@ export const DEFAULT_VISION_RULES = Object.freeze({
 
 export type VisionRules = { readonly [K in keyof typeof DEFAULT_VISION_RULES]: number };
 
+const ruleKeys = Object.keys(DEFAULT_VISION_RULES) as (keyof VisionRules)[];
+export function sameVisionRules(a: VisionRules, b: VisionRules) {
+  return ruleKeys.every(key => a[key] === b[key]);
+}
+
 /** 每个场景持有独立快照。Worker 收到结构化克隆后也经过相同的校验。 */
 export function createVisionRules(overrides: Partial<VisionRules> = {}): VisionRules {
   const values = { ...DEFAULT_VISION_RULES, ...overrides };
