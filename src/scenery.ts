@@ -2,7 +2,7 @@
 // 数据来自游戏的摆放表，外形只用包围盒和简单几何体，不用游戏模型。
 import * as THREE from "three";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
-import { RUBBLE_HEIGHT, type HeightField, type RubbleFootprint } from "./heightfield";
+import type { HeightField, RubbleFootprint } from "./heightfield";
 import { assetUrl } from "./assets";
 import { detailedCrown } from "./canopy";
 import { grassTexture } from "./grass";
@@ -203,6 +203,24 @@ interface ShapeBucket {
   boxIdx: Uint16Array;
 }
 
+/** 只读取地图资源。调用者可在所有地图数据就绪后一次切换，也可以留存待回放结束时复用。 */
+export async function loadScenery(info: MapInfo, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  const read = async (file: string, bytes: number) => {
+    const r = await fetch(assetUrl(`maps/${info.slug}/${file}`), { signal });
+    if (!r.ok) throw new Error(`${file} 加载失败（HTTP ${r.status}）`);
+    const buf = await r.arrayBuffer();
+    if (buf.byteLength !== bytes) throw new Error(`${file} 与地图清单不匹配`);
+    return buf;
+  };
+  const [buildings, trees] = await Promise.all([
+    info.buildings?.count ? read("buildings.bin", info.buildings.count * 32) : null,
+    info.trees?.count ? read("trees.bin", info.trees.count * 8) : null,
+  ]);
+  signal?.throwIfAborted();
+  return { buildings, trees };
+}
+
 export class Scenery {
   readonly group = new THREE.Group();
   private buildings: { buckets: ShapeBucket[]; src: Float32Array; types: BuildingType[]; count: number } | null = null;
@@ -220,12 +238,16 @@ export class Scenery {
   private showBuildings = true;
   private showTrees = true;
   private castShadows = true;
+  private pending?: AbortController;
 
   constructor(scene: THREE.Scene) {
     scene.add(this.group);
   }
 
   dispose() {
+    this.pending?.abort();
+    this.pending = undefined;
+    this.hf = null;
     this.group.traverse((o) => {
       const m = o as THREE.Mesh;
       if (!m.userData.kind) m.geometry?.dispose();
@@ -246,24 +268,30 @@ export class Scenery {
     this.destroyedFootprints = [];
   }
 
-  async load(info: MapInfo, hf: HeightField, exag: number) {
+  async load(info: MapInfo, hf: HeightField, exag: number, signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    this.pending?.abort();
+    const request = this.pending = new AbortController();
+    try {
+      const data = await loadScenery(info, signal ? AbortSignal.any([signal, request.signal]) : request.signal);
+      if (request.signal.aborted) return;
+      signal?.throwIfAborted();
+      this.pending = undefined;
+      this.install(info, hf, exag, data);
+    } catch (error) {
+      if (!request.signal.aborted) throw error;
+    } finally {
+      if (this.pending === request) this.pending = undefined;
+    }
+  }
+
+  /** 原始缓冲区只读，建筑损坏和树木布局属于当前场景。 */
+  install(info: MapInfo, hf: HeightField, exag: number, data: Awaited<ReturnType<typeof loadScenery>>) {
     this.dispose();
     this.hf = hf;
     this.exag = exag;
-    const read = async (file: string, bytes: number) => {
-      const r = await fetch(assetUrl(`maps/${info.slug}/${file}`));
-      if (!r.ok) throw new Error(`${file} 加载失败（HTTP ${r.status}）`);
-      const buf = await r.arrayBuffer();
-      if (buf.byteLength !== bytes) throw new Error(`${file} 与地图清单不匹配`);
-      return buf;
-    };
-    const [buildings, trees] = await Promise.all([
-      info.buildings?.count ? read("buildings.bin", info.buildings.count * 32) : null,
-      info.trees?.count ? read("trees.bin", info.trees.count * 8) : null,
-    ]);
-    if (this.hf !== hf) return;
-    if (buildings) this.makeBuildings(new Float32Array(buildings), info.buildings!.types);
-    if (trees) this.makeTrees(trees, info, info.trees!.types);
+    if (data.buildings) this.makeBuildings(new Float32Array(data.buildings), info.buildings!.types);
+    if (data.trees) this.makeTrees(data.trees, info, info.trees!.types);
   }
 
   setVisible(buildings: boolean, trees: boolean, base: Layers["base"]) {
@@ -344,7 +372,8 @@ export class Scenery {
     const i = idx * 8;
     const t = types[src[i + 7]];
     const px = src[i], pz = src[i + 1], baseWorld = src[i + 2], sy = src[i + 5];
-    const g0 = this.hf ? this.hf.ground(refX ?? px, refY ?? pz) : baseWorld;
+    const hf = this.hf!;
+    const g0 = hf.ground(refX ?? px, refY ?? pz);
     const baseOff = baseWorld - g0;
     let localTop = 0;
     for (const [, cy, , , hy] of t.boxes) {
@@ -358,9 +387,10 @@ export class Scenery {
       ? (t.eye !== undefined ? Math.max(1.6, baseOff + sy * t.eye) : Math.max(1.6, intactH * 0.5))
       : 0;
     const ruinEnterable = enterable && (t.ruinEnterable ?? false);
+    const rubbleHeight = hf.rules.rubbleHeight;
     const ruinH = gameDestructible
       ? Math.max(1.0, baseOff + sy * t.ruinH!)
-      : RUBBLE_HEIGHT;
+      : rubbleHeight;
     const ruinEye = ruinEnterable
       ? (t.ruinEye !== undefined ? Math.max(1.6, baseOff + sy * t.ruinEye) : Math.max(1.6, ruinH * 0.5))
       : 0;
@@ -368,9 +398,9 @@ export class Scenery {
     const ruinCap = ruinEnterable ? (t.ruinCap ?? intactCap) : 0;
     const dur = enterable ? (t.dur ?? 0) : 0;
     const destroyed = this.destroyed.has(idx);
-    const visualRuinH = ruinH <= RUBBLE_HEIGHT
-      ? RUBBLE_HEIGHT
-      : Math.max(RUBBLE_HEIGHT + 0.5, Math.min(ruinH, intactH * 0.88));
+    const visualRuinH = ruinH <= rubbleHeight
+      ? rubbleHeight
+      : Math.max(rubbleHeight + 0.5, Math.min(ruinH, intactH * 0.88));
     const canEnterNow = enterable && (!destroyed || ruinEnterable);
     const standH = !destroyed ? intactH : ruinEnterable ? visualRuinH : 0;
     const eye = canEnterNow ? (destroyed ? ruinEye : intactEye) : 0;
@@ -587,7 +617,8 @@ export class Scenery {
   private layoutBuildings() {
     const { buckets, src, types } = this.buildings!;
     const e = this.exag;
-    const hf = this.hf;
+    const hf = this.hf!;
+    const rubbleHeight = hf.rules.rubbleHeight;
 
     for (const bucket of buckets) {
       const { mesh, baseWall, baseRoof, baseDayRoof, dayRoof, wallAttr, roofAttr, bIdx, boxIdx } = bucket;
@@ -610,22 +641,22 @@ export class Scenery {
         if (this.destroyed.has(bi)) {
           dayRoof.setXYZ(k, 0, 0, 0);
           const m = this.metricsOf(bi);
-          if (m.ruinH <= RUBBLE_HEIGHT) {
-            const g = hf ? hf.ground(wx, wz) : src[i + 2];
+          if (m.ruinH <= rubbleHeight) {
+            const g = hf.ground(wx, wz);
             const ax = sx * 2 * hx * 1.04, az = sz * 2 * hz * 1.04;
-            const ay = RUBBLE_HEIGHT + 0.6;
+            const ay = rubbleHeight + 0.6;
             a[o] = c * ax; a[o + 1] = 0; a[o + 2] = -s * ax; a[o + 3] = 0;
             a[o + 4] = 0; a[o + 5] = ay; a[o + 6] = 0; a[o + 7] = 0;
             a[o + 8] = s * az; a[o + 9] = 0; a[o + 10] = c * az; a[o + 11] = 0;
             a[o + 12] = wx;
-            a[o + 13] = g * e + RUBBLE_HEIGHT - ay * 0.5;
+            a[o + 13] = g * e + rubbleHeight - ay * 0.5;
             a[o + 14] = wz;
             a[o + 15] = 1;
             RUBBLE_WALL.toArray(wall, k * 3);
             RUBBLE_ROOF.toArray(roof, k * 3);
           } else {
             // 可进人残骸：按真实 _D 预制体残骸高度塌陷并熏黑，保留较矮壳体以真实体现残骸遮挡与观察点下降
-            const g0 = hf ? hf.ground(x, z) : src[i + 2];
+            const g0 = hf.ground(x, z);
             const baseY = g0 * e + (src[i + 2] - g0) - 0.5;
             const vr = Math.max(0.15, Math.min(m.visualRuinH / Math.max(m.intactH, 1), 0.88));
             const ax = sx * 2 * hx * 1.02, ay = Math.max(1.2, sy * 2 * hy * vr), az = sz * 2 * hz * 1.02;
@@ -642,7 +673,7 @@ export class Scenery {
         } else {
           dayRoof.setXYZ(k, baseDayRoof[k * 3], baseDayRoof[k * 3 + 1], baseDayRoof[k * 3 + 2]);
           // 地面随垂直夸张抬升，建筑底部相对地面的偏移（如半埋油罐、楼顶烟囱）与楼高本身不拉伸
-          const g0 = hf ? hf.ground(x, z) : src[i + 2];
+          const g0 = hf.ground(x, z);
           const baseY = g0 * e + (src[i + 2] - g0) - 0.5;
           const ax = sx * 2 * hx, ay = sy * 2 * hy, az = sz * 2 * hz;
           a[o] = c * ax; a[o + 1] = 0; a[o + 2] = -s * ax; a[o + 3] = 0;

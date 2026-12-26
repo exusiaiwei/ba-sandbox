@@ -1,0 +1,196 @@
+import assert from "node:assert/strict";
+import { after, test } from "node:test";
+import { setImmediate } from "node:timers/promises";
+import { Group, Scene } from "three";
+import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
+import { createServer } from "vite";
+
+const vite = await createServer({
+  configFile: false, server: { middlewareMode: true, watch: null, ws: false, hmr: false },
+  optimizeDeps: { noDiscovery: true },
+  define: { __DATA_VERSIONS__: "{}", "document.baseURI": JSON.stringify("https://sandbox.test/") },
+});
+after(() => vite.close());
+const { createUnitCatalog } = await vite.ssrLoadModule("/src/units.ts");
+const { Overlay } = await vite.ssrLoadModule("/src/overlay.ts");
+const { Minis, template } = await vite.ssrLoadModule("/src/minis.ts");
+const icons = await vite.ssrLoadModule("/src/icons.ts");
+const { Scenery, loadScenery } = await vite.ssrLoadModule("/src/scenery.ts");
+const { loadMap } = await vite.ssrLoadModule("/src/maps.ts");
+
+const plane = { id: 1, name: "Jet", type: "Plane", nation: "us", weapons: [], vision: [50, 0, 0] };
+const catalog = createUnitCatalog({ units: [plane], specs: [] });
+const mark = { id: "1", type: "unit", unitId: 1, color: "own", pts: [[1, 1]] };
+const hf = { rules: { rubbleHeight: 2.5 }, meshStep: 10, meshHeight: () => 0, ground: () => 0 };
+function view() {
+  return {
+    scene: new Scene(), overlay: new Group(), canvas: { clientWidth: 200, clientHeight: 200 },
+    onBeforeRender() {}, onResize() {}, onFrame() {}, requestRender() {}, metersPerPixel: () => 1,
+  };
+}
+
+test("同图切换清理旧标牌、选区和临时图元，更新复盘注记保留复盘选区", t => {
+  const labels = new Set();
+  globalThis.document = {
+    getElementById: () => ({}),
+    createElement: () => ({ style: { setProperty() {} }, dataset: {}, remove() { labels.delete(this); } }),
+  };
+  t.after(() => { delete globalThis.document; });
+  const scene = view();
+  const overlay = new Overlay(scene, { addEventListener() {}, appendChild: el => labels.add(el) }, catalog);
+  const items = () => scene.overlay.children.flatMap(group => group.children);
+  overlay.setMap(hf, { caps: [], spawns: [] });
+  overlay.setMarks([mark]);
+  assert.equal([...labels][0].title, plane.name);
+  overlay.select(mark.id);
+  overlay.setRemote([{ cursor: [1, 1], draft: mark, color: "#fff", name: "peer" }]);
+  overlay.setDraft(mark);
+  overlay.setPreview(mark);
+  assert.equal(items().length, 1);
+  assert.equal(labels.size, 6);
+  overlay.bindScene(catalog);
+  overlay.refresh();
+  assert.equal(overlay.selectedId, null);
+  assert.equal(labels.size, 0);
+  assert.equal(items().length, 0);
+  overlay.showReplayUnit(plane, [1, 1], 2, false, "#fff", { rings: true, viewshed: false, preset: "dual" });
+  overlay.setMarks([{ ...mark, type: "mark" }]);
+  assert.equal(items().length, 1);
+  overlay.bindScene(createUnitCatalog({ units: [{ ...plane, name: "Other" }], specs: [] }));
+  overlay.setMarks([mark]);
+  assert.equal([...labels][0].title, "Other");
+  assert.equal(items().length, 0);
+});
+
+test("模型索引和模板按资源修订共享，晚到的模型不复活，切图时移除飞行垂线和阴影", async t => {
+  const fetches = t.mock.method(globalThis, "fetch", async () => Response.json({ jet_us: { file: "a.glb" } }));
+  const late = Promise.withResolvers();
+  const gltf = t.mock.method(GLTFLoader.prototype, "loadAsync", async url =>
+    url.endsWith("?v=1") ? late.promise : { scene: new Group() });
+  const minis = new Minis(view(), catalog, "models?v=1");
+  minis.setMap(hf);
+  minis.sync([mark]);
+  const old = minis.group.children.find(o => o.isGroup);
+  assert.equal(minis.group.children.length, 3);
+  await setImmediate();
+  minis.bindScene(catalog, "models?v=2");
+  assert.equal(minis.group.children.length, 0);
+  minis.sync([mark]);
+  const fresh = await template("jet_us", "models?v=2");
+  late.resolve({ scene: new Group() });
+  assert.notEqual(await template("jet_us", "models?v=1"), fresh);
+  await setImmediate();
+  assert.equal(fetches.mock.callCount(), 2);
+  assert.deepEqual(gltf.mock.calls.map(c => c.arguments[0]), [
+    "https://sandbox.test/models/a.glb?v=1", "https://sandbox.test/models/a.glb?v=2",
+  ]);
+  assert.equal(old.children[0].children.length, 0);
+  assert.equal(minis.group.children.find(o => o.isGroup).children[0].children.length, 1);
+  minis.sync([{ ...mark, unitId: 999 }]);
+  assert.equal(minis.group.children.length, 0);
+});
+
+test("标牌掩码按路径隔离，旧索引晚到不覆盖新目录，缺包回退到军标", async t => {
+  const images = [];
+  globalThis.Image = class { set src(url) { images.push(url); } };
+  t.after(() => { delete globalThis.Image; });
+  const delayed = Promise.withResolvers();
+  t.mock.method(globalThis, "fetch", async url => {
+    if (url.includes("/old/")) return delayed.promise;
+    if (url.includes("/empty/")) return new Response(null, { status: 404 });
+    return Response.json(["jet-label"]);
+  });
+  const icon = () => icons.unitIcon({ ...plane, label: "jet" }, "own");
+  await icons.initIcons("one");
+  const first = icon();
+  const pending = icons.initIcons("old");
+  await icons.initIcons("two");
+  delayed.resolve(Response.json([]));
+  await pending;
+  assert.notEqual(icon(), first);
+  assert.deepEqual(images, ["https://sandbox.test/one/jet-label.png", "https://sandbox.test/two/jet-label.png"]);
+  assert.equal(await icons.initIcons("empty"), false);
+  assert.equal(icons.iconMode, "nato");
+});
+
+test("建筑加载可取消，缓存的原图可重复装载且不带入旧废墟", async t => {
+  const info = { slug: "a", buildings: { count: 1, types: [{ cls: "misc", boxes: [[0, 3, 0, 2, 3, 2]] }] } };
+  const buildings = Float32Array.of(10, 10, 0, 0, 1, 1, 1, 0).buffer;
+  const late = Promise.withResolvers();
+  t.mock.method(globalThis, "fetch", async () => late.promise);
+  const scenery = new Scenery(new Scene());
+  const pending = scenery.load(info, hf, 1);
+  scenery.install(info, hf, 1, { buildings, trees: null });
+  assert.equal(scenery.setDestroyed([0]).footprints[0].ruinH, hf.rules.rubbleHeight);
+  late.resolve(new Response(buildings));
+  await pending;
+  assert.equal(scenery.setDestroyed([0]).changed, false);
+  scenery.install(info, hf, 1, { buildings, trees: null });
+  assert.equal(scenery.setDestroyed([]).changed, false);
+  assert.equal(scenery.hasBuilding(0), true);
+  assert.equal(scenery.group.children.length, 1);
+  await assert.rejects(loadScenery(info, AbortSignal.abort()), { name: "AbortError" });
+});
+
+function mapImages(t) {
+  const info = { tactical: true, height: { w: 1, h: 1, base: 0 }, landcover: { w: 1, h: 1 } };
+  const images = new Map();
+  t.mock.method(globalThis, "fetch", async url => ({
+    ok: true, json: async () => info, blob: async () => url.split("/").pop(), arrayBuffer: async () => new ArrayBuffer(0),
+  }));
+  globalThis.OffscreenCanvas = class {
+    getContext() { return { drawImage() {}, getImageData: () => ({ data: new Uint8ClampedArray(4) }) }; }
+  };
+  globalThis.createImageBitmap = async file => {
+    const img = { close: t.mock.fn() };
+    images.set(file, img);
+    return img;
+  };
+  t.after(() => { delete globalThis.createImageBitmap; delete globalThis.OffscreenCanvas; });
+  return { info, images, closed: name => images.get(name).close.mock.callCount() };
+}
+
+test("地图加载仅移交战术图，解码失败时关闭全部位图", async t => {
+  const { info, images, closed } = mapImages(t);
+  const data = await loadMap("a");
+  assert.equal(closed("height.png"), 1);
+  assert.equal(closed("landcover.png"), 1);
+  assert.equal(closed("tactical.png"), 0);
+  data.tactical.close();
+  info.height.w = 2;
+  await assert.rejects(loadMap("b"), /栅格尺寸/);
+  for (const name of images.keys()) assert.equal(closed(name), 1);
+});
+
+test("取消地图加载后异步解码完成的位图也会关闭", async t => {
+  const { images, closed } = mapImages(t);
+  const delayed = Promise.withResolvers(), controller = new AbortController();
+  const decode = globalThis.createImageBitmap;
+  globalThis.createImageBitmap = async file => {
+    if (file === "tactical.png") await delayed.promise;
+    return decode(file);
+  };
+  const pending = loadMap("a", controller.signal);
+  await setImmediate();
+  controller.abort();
+  delayed.resolve();
+  await assert.rejects(pending, { name: "AbortError" });
+  assert.equal(images.size, 3);
+  for (const name of images.keys()) assert.equal(closed(name), 1);
+});
+
+test("一张栅格失败时已完成和稍后完成的位图都由加载器释放", async t => {
+  const { closed } = mapImages(t);
+  const late = Promise.withResolvers();
+  const decode = globalThis.createImageBitmap;
+  globalThis.createImageBitmap = async file => {
+    if (file === "tactical.png") await late.promise;
+    if (file === "landcover.png") throw new Error("解码失败");
+    return decode(file);
+  };
+  await assert.rejects(loadMap("a"), /解码失败/);
+  late.resolve();
+  await setImmediate();
+  assert.equal(closed("height.png"), 1);
+  assert.equal(closed("tactical.png"), 1);
+});
