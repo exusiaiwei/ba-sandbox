@@ -6,7 +6,7 @@ import { HeightField, type VisionRules } from "./heightfield.ts";
 import type { MapData } from "./maps.ts";
 import { createScenario } from "./scenario.ts";
 import type {
-  Mark, PlanningSession, SceneStorage, SnapQuery, SnapResult, Visibility, VisibilityQuery,
+  Mark, ObserverQuery, PlanningObserver, PlanningSession, SceneStorage, SnapQuery, SnapResult, Visibility, VisibilityQuery,
 } from "./scene-contract.ts";
 import { planningInputs, rubbleIndex } from "./scene-inputs.ts";
 import { observer, type UnitCatalog, type UnitDef } from "./units.ts";
@@ -19,7 +19,7 @@ export interface PlanningEnvironment {
 }
 
 /** 地图数组和 buildings.bin 由加载器持有并只读共享。 */
-export function createPlanningSession({ id, environment, map, mapRevision, marks = [], storage, buildingData }: {
+export function createPlanningSession({ id, environment, map, mapRevision, marks = [], storage, buildingData, signal }: {
   id: string;
   environment: PlanningEnvironment | Environment;
   map: MapData;
@@ -27,7 +27,10 @@ export function createPlanningSession({ id, environment, map, mapRevision, marks
   marks?: readonly Mark[];
   storage?: SceneStorage;
   buildingData?: ArrayBuffer;
+  /** 取消或切换地图后，旧句柄失效。内存副本独立存活。 */
+  signal?: AbortSignal;
 }): PlanningSession {
+  signal?.throwIfAborted();
   const { catalog, rules } = environment;
   const environmentId = "envId" in environment ? environment.envId : environment.id;
   if ("envId" in environment) {
@@ -36,7 +39,7 @@ export function createPlanningSession({ id, environment, map, mapRevision, marks
   }
   if (!environmentId.trim() || !mapRevision.trim()) throw new Error("请指定游戏环境和地图修订");
   const data = buildingData && readBuildings(map.info, buildingData);
-  return bind({ map, mapRevision, environmentId, catalog, data }, rules, id, marks, storage);
+  return bind({ map, mapRevision, environmentId, catalog, data }, rules, id, marks, storage, signal);
 }
 
 function center(b: BuildingHit): [number, number] {
@@ -55,7 +58,7 @@ interface Assets {
   data?: BuildingData;
 }
 
-function bind(assets: Assets, rules: VisionRules | undefined, id: string, marks: readonly Mark[], storage?: SceneStorage): PlanningSession {
+function bind(assets: Assets, rules: VisionRules | undefined, id: string, marks: readonly Mark[], storage?: SceneStorage, signal?: AbortSignal): PlanningSession {
   const { map, mapRevision, environmentId, catalog, data } = assets;
   const hf = new HeightField(map, rules);
   const buildings = data && new BuildingIndex(data, hf);
@@ -130,8 +133,11 @@ function bind(assets: Assets, rules: VisionRules | undefined, id: string, marks:
 
   function query(request: { type: "unit"; id: string }): UnitDef;
   function query(request: VisibilityQuery): Visibility;
+  function query(request: ObserverQuery): PlanningObserver;
   function query(request: SnapQuery): SnapResult;
-  function query(request: { type: "unit"; id: string } | VisibilityQuery | SnapQuery): UnitDef | Visibility | SnapResult {
+  function query(request: { type: "unit"; id: string } | VisibilityQuery | SnapQuery | ObserverQuery):
+    UnitDef | Visibility | SnapResult | PlanningObserver {
+    signal?.throwIfAborted();
     if (request.type === "unit") return lookup(request.id).unit;
     if (request.type === "snap") {
       const { unitId, point } = request;
@@ -143,9 +149,13 @@ function bind(assets: Assets, rules: VisionRules | undefined, id: string, marks:
       const b = buildings.findBuilding(...point, 25);
       return b ? { p: [b.x, b.y], roof: roof(b) } : { p: point };
     }
-    if (request.type !== "visibility") throw new Error("未知查询");
+    if (request.type !== "visibility" && request.type !== "observer") throw new Error("未知查询");
     syncInputs();
     if (rubble) hf.setRubble(rubble.footprints, rubble.sig);
+    if (request.type === "observer") {
+      const { eye, inBuilding, footprints } = sightPoint(request.id);
+      return { eye, inBuilding, footprints };
+    }
     const a = sightPoint(request.from);
     const b = sightPoint(request.to);
     const distance = Math.hypot(a.p[0] - b.p[0], a.p[1] - b.p[1]);
@@ -158,9 +168,20 @@ function bind(assets: Assets, rules: VisionRules | undefined, id: string, marks:
     return { distance, range, los, detected };
   }
 
+  let last: ReturnType<typeof state.observe> | undefined;
+  let snapshot: ReturnType<PlanningSession["observe"]> | undefined;
   return {
-    observe: () => Object.freeze({ ...state.observe(), environmentId, mapRevision }),
+    observe() {
+      signal?.throwIfAborted();
+      const current = state.observe();
+      if (!snapshot || current !== last) {
+        last = current;
+        snapshot = Object.freeze({ ...current, environmentId, mapRevision });
+      }
+      return snapshot;
+    },
     execute(command) {
+      signal?.throwIfAborted();
       if (storage && !storage.writable) return false;
       switch (command.type) {
         case "update":
@@ -200,6 +221,7 @@ function bind(assets: Assets, rules: VisionRules | undefined, id: string, marks:
     },
     query,
     fork(newId) {
+      signal?.throwIfAborted();
       if (newId === id) throw new Error("副本需要独立的场景 ID");
       return bind(assets, hf.rules, newId, state.observe().marks);
     },

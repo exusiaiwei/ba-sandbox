@@ -148,7 +148,8 @@ export class Tools {
 
   private at(e: PointerEvent | MouseEvent): P | null {
     const r = this.view.canvas.getBoundingClientRect();
-    return this.view.pick(e.clientX - r.left, e.clientY - r.top);
+    const point = this.view.pick(e.clientX - r.left, e.clientY - r.top);
+    return point && this.view.hf && !this.view.hf.inside(...point) ? null : point;
   }
 
   private get shiftPan() {

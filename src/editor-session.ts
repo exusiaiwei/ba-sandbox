@@ -1,49 +1,93 @@
-// 工具只操作当前编辑目标。规划直接使用 Store 的活动文档，回放批注只存在于本地场景。
-import { createScenario, type Scenario, type ScenarioCommand } from "./scenario.ts";
-import type { Mark, Store } from "./store.ts";
+// 工具事件转换为场景命令。编辑器不拥有标记、事务或撤销栈。
+import { createPlanningSession } from "./planning-session.ts";
+import { createScenario } from "./scenario.ts";
+import type { Environment } from "./environment.ts";
+import type { MapData } from "./maps.ts";
+import type { Mark, MarkPatch, PlanningSession, Scenario, ScenarioCommand } from "./scene-contract.ts";
+import type { Store } from "./store.ts";
 
-type Plan = Pick<Store, "marks" | "undo" | "onChange" | "onDocChange" | "forMap" | "add" | "update" | "remove" | "clearMap">;
+type Documents = Pick<Store, "sceneId" | "sceneStorage" | "shared" | "onChange" | "onDocChange" | "setSceneFrozen">;
 
 export class EditorSession {
-  private readonly plan: Plan;
-  private annotations?: Scenario;
+  private readonly documents: Documents;
+  private site?: { map: MapData; environment: Environment; buildingData?: ArrayBuffer };
+  private plan?: PlanningSession;
+  private privateNotes?: Scenario;
+  private sharedNotes?: Scenario;
   private listeners: (() => void)[] = [];
   private targetListeners: (() => void)[] = [];
-  private generation = 0;
+  private lifetime = new AbortController();
+  private byId = new Map<string, Mark>();
+  private previous?: readonly Mark[];
 
-  constructor(plan: Plan) {
-    this.plan = plan;
-    plan.onDocChange(() => this.invalidate());
-    plan.onChange(() => {
-      // 回放期间房间仍可以接收更新，退出后再从 Store 读取最新方案。
-      if (!this.inReplay) this.changed();
+  constructor(documents: Documents) {
+    this.documents = documents;
+    documents.onDocChange(() => this.invalidate());
+    documents.onChange(() => {
+      if (!this.privateNotes) this.changed();
     });
   }
 
-  get inReplay() { return !!this.annotations; }
+  bindMap(map: MapData, environment: Environment, buildingData?: ArrayBuffer) {
+    this.site = { map, environment, buildingData };
+    this.invalidate();
+  }
+
+  get privateReplay() { return !!this.privateNotes; }
+  get writable() { return this.privateReplay || this.documents.sceneStorage.writable; }
+  get inReplay() { return this.privateReplay || !!this.documents.shared; }
+
+  /** 和 Node 规划入口使用同一实现。fork 返回与编辑器生命周期无关的内存副本。 */
+  get planning(): PlanningSession {
+    if (!this.site || this.inReplay) throw new Error("当前没有可编辑的规划地图");
+    if (!this.plan) {
+      const { map, environment } = this.site;
+      this.plan = createPlanningSession({
+        ...this.site, id: this.documents.sceneId, storage: this.documents.sceneStorage,
+        mapRevision: environment.mapRevisions[map.info.slug], signal: this.lifetime.signal,
+      });
+    }
+    return this.plan;
+  }
+
+  private target(): Scenario | undefined {
+    if (this.privateNotes) return this.privateNotes;
+    if (!this.site) return;
+    if (this.documents.shared) {
+      return this.sharedNotes ??= createScenario({
+        id: this.documents.sceneId, map: this.site.map.info.slug,
+        storage: this.documents.sceneStorage, annotations: true,
+      });
+    }
+    return this.planning;
+  }
 
   enterReplay(map: string, id: string = crypto.randomUUID()) {
-    this.annotations = createScenario({ id, map });
+    this.privateNotes = createScenario({ id, map, annotations: true });
+    this.documents.setSceneFrozen(true);
     this.invalidate();
     this.changed();
   }
 
   leaveReplay() {
-    if (!this.annotations) return;
-    this.annotations = undefined;
+    if (!this.privateNotes) return;
+    this.privateNotes = undefined;
+    this.documents.setSceneFrozen(false);
     this.invalidate();
     this.changed();
   }
 
-  /** 切图、切换文档、进入或退出回放均终止上一目标的手势和异步输入。 */
   invalidate() {
-    this.generation++;
+    this.lifetime.abort(new Error("规划场景已切换，请重新获取会话"));
+    this.lifetime = new AbortController();
+    this.plan = this.sharedNotes = this.previous = undefined;
+    this.byId.clear();
     for (const fn of this.targetListeners) fn();
   }
 
   capture() {
-    const current = this.generation;
-    return () => current === this.generation;
+    const { signal } = this.lifetime;
+    return () => !signal.aborted;
   }
 
   onTargetChange(fn: () => void) { this.targetListeners.push(fn); }
@@ -54,48 +98,44 @@ export class EditorSession {
   }
 
   private apply(command: ScenarioCommand) {
-    if (this.annotations?.execute(command)) this.changed();
+    const target = this.target();
+    if (!target || !target.execute(command)) return false;
+    // 协作文档自行通知本地和远端变化；内存批注只通知本机。
+    if (target === this.privateNotes) this.changed();
+    return true;
   }
 
   forMap(map: string): Mark[] {
-    if (!this.annotations) return this.plan.forMap(map);
-    const snapshot = this.annotations.observe();
-    return snapshot.map === map ? snapshot.marks.slice() : [];
+    const snapshot = this.target()?.observe();
+    return snapshot?.map === map ? snapshot.marks.slice() : [];
   }
 
   get(id: string) {
-    if (!this.annotations) return this.plan.marks.get(id);
-    return this.annotations.observe().marks.find(m => m.id === id);
+    const marks = this.target()?.observe().marks;
+    if (this.previous !== marks) {
+      this.previous = marks;
+      this.byId.clear();
+      if (marks) for (const m of marks) this.byId.set(m.id, m);
+    }
+    return this.byId.get(id);
   }
 
   add(m: Omit<Mark, "id" | "at">): Mark {
-    if (!this.annotations) return this.plan.add(m);
-    if (m.type === "unit" || m.route) throw new Error("回放批注不能放置单位或规划机动路线");
-    const mark = { ...m, id: crypto.randomUUID(), at: Date.now() };
-    this.apply({ type: "put", mark });
+    const mark: Mark = { ...m, id: crypto.randomUUID(), at: Date.now() };
+    if (!this.apply({ type: "put", mark })) throw new Error("当前场景无法新增标记");
     return mark;
   }
 
-  update(id: string, patch: Partial<Mark>) {
-    if (!this.annotations) return this.plan.update(id, patch);
-    this.apply({ type: "update", id, patch });
-  }
-
-  remove(ids: string[]) {
-    if (!this.annotations) return this.plan.remove(ids);
-    this.apply({ type: "remove", ids });
-  }
-
+  update(id: string, patch: MarkPatch) { return this.apply({ type: "update", id, patch }); }
+  remove(ids: string[]) { return this.apply({ type: "remove", ids }); }
   clearMap(map: string) {
-    if (!this.annotations) return this.plan.clearMap(map);
-    if (map === this.annotations.observe().map) this.apply({ type: "clear" });
+    if (this.target()?.observe().map === map) this.apply({ type: "clear" });
   }
 
-  // 进出房间时 Store 会更换 UndoManager，不能缓存原文档的管理器。
   readonly undo = {
-    canUndo: () => this.annotations?.observe().canUndo ?? this.plan.undo.canUndo(),
-    canRedo: () => this.annotations?.observe().canRedo ?? this.plan.undo.canRedo(),
-    undo: () => this.annotations ? this.apply({ type: "undo" }) : this.plan.undo.undo(),
-    redo: () => this.annotations ? this.apply({ type: "redo" }) : this.plan.undo.redo(),
+    canUndo: () => this.target()?.observe().canUndo ?? false,
+    canRedo: () => this.target()?.observe().canRedo ?? false,
+    undo: () => this.apply({ type: "undo" }),
+    redo: () => this.apply({ type: "redo" }),
   };
 }
