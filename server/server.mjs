@@ -11,6 +11,7 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { WebSocketServer } from "ws";
+import { RoomDirectory } from "./room-directory.mjs";
 import * as Y from "yjs";
 import * as syncProtocol from "y-protocols/sync";
 import * as awarenessProtocol from "y-protocols/awareness";
@@ -43,6 +44,8 @@ function chatFrame(event) {
   return encoding.toUint8Array(enc);
 }
 const ROOM_RE = /^\/ws\/([0-9a-f]{32})$/;
+const NEGOTIATE_RE = /^\/ws\/v2\/([0-9a-f]{32})$/;
+const SCENE_RE = /^\/ws\/v2\/([0-9a-f]{32})\/([0-9a-f]{32})\/([0-9a-f]{32})$/;
 const REPLAY_POST_RE = /^\/ws\/replays\/([0-9a-f]{32})$/;
 const REPLAY_GET_RE = /^\/ws\/replays\/([0-9a-f]{32})\/([0-9a-f]{32})$/;
 const REPLAY_DIR = path.join(DATA_DIR, "replays");
@@ -96,12 +99,16 @@ loadLobby();
 const rooms = new Map();
 let connections = 0;
 
-const roomFile = (id) => path.join(DATA_DIR, `${id}.ydoc`);
-const storedRooms = () => fs.readdirSync(DATA_DIR).filter((f) => f.endsWith(".ydoc")).length;
+const roomFile = (id) => path.join(DATA_DIR, id.startsWith("v2-") ? "scenes" : "", `${id}.ydoc`);
+const storedRooms = () => directory.count + fs.readdirSync(DATA_DIR).filter((f) => f.endsWith(".ydoc")).length;
+const directory = new RoomDirectory(DATA_DIR, () => storedRooms() < MAX_ROOMS, (id) =>
+  rooms.get(id)?.readonly ?? (fs.statSync(roomFile(id), { throwIfNoEntry: false })?.size > MAX_ROOM_BYTES));
 
 class Room {
-  constructor(id) {
+  constructor(id, replay) {
     this.id = id;
+    this.scoped = id.startsWith("v2-");
+    this.replay = replay;
     this.doc = new Y.Doc();
     this.awareness = new awarenessProtocol.Awareness(this.doc);
     this.awareness.setLocalState(null);
@@ -232,24 +239,37 @@ class Room {
     for (const peer of this.conns.keys()) if (peer.chatTimes) send(peer, frame);
   }
 
+  writable(ws) {
+    return !this.readonly && !ws.readOnly && (!this.scoped || !directory.policy().readOnly);
+  }
+
   message(ws, data) {
     const dec = decoding.createDecoder(data);
     const type = decoding.readVarUint(dec);
     if (type === MSG_SYNC) {
       // 只读房间：只回应对方的同步请求（第 1 步），不接受写入（第 2 步 / 更新）
-      if (this.readonly && decoding.peekVarUint(dec) !== syncProtocol.messageYjsSyncStep1) return;
+      const writing = decoding.peekVarUint(dec) !== syncProtocol.messageYjsSyncStep1;
+      if (writing && !this.writable(ws)) return;
       const enc = encoding.createEncoder();
       encoding.writeVarUint(enc, MSG_SYNC);
       const read = () => syncProtocol.readSyncMessage(dec, enc, this.doc, ws);
-      if (this.lecturer && this.lecturer.ws !== ws && decoding.peekVarUint(dec) !== syncProtocol.messageYjsSyncStep1) {
-        // 兼容旧客户端及重连时积压的更新。标绘照常合并，时间轴在同一事务内恢复，避免广播中间状态。
-        const replay = this.doc.getMap("replay");
-        const before = new Map(replay);
+      const lock = (this.scoped && !this.replay) || (this.lecturer && this.lecturer.ws !== ws);
+      if (writing && (lock || this.replay)) {
+        // 听众仍可标绘。规划没有回放时间轴，复盘的文件和底图不能通过 Yjs 重新指定。
+        const timeline = this.doc.getMap("replay");
+        const before = lock ? new Map(timeline) : null;
+        const published = timeline.has("fileId");
         this.doc.transact(() => {
           read();
-          for (const key of replay.keys()) if (!before.has(key)) replay.delete(key);
-          for (const [key, value] of before) {
-            if (!replay.has(key) || replay.get(key) !== value) replay.set(key, value);
+          if (before) {
+            for (const key of timeline.keys()) if (!before.has(key)) timeline.delete(key);
+            for (const [key, value] of before) {
+              if (!timeline.has(key) || timeline.get(key) !== value) timeline.set(key, value);
+            }
+          } else {
+            for (const key of Object.keys(this.replay)) {
+              if ((published || timeline.has(key)) && timeline.get(key) !== this.replay[key]) timeline.set(key, this.replay[key]);
+            }
           }
         }, ws);
       } else read();
@@ -259,7 +279,7 @@ class Room {
     } else if (type === MSG_LECTURE) {
       ws.lectureClient = true;
       const action = decoding.readVarUint(dec);
-      if (action === 1 && !this.lecturer && !this.readonly) {
+      if (action === 1 && !this.lecturer && this.writable(ws)) {
         const id = this.conns.get(ws)?.values().next().value;
         if (id !== undefined) this.lecturer = { ws, id };
       } else if (action === 2 && this.lecturer?.ws === ws) {
@@ -298,6 +318,7 @@ function send(ws, msg) {
 
 function cleanup() {
   const cutoff = Date.now() - ROOM_TTL_DAYS * 86400_000;
+  const { retainedFiles, retainedRooms } = directory.expire(cutoff, rooms, BUILTIN_IDS);
   let n = 0;
   for (const f of fs.readdirSync(DATA_DIR)) {
     if (!f.endsWith(".ydoc")) continue;
@@ -306,13 +327,13 @@ function cleanup() {
     const p = path.join(DATA_DIR, f);
     if (fs.statSync(p).mtimeMs < cutoff) {
       fs.unlinkSync(p);
-      if (publicLobby.delete(id)) saveLobby();
+      if (!retainedRooms.has(id) && publicLobby.delete(id)) saveLobby();
       n++;
     }
   }
   let rn = 0;
   for (const f of fs.readdirSync(REPLAY_DIR)) {
-    if (!f.endsWith(".replay.zip")) continue;
+    if (!f.endsWith(".replay.zip") || retainedFiles.has(f.slice(0, -".replay.zip".length))) continue;
     const p = path.join(REPLAY_DIR, f);
     if (fs.statSync(p).mtimeMs < cutoff) {
       fs.unlinkSync(p);
@@ -351,16 +372,18 @@ function readJsonBody(req, maxBytes = 16384) {
   });
 }
 
-function roomSummary(meta) {
-  const active = rooms.get(meta.id);
+function roomSummary(meta, scoped = false) {
+  const current = scoped ? directory.overview(meta.id, rooms) : null;
+  const active = current ? current.plan : rooms.get(meta.id);
+  const review = current ? current.replay : active;
   const online = active ? active.conns.size : 0;
   let replay = null;
-  if (active) {
-    const rm = active.doc.getMap("replay");
+  if (review?.conns.size) {
+    const rm = review.doc.getMap("replay");
     const fid = rm.get("fileId");
     if (typeof fid === "string" && fid) {
       replay = {
-        fightId: rm.get("fightId") || "",
+        fightId: /^\d+$/.test(String(rm.get("fightId"))) ? String(rm.get("fightId")) : "",
         mapSlug: rm.get("mapSlug") || "",
         fileName: rm.get("fileName") || "",
         playing: Boolean(rm.get("playing")),
@@ -368,8 +391,9 @@ function roomSummary(meta) {
     }
   }
   let updatedAt = meta.updatedAt || 0;
-  const f = roomFile(meta.id);
-  if (fs.existsSync(f)) {
+  const id = current ? current.planId : meta.id;
+  const f = id && roomFile(id);
+  if (f && fs.existsSync(f)) {
     try { updatedAt = Math.max(updatedAt, fs.statSync(f).mtimeMs); } catch { /* ignore */ }
   }
   return { id: meta.id, key: meta.key, title: meta.title, builtin: !!meta.builtin, online, replay, updatedAt };
@@ -381,15 +405,31 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, { ok: true, activeRooms: rooms.size, storedRooms: storedRooms(), connections });
   }
 
-  // 公开房间大厅列表
+  // 新客户端先协商。协商失败绝不创建 Room、读取 Y.Doc 或回退到旧的同步路径。
+  const planning = NEGOTIATE_RE.exec(urlPath);
+  if (planning && req.method === "POST") {
+    const key = String(req.headers["x-room-key"] || "");
+    if (!verifyRoomKey(planning[1], key)) return sendJson(res, 403, { error: "房间密钥无效" });
+    try {
+      return sendJson(res, 200, directory.negotiate(planning[1], await readJsonBody(req)));
+    } catch (e) {
+      return sendJson(res, e.status ?? 400, { error: e.status ? e.message : "无法确认房间绑定" });
+    }
+  }
+
+  // 大厅链接稳定，不向旧客户端混报新文档中的会话。
   if (urlPath === "/ws/lobby" && req.method === "GET") {
-    const list = [
-      ...BUILTIN_ROOMS.map((r) => roomSummary(r)),
-      ...[...publicLobby.values()]
-        .map((r) => roomSummary(r))
-        .sort((a, b) => b.online - a.online || b.updatedAt - a.updatedAt),
-    ];
-    return sendJson(res, 200, { rooms: list });
+    const scoped = new URLSearchParams(req.url.split("?")[1]).get("protocol") === "2";
+    try {
+      const summary = r => roomSummary(r, scoped);
+      const list = [
+        ...BUILTIN_ROOMS.map(summary),
+        ...[...publicLobby.values()].map(summary).sort((a, b) => b.online - a.online || b.updatedAt - a.updatedAt),
+      ];
+      return sendJson(res, 200, { rooms: list });
+    } catch {
+      return sendJson(res, 503, { error: "无法读取大厅绑定" });
+    }
   }
 
   // 创建/登记公开房间到大厅
@@ -404,7 +444,7 @@ const server = http.createServer(async (req, res) => {
         if (!publicLobby.has(id) && publicLobby.size >= MAX_PUBLIC_ROOMS) {
           // 淘汰最久不活跃且无人的公开房
           const victim = [...publicLobby.values()]
-            .filter((r) => !(rooms.get(r.id)?.conns.size))
+            .filter((r) => !rooms.get(r.id)?.conns.size && !directory.overview(r.id, rooms).plan?.conns.size)
             .sort((a, b) => a.updatedAt - b.updatedAt)[0];
           if (victim) publicLobby.delete(victim.id);
           else return sendJson(res, 503, { error: "公开房间数量已达上限" });
@@ -507,33 +547,46 @@ const wss = new WebSocketServer({
   noServer: true,
   maxPayload: MAX_MESSAGE_BYTES,
   // 回选我们的子协议名（密钥那一项只用来校验，不回显）
-  handleProtocols: (protocols) => (protocols.has("ba-sandbox") ? "ba-sandbox" : false),
+  handleProtocols: (_, req) => req.sandboxProtocol,
 });
 
 server.on("upgrade", (req, socket, head) => {
-  const m = ROOM_RE.exec((req.url || "").split("?")[0]);
+  const urlPath = (req.url || "").split("?")[0];
+  const scoped = SCENE_RE.exec(urlPath);
+  const m = scoped ?? ROOM_RE.exec(urlPath);
   const reject = (code, why) => {
     socket.write(`HTTP/1.1 ${code} ${why}\r\n\r\n`);
     socket.destroy();
   };
   if (!m) return reject(404, "Not Found");
-  const id = m[1];
+  const roomId = m[1];
   const protos = String(req.headers["sec-websocket-protocol"] || "").split(",").map((s) => s.trim());
   const key = protos.find((p) => p.startsWith("k"))?.slice(1) || "";
-  if (!verifyRoomKey(id, key))
-    return reject(403, "Forbidden");
-  const pub = publicLobby.get(id);
-  if (pub) { pub.updatedAt = Date.now(); saveLobby(); }
+  req.sandboxProtocol = scoped ? "ba-sandbox-v2" : "ba-sandbox";
+  if (!verifyRoomKey(roomId, key) || !protos.includes(req.sandboxProtocol)) return reject(403, "Forbidden");
+  let grant;
+  if (scoped) {
+    try {
+      const ticket = protos.find(p => /^b[0-9a-f]{32}$/.test(p))?.slice(1);
+      grant = directory.authorize(roomId, scoped[2], scoped[3], ticket);
+    } catch (e) {
+      return reject(e.status ?? 503, "Binding Rejected");
+    }
+  }
   if (connections >= MAX_CONN_TOTAL) return reject(503, "Too Many Connections");
+  const id = grant?.key ?? roomId;
   let room = rooms.get(id);
   if (!room) {
-    if (!fs.existsSync(roomFile(id)) && storedRooms() >= MAX_ROOMS) return reject(503, "Too Many Rooms");
-    room = new Room(id);
+    if (!scoped && !fs.existsSync(roomFile(id)) && storedRooms() >= MAX_ROOMS) return reject(503, "Too Many Rooms");
+    room = new Room(id, grant?.replay);
     rooms.set(id, room);
   }
   if (room.conns.size >= MAX_CONN_PER_ROOM) return reject(503, "Room Full");
   wss.handleUpgrade(req, socket, head, (ws) => {
+    const pub = publicLobby.get(roomId);
+    if (pub) { pub.updatedAt = Date.now(); saveLobby(); }
     connections++;
+    ws.readOnly = grant?.readOnly ?? false;
     ws.binaryType = "arraybuffer";
     let alive = true;
     ws.on("pong", () => (alive = true));

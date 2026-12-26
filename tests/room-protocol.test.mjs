@@ -1,0 +1,324 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { mkdtemp, readdir, readFile, rename, rm, utimes, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { readVarUint } from "lib0/decoding";
+import { WebsocketProvider } from "y-websocket";
+import * as Y from "yjs";
+import { negotiateRoom, RoomProtocolError } from "../src/room-protocol.ts";
+
+const envA = "ba-0000000000000001", envB = "ba-0000000000000002";
+const timeout = { timeout: 20000 };
+const conflict = error => error instanceof RoomProtocolError && error.status === 409;
+const headers = room => ({ "x-room-key": room.key });
+const socketUrl = b => b.serverUrl + "/" + b.roomName;
+const withPort = (b, origin) => ({ ...b, serverUrl: origin.replace(/^http/, "ws") + "/ws/v2" });
+
+async function until(f) {
+  for (let i = 0; i < 300; i++) {
+    if (f()) return;
+    await delay(10);
+  }
+  assert.fail("等待条件超时 " + f);
+}
+
+// 每个用例独立进程和端口。测试只在临时目录落盘，绝不访问用户的本地房间。
+async function fixture(t) {
+  const data = await mkdtemp(join(tmpdir(), "sandbox-rooms-"));
+  const key = randomBytes(16).toString("hex");
+  const room = { key, id: createHash("sha256").update(key).digest("hex").slice(0, 32) };
+  const clients = [];
+  let server, origin;
+
+  async function start() {
+    server = spawn(process.execPath, ["server/server.mjs"], {
+      env: { ...process.env, PORT: "0", SYNC_HOST: "127.0.0.1", DEFAULT_ROOMS: "", DATA_DIR: data },
+      stdio: ["ignore", "pipe", "inherit"],
+    });
+    const [line] = await once(server.stdout, "data");
+    origin = "http://127.0.0.1:" + /端口 (\d+)/.exec(String(line))[1];
+    globalThis.location = { href: origin + "/" };
+  }
+
+  async function stop() {
+    for (const { provider, doc } of clients.splice(0)) {
+      provider.destroy();
+      doc.destroy();
+    }
+    if (server?.exitCode === null && server.signalCode === null) {
+      const done = once(server, "exit");
+      server.kill("SIGTERM");
+      await done;
+    }
+  }
+
+  t.after(async () => {
+    await stop();
+    delete globalThis.location;
+    await rm(data, { force: true, recursive: true });
+  });
+
+  async function policy(config) {
+    const file = join(data, "room-policy.json");
+    await writeFile(file + ".tmp", JSON.stringify(config));
+    await rename(file + ".tmp", file);
+  }
+
+  async function connect(binding, backlog) {
+    const doc = new Y.Doc();
+    const marks = doc.getMap("marks");
+    if (backlog) marks.set(backlog, true);
+    const provider = new WebsocketProvider(binding.serverUrl, binding.roomName, doc, {
+      protocols: binding.protocols, disableBc: true,
+    });
+    const client = {
+      provider, doc, marks, replay: doc.getMap("replay"), lecture: undefined,
+      command: action => provider.ws.send(new Uint8Array([4, action])),
+    };
+    clients.push(client);
+    provider.awareness.setLocalStateField("user", { name: "测试者" });
+    provider.messageHandlers[4] = (_, decoder) => { client.lecture = readVarUint(decoder) - 1; };
+    await until(() => provider.synced);
+    client.command(0);
+    await until(() => client.lecture !== undefined);
+    return client;
+  }
+
+  async function disk(binding) {
+    const f = binding
+      ? join(data, "scenes", `v2-${binding.instanceId}-${binding.documentId}.ydoc`)
+      : join(data, room.id + ".ydoc");
+    const doc = new Y.Doc();
+    Y.applyUpdate(doc, await readFile(f));
+    const value = { marks: doc.getMap("marks").toJSON(), replay: doc.getMap("replay").toJSON() };
+    doc.destroy();
+    return value;
+  }
+
+  await start();
+  return { data, room, policy, start, stop, connect, disk, get origin() { return origin; } };
+}
+
+async function refused(binding, protocols = binding.protocols) {
+  // 服务器在 HTTP upgrade 之前拒绝，既不能建立连接，也不能读取首条状态向量。
+  const socket = new WebSocket(socketUrl(binding), protocols);
+  return new Promise((resolve, reject) => {
+    socket.onopen = () => { socket.close(); reject(Error("未协商的 socket 建立了连接")); };
+    socket.onmessage = () => reject(Error("收到未授权的同步帧"));
+    socket.onerror = resolve;
+  });
+}
+
+test("未确认的协议、密钥、环境与实例不能触发首帧或写入磁盘", timeout, async t => {
+  const f = await fixture(t);
+  await f.policy({ envId: envA });
+  const { room } = f;
+  const post = body => fetch(f.origin + "/ws/v2/" + room.id, {
+    method: "POST", headers: headers(room), body: JSON.stringify(body),
+  });
+  assert.equal((await post({ protocol: 1, format: 2, scope: "plan", envId: envA })).status, 409);
+  assert.equal((await post({ protocol: 2, format: 1, scope: "plan", envId: envA })).status, 409);
+  await assert.rejects(negotiateRoom({ ...room, key: "0".repeat(32) }, envA), { status: 403 });
+  await assert.rejects(negotiateRoom(room, envB), conflict);
+  await assert.rejects(negotiateRoom(room, envA, { instanceId: "a".repeat(32) }), conflict);
+  assert.deepEqual(await readdir(join(f.data, "scenes")), []);
+  const a = await negotiateRoom(room, envA);
+  assert.deepEqual(await negotiateRoom(room, envA), a);
+  assert(!socketUrl(a).includes(room.key));
+  assert(!a.cacheKey.includes(room.key));
+  await refused(a, ["ba-sandbox", "k" + room.key]);
+  await refused(a, ["ba-sandbox-v2", "k" + room.key]);
+  await refused(a, ["ba-sandbox-v2", "k" + "0".repeat(32), a.protocols[2]]);
+  await refused({ ...a, roomName: a.roomName.replace(a.documentId, "0".repeat(32)) });
+  assert.equal((await (await fetch(f.origin + "/health")).json()).activeRooms, 0);
+  assert.equal((await readdir(join(f.data, "scenes"))).length, 1); // 只有协商元数据
+});
+
+test("新旧协议、两代大厅和离线更新隔离，服务重启及回切仍可打开各自原件", timeout, async t => {
+  const f = await fixture(t);
+  const { room } = f;
+  const a = await negotiateRoom(room, envA);
+  const legacy = await f.connect({
+    serverUrl: f.origin.replace(/^http/, "ws") + "/ws", roomName: room.id, protocols: ["ba-sandbox", "k" + room.key],
+  });
+  legacy.marks.set("legacy", 1);
+  const live = await f.connect(a);
+  const old = await f.connect(a);
+  old.marks.set("A", 2);
+  await until(() => live.marks.has("A"));
+  old.provider.disconnect();
+  old.marks.set("backlog", 3);
+  await assert.rejects(negotiateRoom(room, envB), conflict);
+  await f.policy({ generation: "next", envId: envB });
+  const b = await negotiateRoom(room, envB);
+  assert.notEqual(a.instanceId, b.instanceId);
+  assert.notEqual(a.documentId, b.documentId);
+  assert.notEqual(a.cacheKey, b.cacheKey);
+  await assert.rejects(negotiateRoom(room, envB, { instanceId: a.instanceId }), conflict);
+  const current = await f.connect(b);
+  current.marks.set("B", 4);
+  const peer = await f.connect(b);
+  await until(() => peer.marks.has("B"));
+  // 在线者仍在原文档，不强制搬走。旧标签页实际重连携带的增量也不能投进新版。
+  live.marks.set("A2", 5);
+  const rejected = new Promise(resolve => old.provider.once("connection-error", resolve));
+  old.provider.connect();
+  await rejected;
+  old.provider.disconnect();
+  assert.deepEqual(peer.marks.toJSON(), { B: 4 });
+  assert.deepEqual(live.marks.toJSON(), { A: 2, A2: 5 });
+  assert.deepEqual(legacy.marks.toJSON(), { legacy: 1 });
+  await f.stop();
+  assert.deepEqual((await f.disk(a)).marks, { A: 2, A2: 5 });
+  assert.deepEqual((await f.disk(b)).marks, { B: 4 });
+  assert.deepEqual((await f.disk()).marks, { legacy: 1 });
+  await f.start();
+  assert.deepEqual(await negotiateRoom(room, envB), withPort(b, f.origin));
+  assert.deepEqual((await f.connect(withPort(b, f.origin))).marks.toJSON(), { B: 4 });
+  await f.policy({ generation: "initial" });
+  assert.deepEqual(await negotiateRoom(room, envA), withPort(a, f.origin));
+  assert.deepEqual((await f.connect(withPort(a, f.origin))).marks.toJSON(), { A: 2, A2: 5 });
+});
+
+test("切为只读后服务端拒绝已连成员、首轮同步积压、后续修改和讲解申请", timeout, async t => {
+  const f = await fixture(t);
+  const a = await negotiateRoom(f.room, envA);
+  const writer = await f.connect(a);
+  const peer = await f.connect(a);
+  writer.marks.set("original", true);
+  await until(() => peer.marks.has("original"));
+  await f.policy({ readOnly: true });
+  const read = await negotiateRoom(f.room, envA);
+  assert.equal(read.permission, "read");
+  assert.notEqual(read.cacheKey, a.cacheKey);
+  await refused(a);
+  const listener = await f.connect(read, "offline");
+  assert(listener.marks.has("original"));
+  listener.marks.set("denied", true);
+  writer.marks.set("changed", true);
+  listener.lecture = undefined;
+  listener.command(1);
+  await until(() => listener.lecture !== undefined);
+  assert.equal(listener.lecture, -1);
+  assert.deepEqual(peer.marks.toJSON(), { original: true });
+  await f.stop();
+  assert.deepEqual((await f.disk(a)).marks, { original: true });
+});
+
+test("同一录像两次讲解使用独立文档，身份、进度、批注、讲解和重连不污染规划", timeout, async t => {
+  const f = await fixture(t);
+  const { room } = f;
+  const a = await negotiateRoom(room, envA);
+  const plan = await f.connect(a);
+  await fetch(f.origin + "/ws/lobby", { method: "POST", body: JSON.stringify({ key: room.key }) });
+  const upload = await fetch(f.origin + "/ws/replays/" + room.id, {
+    method: "POST", headers: headers(room), body: "PK" + "0".repeat(60),
+  });
+  const { fileId } = await upload.json();
+  const replay = { replayId: randomUUID(), fileId, envId: envB, mapSlug: "black-coast", mapRevision: "a".repeat(16) };
+  const opts = { instanceId: a.instanceId, replay };
+  await assert.rejects(negotiateRoom(room, envA, opts), { status: 404 });
+  const first = await negotiateRoom(room, envA, { ...opts, create: true });
+  assert.deepEqual(await negotiateRoom(room, envA, opts), first);
+  for (const mismatch of [{ envId: envA }, { mapSlug: "coast" }, { mapRevision: "c".repeat(16) }, { fileId: "3".repeat(32) }]) {
+    await assert.rejects(negotiateRoom(room, envA, { ...opts, replay: { ...replay, ...mismatch }, create: true }), conflict);
+  }
+  await refused(first, a.protocols);
+  const speaker = await f.connect(first), peer = await f.connect(first);
+  const second = await negotiateRoom(room, envA, { ...opts, replay: { ...replay, replayId: randomUUID() }, create: true });
+  const another = await f.connect(second);
+  assert.notEqual(first.cacheKey, second.cacheKey);
+  speaker.command(1);
+  await until(() => speaker.lecture === speaker.doc.clientID && peer.lecture === speaker.lecture);
+  assert.equal(plan.lecture, -1);
+  assert.equal(another.lecture, -1);
+  plan.marks.set("rubble", 11);
+  plan.doc.getMap("invitations").set("latest", { ...replay, fileName: "room.zip" });
+  speaker.doc.transact(() => {
+    for (const [k, v] of Object.entries({ ...replay, baseTMs: 45678, fightId: "123" })) speaker.replay.set(k, v);
+  });
+  await until(() => peer.replay.get("baseTMs") === 45678);
+  peer.doc.transact(() => {
+    peer.replay.set("baseTMs", 22);
+    peer.marks.set("note", "look");
+  });
+  await until(() => speaker.marks.has("note") && peer.replay.get("baseTMs") === 45678);
+  const lobby = await (await fetch(f.origin + "/ws/lobby?protocol=2")).json();
+  assert.equal(lobby.rooms[0].online, 1);
+  assert.equal(lobby.rooms[0].replay.mapSlug, replay.mapSlug);
+  assert.equal((await (await fetch(f.origin + "/ws/lobby")).json()).rooms[0].replay, null);
+  peer.provider.disconnect();
+  speaker.replay.set("baseTMs", 78654);
+  speaker.replay.set("fileId", "b".repeat(32));
+  await until(() => speaker.replay.get("fileId") === fileId);
+  peer.provider.connect();
+  await until(() => peer.provider.synced && peer.replay.get("baseTMs") === 78654);
+  assert.equal(peer.replay.get("fileId"), fileId);
+  assert.equal(another.marks.size + another.replay.size, 0);
+  assert.equal(plan.replay.size, 0);
+  assert.deepEqual(plan.marks.toJSON(), { rubble: 11 });
+  assert.deepEqual(peer.marks.toJSON(), { note: "look" });
+  await f.stop();
+  assert.deepEqual((await f.disk(a)).marks, { rubble: 11 });
+  const review = await f.disk(first);
+  assert.deepEqual(review.marks, { note: "look" });
+  assert.equal(review.replay.baseTMs, 78654);
+  assert.equal(review.replay.fileId, fileId);
+});
+
+test("切换代次后保留归档，未使用的临时预留到期后分配新实例", timeout, async t => {
+  const f = await fixture(t);
+  const a = await negotiateRoom(f.room, envA);
+  const c = await f.connect(a);
+  c.marks.set("archived", true);
+  const peer = await f.connect(a);
+  await until(() => peer.marks.has("archived"));
+  const staleKey = randomBytes(16).toString("hex");
+  const stale = { key: staleKey, id: createHash("sha256").update(staleKey).digest("hex").slice(0, 32) };
+  const unused = await negotiateRoom(stale, envA);
+  await f.stop();
+  const past = new Date(Date.now() - 40 * 86400_000);
+  await utimes(join(f.data, "scenes", stale.id + ".initial.json"), past, past);
+  await f.start();
+  assert.notEqual((await negotiateRoom(stale, envA)).instanceId, unused.instanceId);
+  await f.stop();
+  const file = join(f.data, "scenes", `v2-${a.instanceId}-${a.documentId}.ydoc`);
+  await utimes(file, past, past);
+  await f.policy({ generation: "new", envId: envB });
+  await f.start();
+  assert.notEqual((await negotiateRoom(f.room, envB)).instanceId, a.instanceId);
+  await f.stop();
+  await f.policy({ generation: "initial", envId: envA });
+  await f.start();
+  const original = await negotiateRoom(f.room, envA);
+  assert.equal(original.instanceId, a.instanceId);
+  assert.deepEqual((await f.connect(original)).marks.toJSON(), { archived: true });
+});
+
+test("客户端核对回包，既不借用其他文档与地址，也不回退旧协议", async t => {
+  const room = { key: "9".repeat(32), id: "8".repeat(32) };
+  globalThis.location = { href: "https://example.test/board/#map" };
+  t.after(() => { delete globalThis.location; });
+  const reply = {
+    protocol: 2, format: 2, roomId: room.id, permission: "write", envId: envA,
+    scope: "plan", instanceId: "a".repeat(32), documentId: "b".repeat(32), ticket: "c".repeat(32),
+    serverUrl: "wss://another.invalid/", cacheKey: "legacy",
+  };
+  const request = t.mock.method(globalThis, "fetch", async () => Response.json(reply));
+  const result = await negotiateRoom(room, envA);
+  assert.equal(result.serverUrl, "wss://example.test/board/ws/v2");
+  assert.notEqual(result.cacheKey, reply.cacheKey);
+  for (const change of [{ envId: envB }, { format: 1 }, { roomId: "e".repeat(32) }, { permission: "edit" },
+    { scope: "replay" }, { instanceId: "d".repeat(32) }, { documentId: "../other" }, { ticket: "" }]) {
+    request.mock.mockImplementation(async () => Response.json({ ...reply, ...change }));
+    await assert.rejects(negotiateRoom(room, envA, { instanceId: reply.instanceId }), conflict);
+  }
+  request.mock.mockImplementation(async () => new Response(null, { status: 404 }));
+  await assert.rejects(negotiateRoom(room, envA), { status: 404 });
+  assert(request.mock.calls.every(c => c.arguments[0] === "https://example.test/board/ws/v2/" + room.id));
+});
