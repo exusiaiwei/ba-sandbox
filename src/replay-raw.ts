@@ -292,6 +292,10 @@ export async function peekReplayZip(buf: ArrayBuffer): Promise<{ zip: ZipReader;
   const zip = new ZipReader(new Uint8Array(buf));
   const meta = zip.has("metadata.json") ? await zip.readJSON<RawMeta>("metadata.json") : {};
   const model = zip.has("replay_model.json") ? await zip.readJSON<RawModel>("replay_model.json") : {};
+  const seconds = meta.matchDurationSeconds ?? model.Duration ?? 0;
+  // 在准备地图和切换批注文档之前拒绝损坏的时长。缺失时仍可由会话流推断。
+  const durationMs = Math.round(seconds * 1000);
+  if (!Number.isFinite(seconds) || seconds < 0 || !Number.isSafeInteger(durationMs)) throw new RangeError("无效的回放时长");
   peekedModels.set(zip, model);
   const header: ReplayHeader = {
     clientVersion: model.ClientVersion,
@@ -299,7 +303,7 @@ export async function peekReplayZip(buf: ArrayBuffer): Promise<{ zip: ZipReader;
     mapSceneName: meta.mapSceneName ?? meta.mapName ?? "",
     mapName: meta.mapName ?? meta.mapSceneName ?? "",
     mapId: meta.mapId ?? model.MapId ?? 0,
-    durationMs: Math.round(((meta.matchDurationSeconds ?? model.Duration ?? 0) as number) * 1000),
+    durationMs,
     savedUtc: meta.savedUtc ?? "",
     lobbyType: meta.lobbyType ?? "",
     winnerTeam: model.WinnerTeam ?? -1,
@@ -391,6 +395,7 @@ interface MutableSupply {
 
 /** 解包并一次扫描会话流。仅保留生成轨迹、战报和烟幕所需的原始数据。 */
 export async function decodeReplayRaw(zip: ZipReader, header: ReplayHeader): Promise<RawReplay> {
+  if (!Number.isFinite(header.durationMs) || header.durationMs < 0) throw new RangeError("无效的回放时长");
   const playersJson = zip.has("players.json") ? await zip.readJSON<RawPlayers>("players.json") : {};
   const model = peekedModels.get(zip) ?? (zip.has("replay_model.json") ? await zip.readJSON<RawModel>("replay_model.json") : {});
   const sb = await zip.readBytes("stream/session.bin");
@@ -1102,6 +1107,7 @@ export async function decodeReplayRaw(zip: ZipReader, header: ReplayHeader): Pro
   }
 
   const finalDuration = Math.max(header.durationMs, maxT);
+  if (!Number.isFinite(finalDuration)) throw new RangeError("无效的回放时长");
 
   // 推算对局起始 Unix 时间戳（实测服务端在阵亡/RTB 后固定延迟 30.0 s 发 0xd4），用来补全终局最后 30 s 内的阵亡时间
   const startSamples: number[] = [];
