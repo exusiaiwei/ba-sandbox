@@ -77,7 +77,7 @@ export class TeamFog {
     this.sampler.stop();
   }
 
-  private clearMesh() {
+  clearMesh() {
     this.hide();
     this.masks.clear();
     this.terrain = undefined;

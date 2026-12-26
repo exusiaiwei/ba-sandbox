@@ -7,7 +7,7 @@ import { activityBins } from "./replay-activity";
 import { downloadReplay } from "./replay-sync";
 import { ReplayColors, teamColor, type Team } from "./replay-colors";
 import { unitIcon } from "./icons";
-import type { MapEntry } from "./maps";
+import type { MapEntry, MapInfo } from "./maps";
 import { DEFAULT_SUPPLY_R, formatDist, VIEWSHED_PRESETS, type Overlay, type ViewshedPreset } from "./overlay";
 import {
   applyPlateStatus,
@@ -24,7 +24,9 @@ import {
   computeSorties,
   computeTeamSpotted,
   matchReplayMap,
-  parseReplayStream,
+  decodeReplayRaw,
+  bindReplay,
+  trackBaseDef,
   peekReplayZip,
   samplePlayerEcon,
   sampleReplayFrame,
@@ -51,7 +53,7 @@ import {
 import type { Store } from "./store";
 import { UI_ICONS } from "./ui-icons";
 import { statIconSvg } from "./game-icons";
-import { CAT_ORDER, CAT_ZH, unitDef, unitModSummary, type UnitDef } from "./units";
+import { CAT_ORDER, CAT_ZH, unitModSummary, type UnitCatalog, type UnitDef } from "./units";
 import type { View } from "./view";
 import { TeamFog, type GroundObserver } from "./team-fog";
 
@@ -101,7 +103,12 @@ export interface ReplayHost {
   currentSlug(): string;
   author(): string;
   onLocalCamera(): void;
-  ensureMap(slug: string | undefined, signal: AbortSignal): Promise<void>;
+  prepareMap(slug: string | undefined, signal: AbortSignal): Promise<{
+    info: MapInfo;
+    catalog: UnitCatalog;
+    activate(privateOnly: boolean): void;
+    release(): void;
+  }>;
   onModeChange(active: boolean): void;
   onSmokesChanged(): void;
   onRubbleChanged(): void;
@@ -194,7 +201,7 @@ export class ReplayPlayer {
   // 房间共享回放状态
   private loadedFileId = "";
   private loadedFileName = "";
-  private pending: { controller: AbortController; fileId: string | null } | null = null;
+  private pending: { controller: AbortController; fileId: string | null; privateOnly: boolean } | null = null;
   private failedFileId = "";
   private uploadError = "";
   private observedMap: Y.Map<unknown> | null = null;
@@ -344,13 +351,21 @@ export class ReplayPlayer {
     return this.replay !== null;
   }
 
+  get isPrivate(): boolean {
+    return this.active && !this.loadedFileId;
+  }
+
+  get locked(): boolean {
+    return this.store.watchingLecture && !this.isPrivate;
+  }
+
   get sharedSecond(): number | null {
     return this.loadedFileId && this.replay ? Math.floor(this.tMs / 1000) : null;
   }
 
-  /** 当前帧活跃的回放烟幕列表（供主程序与手动烟幕合并写入 HeightField） */
+  /** 隐藏烟幕只关绘制，录像通视始终使用实录烟幕。 */
   activeSmokes(): SmokePuff[] {
-    if (!this.replay || !this.frame || !this.showSmokes) return [];
+    if (!this.replay || !this.frame) return [];
     return this.frame.smokes.map((s) => ({ x: s.x, y: s.y, r: s.r }));
   }
 
@@ -535,20 +550,19 @@ export class ReplayPlayer {
   // ---------- 房间共享回放同步 ----------
 
   private updatePermissions() {
-    const locked = this.store.watchingLecture;
+    const locked = this.locked;
     for (const el of document.querySelectorAll<HTMLButtonElement | HTMLInputElement>("#rpPlay, #rpScrub, #rpSpeed button, #rpExitBtn")) {
       el.disabled = locked;
     }
     $("rpScrub").title = locked ? "讲解式下只有讲解师可以调整进度" : "";
     if (locked) {
       // 处理讲解开始时仍在拖动进度条、上传或解码本机文件的情况。
-      if (this.pending?.fileId === null) this.cancelLoad();
+      if (this.pending?.fileId === null && !this.pending.privateOnly) this.cancelLoad();
       if (this.scrubRaf) cancelAnimationFrame(this.scrubRaf);
       this.scrubRaf = 0;
       this.pendingScrubMs = null;
       this.scrubbing = false;
       this.stopFollow();
-      if (this.replay && !this.loadedFileId) this.exit(false, true);
       void this.applyRoomState();
     }
     this.syncPlayBtn();
@@ -560,7 +574,7 @@ export class ReplayPlayer {
     void this.applyRoomState();
   };
 
-  private cancelLoad() {
+  cancelLoad() {
     this.pending?.controller.abort();
     if (this.pending) this.host.setLoading(null);
     this.pending = null;
@@ -568,10 +582,10 @@ export class ReplayPlayer {
     $("rpSyncError").hidden = true;
   }
 
-  private beginLoad(fileId: string | null) {
+  private beginLoad(fileId: string | null, privateOnly = false) {
     this.cancelLoad();
     const controller = new AbortController();
-    this.pending = { controller, fileId };
+    this.pending = { controller, fileId, privateOnly };
     return controller.signal;
   }
 
@@ -617,7 +631,8 @@ export class ReplayPlayer {
 
   private publishRoomState(force = false, exiting = false) {
     // 本机回放（含上传失败）不能改写其他人的进度。
-    if (this.store.watchingLecture || !this.store.room || !this.store.provider?.synced || (!exiting && !this.loadedFileId)) return;
+    if (this.isPrivate || this.store.watchingLecture || !this.store.room || !this.store.provider?.synced) return;
+    if (!exiting && !this.loadedFileId) return;
     const now = Date.now();
     if (!force && now - this.lastRoomPub < 110) return;
     this.lastRoomPub = now;
@@ -645,7 +660,7 @@ export class ReplayPlayer {
 
   private async applyRoomState(retry = false) {
     const room = this.store.room;
-    if (!room || !this.store.provider?.synced || this.pending?.fileId === null) return;
+    if (this.isPrivate || !room || !this.store.provider?.synced || this.pending?.fileId === null) return;
     const rm = this.store.replayState;
     const fileId = String(rm.get("fileId") ?? "");
     if (this.pending?.fileId === fileId) return;
@@ -717,6 +732,12 @@ export class ReplayPlayer {
   private updateSyncTag() {
     const el = document.getElementById("rpSyncTag");
     if (!el) return;
+    if (this.isPrivate) {
+      el.hidden = false;
+      el.classList.remove("ok");
+      el.textContent = this.uploadError ? `仅本机（${this.uploadError}）` : "本机复盘 · 退出清除批注";
+      return;
+    }
     if (!this.store.room || !this.replay) {
       el.hidden = true;
       return;
@@ -733,21 +754,22 @@ export class ReplayPlayer {
       ? by
         ? `房间同步 · ${by}${this.playing ? " 播放" : " 暂停"}`
         : "房间同步"
-      : this.loadedFileId ? "等待房间重连…" : this.uploadError ? `仅本机（${this.uploadError}）` : "仅本机";
+      : "等待房间重连…";
   }
 
   // ---------- 加载回放 ----------
 
-  async loadFile(file: File) {
-    if (this.store.watchingLecture) return;
-    const signal = this.beginLoad(null);
+  async loadFile(file: File, scope: "private" | "room" = "private") {
+    const privateOnly = scope === "private" || !this.store.room;
+    if (!privateOnly && this.store.watchingLecture) return;
+    const signal = this.beginLoad(null, privateOnly);
     this.host.setLoading(`解析回放 ${file.name}…`);
     try {
       const ab = await file.arrayBuffer();
       signal.throwIfAborted();
       let fileId = "";
       this.uploadError = "";
-      if (this.store.room) {
+      if (!privateOnly && this.store.room) {
         this.host.setLoading(`上传并同步回放到房间（${(ab.byteLength / 1048576).toFixed(1)} MB）…`);
         try {
           fileId = await this.uploadToRoom(ab, signal);
@@ -772,15 +794,23 @@ export class ReplayPlayer {
     const { zip, header } = await peekReplayZip(ab);
     signal.throwIfAborted();
     const matched = matchReplayMap(header, this.host.maps());
-    await this.host.ensureMap(matched?.slug, signal);
-    signal.throwIfAborted();
-    const hf = this.view.hf;
-    if (!hf) throw new Error("尚未加载地图");
     this.host.setLoading(`解码战局时间轴（${Math.round(header.durationMs / 60000)} 分钟）…`);
-    const parsed = await parseReplayStream(zip, header, hf.H, this.overlay.caps);
+    const raw = await decodeReplayRaw(zip, header);
     signal.throwIfAborted();
-    if (hf !== this.view.hf) throw new Error("地图已切换，请重新加载回放");
-    this.enterReplay(parsed, fileId, fileName, fromRemote);
+    const stage = await this.host.prepareMap(matched?.slug, signal);
+    try {
+      signal.throwIfAborted();
+      const parsed = bindReplay(raw, stage.catalog, stage.info.size[1], stage.info.caps);
+      stage.activate(!fileId);
+      try {
+        this.enterReplay(parsed, fileId, fileName, fromRemote);
+      } catch (error) {
+        this.exit(false, true);
+        throw error;
+      }
+    } finally {
+      stage.release();
+    }
   }
 
   private enterReplay(parsed: ParsedReplay, fileId: string, fileName: string, fromRemote: boolean) {
@@ -789,6 +819,8 @@ export class ReplayPlayer {
     this.initColors(parsed);
     this.loadedFileId = fileId;
     this.loadedFileName = fileName;
+    this.host.onModeChange(true);
+    this.updatePermissions();
     this.filterPlayerId = null;
     this.selectedNetId = null;
     this.followSelected = false;
@@ -848,7 +880,6 @@ export class ReplayPlayer {
     this.syncSpeedBtns();
     this.syncPlayBtn();
     this.renderDrawer();
-    this.host.onModeChange(true);
     this.seek(this.tMs, true, true);
     if (!fromRemote && fileId) this.publishRoomState(true);
     else this.updateSyncTag();
@@ -890,7 +921,7 @@ export class ReplayPlayer {
           `${this.colors.name(0)}  ${b.kills[0]}　${this.colors.name(1)}  ${b.kills[1]}`,
           ...changes.slice(0, 4),
           ...(changes.length > 4 ? [`另有 ${changes.length - 4} 次占点变化`] : []),
-          this.store.watchingLecture ? "进度由讲解师控制" : "点击跳到这段开头",
+          this.locked ? "进度由讲解师控制" : "点击跳到这段开头",
         ].join("\n");
         hint.style.left = `${(b.from + b.to) * 50 / Math.max(1, header.durationMs)}%`;
         hint.hidden = false;
@@ -942,7 +973,8 @@ export class ReplayPlayer {
   }
 
   exit(silent = false, fromRemote = false) {
-    if (!fromRemote && this.store.watchingLecture) return;
+    if (!fromRemote && this.locked) return;
+    const wasPrivate = this.isPrivate;
     if (!silent) this.cancelLoad();
     const hadSynced = Boolean(this.loadedFileId);
     this.stopLoop();
@@ -965,7 +997,7 @@ export class ReplayPlayer {
     this.teamView = "all";
     this.spottedUnits.clear();
     this.spottedSupplies.clear();
-    this.fog.hide();
+    this.fog.clearMesh();
     $("rpFowBar").hidden = true;
     this.loadedFileId = "";
     this.loadedFileName = "";
@@ -1008,15 +1040,14 @@ export class ReplayPlayer {
     this.overlay.setMeasure(null);
     if (!silent) {
       if (!fromRemote && hadSynced) this.publishRoomState(true, true);
-      this.host.onRubbleChanged();
-      this.host.onSmokesChanged();
       this.host.onModeChange(false);
+      if (wasPrivate) this.updatePermissions();
     }
     this.view.requestRender();
   }
 
   togglePlay(fromRemote = false) {
-    if (!fromRemote && this.store.watchingLecture) return;
+    if (!fromRemote && this.locked) return;
     if (!this.replay) return;
     this.playing = !this.playing;
     if (this.playing && this.tMs >= this.replay.header.durationMs - 100) this.tMs = 0;
@@ -1030,7 +1061,7 @@ export class ReplayPlayer {
   }
 
   setSpeed(v: number, fromRemote = false) {
-    if (!fromRemote && this.store.watchingLecture) return;
+    if (!fromRemote && this.locked) return;
     this.lastPerf = performance.now();
     this.speed = v;
     this.syncSpeedBtns();
@@ -1038,7 +1069,7 @@ export class ReplayPlayer {
   }
 
   seek(tMs: number, updateOverlay = false, fromRemote = false, forcePub = false, skipScrubInput = false) {
-    if (!fromRemote && this.store.watchingLecture) return;
+    if (!fromRemote && this.locked) return;
     if (!this.replay) return;
     this.lastPerf = performance.now();
     this.fog.invalidate();
@@ -1056,7 +1087,7 @@ export class ReplayPlayer {
 
   /** 拖动进度条期间的轻量逐帧采样：不重设 slider.value、不阻塞全队战争迷雾与出勤表重建，消除滑块抖动 */
   private scheduleScrub(targetMs: number) {
-    if (this.store.watchingLecture) return;
+    if (this.locked) return;
     if (!this.replay) return;
     this.pendingScrubMs = Math.max(0, Math.min(this.replay.header.durationMs, targetMs));
     $("rpTime").textContent = fmtTime(this.pendingScrubMs);
@@ -1083,7 +1114,7 @@ export class ReplayPlayer {
   }
 
   private commitScrub(targetMs: number) {
-    if (this.store.watchingLecture) return;
+    if (this.locked) return;
     if (this.scrubRaf) {
       cancelAnimationFrame(this.scrubRaf);
       this.scrubRaf = 0;
@@ -1231,7 +1262,7 @@ export class ReplayPlayer {
     this.smokeRingMesh.instanceMatrix.needsUpdate = true;
     if (this.smokeCloudMesh.instanceColor) this.smokeCloudMesh.instanceColor.needsUpdate = true;
     if (this.smokeRingMesh.instanceColor) this.smokeRingMesh.instanceColor.needsUpdate = true;
-    const smSig = smList.map((s) => `${s.unitNetId}:${s.t}`).join(",");
+    const smSig = f.smokes.map((s) => `${s.unitNetId}:${s.t}`).join(",");
     if (smSig !== this.lastSmokeSig) {
       this.lastSmokeSig = smSig;
       this.host.onSmokesChanged();
@@ -1951,7 +1982,7 @@ export class ReplayPlayer {
       return;
     }
     const track = this.replay.unitByNetId.get(this.selectedNetId);
-    const baseDef = track && unitDef(track.unitId);
+    const baseDef = trackBaseDef(track);
     const def = trackUnitDef(track);
     if (!track || !def || !baseDef) {
       card.hidden = true;
@@ -2073,7 +2104,7 @@ export class ReplayPlayer {
     b.innerHTML = this.playing
       ? `<svg class="ico" width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>`
       : `<svg class="ico" width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>`;
-    b.title = this.store.watchingLecture ? "播放和暂停由讲解师控制" : this.playing ? "暂停（Space，房间内全员同步）" : "播放（Space，房间内全员同步）";
+    b.title = this.locked ? "播放和暂停由讲解师控制" : (this.playing ? "暂停" : "播放") + (this.isPrivate ? "（Space，仅本机）" : "（Space，房间内全员同步）");
   }
 
   private syncSpeedBtns() {
@@ -2346,7 +2377,7 @@ export class ReplayPlayer {
       body.querySelectorAll<HTMLButtonElement>(".rp-krow").forEach((b) => {
         b.onclick = () => {
           const k = r.kills[Number(b.dataset.kidx)];
-          if (!k || this.store.watchingLecture) return;
+          if (!k || this.locked) return;
           this.playing = false;
           this.syncPlayBtn();
           this.seek(Math.max(0, k.t - 1200), true, false, true);
@@ -2383,7 +2414,7 @@ export class ReplayPlayer {
         </button>`;
       }).join("");
       const rowsHtml = sum.rows.map((row, idx) => {
-        const base = unitDef(row.unitId);
+        const base = trackBaseDef(r.unitByNetId.get(row.netIds[0]));
         const def = base ? trackUnitDef(r.unitByNetId.get(row.netIds[0])) ?? base : undefined;
         const colKey = this.colors.key(row.team);
         const hex = fPl ? this.colors.player(fPl.id, fPl.team) : teamColor(row.team, this.colors.own);
@@ -2447,7 +2478,7 @@ export class ReplayPlayer {
           if (!tr) return;
           const s = sampleUnitAt(tr, this.tMs);
           if (!s) {
-            if (this.store.watchingLecture) return;
+            if (this.locked) return;
             this.playing = false;
             this.syncPlayBtn();
             this.seek(tr.spawnMs + 500, true, false, true);
@@ -2468,7 +2499,7 @@ export class ReplayPlayer {
     });
     const scrub = $<HTMLInputElement>("rpScrub");
     const beginScrub = () => {
-      if (this.store.watchingLecture) return;
+      if (this.locked) return;
       this.scrubbing = true;
     };
     const endScrubPointer = () => {
@@ -2499,8 +2530,7 @@ export class ReplayPlayer {
     $("rpSmokesBtn").onclick = () => {
       this.showSmokes = !this.showSmokes;
       $("rpSmokesBtn").classList.toggle("on", this.showSmokes);
-      this.lastSmokeSig = "";
-      this.sync3D(true);
+      this.sync3D();
       this.placeLabels();
       this.syncSelectionOverlay();
       this.view.requestRender();

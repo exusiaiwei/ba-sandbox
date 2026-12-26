@@ -24,12 +24,14 @@ export class GridUI {
               private detach: () => void, private close: () => void,
               private status: (p: [number, number] | null, cell: GridCell | null) => void) {
     chat.formatGrid = text => {
+      if (!this.inRoom()) return null;
       const map = view.hf?.data.info;
       const cell = map && parseGrid(text, map.size);
       return cell ? gridMessage(cell, map.nameZh) : null;
     };
     chat.onGridError = text => this.showNotice(text);
     chat.onGrid = (code, name, author) => {
+      if (!this.inRoom()) return;
       const map = view.hf?.data.info;
       if (!map || map.nameZh !== name) {
         this.showNotice(`${name} · ${code}（其他地图）`);
@@ -100,7 +102,7 @@ export class GridUI {
         this.input.select();
         return;
       }
-      if ((e as SubmitEvent).submitter?.id === "gridSend") {
+      if (this.inRoom() && (e as SubmitEvent).submitter?.id === "gridSend") {
         this.close();
         chat.sendGrid(gridMessage(cell, map.nameZh));
       } else this.locate(cell);
