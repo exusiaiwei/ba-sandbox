@@ -1,9 +1,7 @@
 // 《断箭》1.3+ .replay.zip 二进制流解析器、时间轴采样与战报统计。
 // 协议由 GameAssembly.dll / GalaxyCoreCommon + fight_*.replay.zip 实测验证。
-import {
-  BUILDING_COVER, FOREST, FOREST_COVER, MAX_ANTI_VISIBLE, MIN_DETECT_DIST,
-  type HeightField, type RubbleFootprint,
-} from "./heightfield";
+import type { HeightField, RubbleFootprint } from "./heightfield";
+import { detectionRange, targetVisibility } from "./detection";
 import { helicopterEye } from "./helicopter";
 import type { Cap, MapEntry } from "./maps";
 import type { Scenery } from "./scenery";
@@ -2188,21 +2186,17 @@ export function computeTeamSpotted(
         eFootprints = b.footprints;
       }
     }
-    // 单位表的 stealth 直接乘在发现距离上，例如 0.8 表示只能在 80% 观瞄距离内发现。
-    const stealth = def?.stealth ?? 1;
-    const cover = isAir ? 1 : e.inBuilding ? BUILDING_COVER : hf.cover(e.x, e.y) === FOREST ? FOREST_COVER : 1;
-    const reveal = e.firing ? 1.5 : 1;
-    const visibility = Math.min(MAX_ANTI_VISIBLE, (stealth * reveal) / cover);
+    const visibility = targetVisibility(hf, e.x, e.y, def?.stealth ?? 1, isAir, e.inBuilding, e.firing);
 
     for (const f of observers) {
       const optics = isPlane ? (alt > 65 ? f.vHigh || f.vLow : f.vLow || f.vHigh) : isHeli ? f.vLow : f.vGround;
       if (optics <= 0) continue;
       const dist = Math.hypot(e.x - f.x, e.y - f.y);
-      const maxR = Math.max(MIN_DETECT_DIST, optics * visibility);
+      const maxR = detectionRange(hf.rules, optics, visibility);
       if (dist > maxR) continue;
       const los = hf.lineOfSight([f.x, f.y], [e.x, e.y], f.eye, eyeE, {
-        clearA: f.inBuilding ? 30 : 8,
-        clearB: e.inBuilding ? 30 : 8,
+        clearA: f.inBuilding ? hf.rules.selfClearance : hf.rules.openClearance,
+        clearB: e.inBuilding ? hf.rules.selfClearance : hf.rules.openClearance,
         ignoreA: f.footprints,
         ignoreB: eFootprints,
         ignoreForest: isPlane,
@@ -2221,11 +2215,11 @@ export function computeTeamSpotted(
     for (const f of observers) {
       if (f.vGround <= 0) continue;
       const dist = Math.hypot(s.x - f.x, s.y - f.y);
-      const maxR = Math.max(MIN_DETECT_DIST, f.vGround);
+      const maxR = detectionRange(hf.rules, f.vGround, 1);
       if (dist > maxR) continue;
       const los = hf.lineOfSight([f.x, f.y], [s.x, s.y], f.eye, 1.8, {
-        clearA: f.inBuilding ? 30 : 8,
-        clearB: 8,
+        clearA: f.inBuilding ? hf.rules.selfClearance : hf.rules.openClearance,
+        clearB: hf.rules.openClearance,
         ignoreA: f.footprints,
       });
       if (los.visible && los.requiredOptics <= maxR) {
