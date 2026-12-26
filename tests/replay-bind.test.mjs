@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { decodeReplayRaw } from "../src/replay-raw.ts";
+import { readFileSync } from "node:fs";
+import { decodeReplayRaw, peekReplayZip } from "../src/replay-raw.ts";
 import { bindReplay, computeSorties, parseReplayStream, sampleReplayFrame, trackBaseDef, trackUnitDef } from "../src/replay.ts";
 import { createUnitCatalog } from "../src/units.ts";
 
@@ -142,4 +143,18 @@ test("同号目录已加载时显式缺项仍缺失，一步与两阶段解析�
   assert.equal(direct.smokes[1].endT - direct.smokes[1].t, 60000);
   assert.deepEqual(direct, bindReplay(raw, createUnitCatalog(first), 1000, caps));
   assert.equal(trackUnitDef(missing.units[1]), undefined);
+});
+
+test("坏时长在预读时拒绝，直接解码也不会生成无效时间轴", async () => {
+  const zip = readFileSync(new URL("./fixtures/black-coast.synthetic.replay.zip", import.meta.url));
+  const offset = zip.indexOf('600, "fightId"');
+  assert.ok(offset > 0);
+  for (const bad of ['"x"', '-10']) {
+    const broken = Uint8Array.from(zip);
+    broken.set(Buffer.from(bad), offset);
+    await assert.rejects(peekReplayZip(broken.buffer), /时长/);
+  }
+  for (const durationMs of [NaN, -100, Infinity]) {
+    await assert.rejects(decodeReplayRaw(fixture(), { durationMs }), /时长/);
+  }
 });

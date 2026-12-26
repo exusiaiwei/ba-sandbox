@@ -117,10 +117,6 @@ export class ReplayController {
     return true;
   }
 
-  beginScrub() {
-    if (this.recording && !this.locked) this.dragging = true;
-  }
-
   queueScrub(ms: number) {
     if (!this.recording || this.locked || !Number.isFinite(ms)) return null;
     this.dragging = true;

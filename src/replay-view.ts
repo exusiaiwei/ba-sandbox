@@ -444,11 +444,7 @@ export class ReplayPlayer {
       }
     } finally {
       if (session && session.provider !== this.store.provider) session.close();
-      if (!signal.aborted) {
-        this.pending = null;
-        this.host.setLoading(null);
-        this.applyRoomState();
-      }
+      this.finishLoad(signal);
     }
   }
 
@@ -547,11 +543,16 @@ export class ReplayPlayer {
     } catch (err) {
       if (!signal.aborted) alert(`回放加载失败：${(err as Error).message}`);
     } finally {
-      if (!signal.aborted) {
-        this.pending = null;
-        this.host.setLoading(null);
-      }
+      this.finishLoad(signal);
     }
+  }
+
+  private finishLoad(signal: AbortSignal) {
+    if (signal.aborted || this.pending?.controller.signal !== signal) return;
+    this.pending = null;
+    this.host.setLoading(null);
+    // 读取文件时暂停接收进度。加载失败时原共享复盘仍在，需补读这段时间的远端跳转。
+    this.applyRoomState();
   }
 
   private async loadArrayBuffer(ab: ArrayBuffer, fileName: string, fileId: string, fromRemote: boolean, signal: AbortSignal,
@@ -2018,12 +2019,10 @@ export class ReplayPlayer {
       if (b) this.setSpeed(Number(b.dataset.s));
     });
     const scrub = $<HTMLInputElement>("rpScrub");
-    const beginScrub = () => this.playback.beginScrub();
+    // 首次 input 才开始拖动。仅按住滑块时仍要跟随共享进度。
     const endScrubPointer = () => {
       if (this.playback.scrubbing) this.commitScrub();
     };
-    scrub.addEventListener("pointerdown", beginScrub);
-    scrub.addEventListener("mousedown", beginScrub);
     addEventListener("pointerup", endScrubPointer);
     addEventListener("mouseup", endScrubPointer);
     addEventListener("pointercancel", endScrubPointer);

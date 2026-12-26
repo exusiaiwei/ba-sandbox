@@ -129,6 +129,30 @@ async function exercise() {
   assert.deepEqual(state, await observed(speaker));
   assert.deepEqual([state.cost, state.hp], [squad.cost, squad.arm[0]]);
   assert.ok(await guest.evaluate(() => sb.store.marks.size === 0 && sb.view.hf.data.info.slug === "black-coast"));
+  // 按住但没有 input 事件时，暂停定位不能丢。下一次远端更新恰好在错误文件读取期间到达。
+  await guest.evaluate(() => document.getElementById("rpScrub").dispatchEvent(new PointerEvent("pointerdown")));
+  await speaker.evaluate(() => sb.replay.seek(125000, true, false, true));
+  await wait(guest, () => sb.store.replayState.get("baseTMs") === 125000);
+  await guest.evaluate(() => window.dispatchEvent(new PointerEvent("pointerup")));
+  assert.equal(await guest.evaluate(() => sb.replay.tMs), 125000);
+  await guest.evaluate(() => {
+    const file = new File([], "bad.zip");
+    file.arrayBuffer = () => new Promise(resolve => { window.finishRead = () => resolve(new ArrayBuffer(0)); });
+    window.badFile = sb.replay.loadFile(file);
+  });
+  await speaker.evaluate(() => sb.replay.seek(155000, true, false, true));
+  await wait(guest, () => sb.store.replayState.get("baseTMs") === 155000);
+  const failure = await guest.evaluate(async () => {
+    const original = window.alert;
+    let message;
+    window.alert = text => { message = text; };
+    try { window.finishRead(); await window.badFile; } finally { window.alert = original; }
+    return { message, time: sb.replay.tMs, id: sb.store.shared?.replayId };
+  });
+  assert.match(failure.message, /ZIP/);
+  assert.equal(failure.time, 155000);
+  assert.equal(failure.id, first);
+  console.log("无位移按住滑块和换片失败后跟随远端进度通过");
   await speaker.evaluate(() => sb.editor.add({ type: "smoke", color: "neutral", map: "black-coast", pts: [[230, 240]] }));
   await wait(guest, () => sb.store.marks.size === 1);
   await planner.evaluate(() => sb.editor.add({ type: "rubble", bldIdx: 0, color: "warn", map: "ignalina-powerplant", pts: [[110, 200]] }));
@@ -167,6 +191,31 @@ async function exercise() {
   assert.deepEqual(result.camera, before.camera);
   assert.equal(result.hash, before.hash);
   assert.equal(result.marks.length, 2);
+  // 损坏片源须在切换之前拒绝，原来的私看批注与撤销栈保留。
+  const kept = await planner.evaluate(async bytes => {
+    const r = sb.replay;
+    const file = () => new File([Uint8Array.from(bytes)], "local.zip");
+    await r.loadFile(file());
+    if (r.playing) r.togglePlay();
+    const previous = r.replay;
+    const note = sb.editor.add({ type: "mark", color: "own", map: "black-coast", pts: [[65, 33]] });
+    const text = new TextDecoder().decode(Uint8Array.from(bytes));
+    const offset = text.indexOf('600, "fightId"');
+    if (offset < 0) throw new Error("缺少合成时长");
+    bytes.splice(offset, 3, 34, 120, 34);
+    const original = window.alert;
+    let message;
+    window.alert = text => { message = text; };
+    try { await r.loadFile(file()); } finally { window.alert = original; }
+    const preserved = r.replay === previous && r.isPrivate && sb.editor.get(note.id)?.id === note.id;
+    sb.editor.undo.undo();
+    const undone = !sb.editor.get(note.id) && sb.editor.undo.canRedo();
+    r.exit();
+    return { message, preserved, undone };
+  }, [...readFileSync(clip)]);
+  assert.match(kept.message, /时长/);
+  assert.ok(kept.preserved && kept.undone);
+  console.log("错误时长未切走私看录像，原批注可撤销");
   assert.deepEqual(uploads, [readFileSync(clip), readFileSync(clip)]);
 
   await speaker.evaluate(() => sb.room.leave());

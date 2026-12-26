@@ -111,7 +111,6 @@ test("连续定位限频，单步、变速与暂停跳转立即发布，远端�
 test("拖动仅预览最新目标，已渲染、来不及渲染、讲解接管和退出四条路径", () => {
   const { player, time, room, published } = fixture();
   player.open(recording);
-  player.beginScrub();
   player.queueScrub(12300);
   player.queueScrub(17500);
   assert.equal(player.tick(time.frame += 500), false);
