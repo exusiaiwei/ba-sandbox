@@ -128,3 +128,13 @@ test("核电站实战 T-72B3 直穿林地，452 显示米约 36 秒", async () =
   assert.ok(Math.abs(result.seconds - 36.401) < 1);
   assert.ok(Math.abs(result.forest * 2 - 452) < 1);
 });
+
+test("拆楼只开放已降到通行高度的格子，原始地图、其他建筑和水面保持不变", () => {
+  const size = { w: 2, h: 2, px: 3 };
+  const land = Uint8Array.of(0, 0, 1, 0), buildings = Float32Array.of(10, 4, 20, 0);
+  const a = makeGrid(size, land, buildings, []);
+  const b = makeGrid(size, land, buildings, [], (x, y) => x === 1.5 && y === 1.5 ? 1.5 : x === 1.5 ? 0 : 4);
+  assert.deepEqual([...b.cells], [0, 4, 4, 0]);
+  assert.deepEqual([...a.cells], [4, 4, 4, 0]);
+  assert.deepEqual([...buildings], [10, 4, 20, 0]);
+});

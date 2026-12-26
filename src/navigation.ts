@@ -15,10 +15,15 @@ function blocked(cover: number, building = 0) {
   return cover === 1 || cover === BLOCK || (cover !== ROAD && building > 2);
 }
 
-export function makeGrid(info: { w: number; h: number; px: number }, land: Uint8Array, buildings: Float32Array, roads: Uint32Array): NavGrid {
+export function makeGrid(info: { w: number; h: number; px: number }, land: Uint8Array, buildings: Float32Array, roads: Uint32Array,
+  currentHeight?: (x: number, y: number) => number): NavGrid {
   const cells = new Uint8Array(land);
   for (let i = 0; i < cells.length; i++) {
-    if (blocked(cells[i], buildings[i])) cells[i] = BLOCK;
+    // 仅复查可能因拆楼开放的格子，不复制整张高度图。
+    const height = currentHeight && buildings[i] > 2
+      ? currentHeight((i % info.w + 0.5) * info.px, (Math.floor(i / info.w) + 0.5) * info.px)
+      : buildings[i];
+    if (blocked(cells[i], height)) cells[i] = BLOCK;
   }
   for (const i of roads) {
     if (land[i] === 0 || land[i] === 6) cells[i] = ROAD;
