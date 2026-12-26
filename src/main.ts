@@ -45,7 +45,9 @@ overlay.unitTop = (m) => minis.topOf(m);
 let maps: readonly MapEntry[] = [];
 let slug = "";
 let hf: HeightField | null = null;
-let mapRequest: AbortController | undefined;
+type MapRequest = { controller: AbortController; follow?: () => boolean };
+let mapRequest: MapRequest | undefined;
+let peerRequest = 0;
 let loadingMap: Promise<void> = Promise.resolve();
 let loadingSlug = "";
 let readySlug = "";
@@ -97,24 +99,47 @@ function syncRubble(ids: number[]) {
   hf.setRubble(r.footprints, r.sig);
 }
 
-const scenes = new SceneSession(loadMap, loadScenery, ({ data, scenery: source, rules }) => {
+function bookmark() {
+  return { camera: view.getCam(), selected: overlay.selectedId };
+}
+
+function restoreBookmark(back: ReturnType<typeof bookmark>) {
+  if (view.mode !== back.camera.mode) setMode(back.camera.mode, true);
+  view.flyTo(back.camera, true);
+  const mark = back.selected && editor.get(back.selected);
+  if (mark && mark.type === "unit" && mark.map === slug) unitUI.select(mark.id);
+}
+
+const scenes = new SceneSession(loadMap, loadScenery, ({ data, scenery: source, rules }, rollback) => {
   const info = data.info;
-  slug = info.slug;
-  hf = new HeightField(data, rules);
-  view.setMap(hf, data);
-  backdrop.build(hf, info, view.exag);
-  scenery.install(info, hf, view.exag, source);
-  editor.bindMap(data, site, source.buildings ?? undefined, hf);
-  minis.setMap(hf);
-  overlay.setMap(hf, info);
+  // 渲染器安装完毕才切换编辑目标。失败时继续使用原规划会话或回放时间轴持有的高度场。
+  const terrain = rollback ? hf! : new HeightField(data, rules);
+  view.setMap(terrain, data);
+  backdrop.build(terrain, info, view.exag);
+  scenery.install(info, terrain, view.exag, source);
+  minis.setMap(terrain);
+  overlay.setMap(terrain, info);
   applyLayers();
-  $<HTMLSelectElement>("mapSel").value = slug;
+  $<HTMLSelectElement>("mapSel").value = info.slug;
   $("mapZh").textContent = info.nameZh;
   $("mapEn").textContent = info.name;
   $<HTMLSelectElement>("baseSel").querySelector<HTMLOptionElement>('[value="tactical"]')!.disabled = !info.tactical;
-  readySlug = slug;
   document.title = `${info.nameZh} · 断箭战术沙盘`;
-});
+  if (rollback) {
+    if (replay.active) {
+      // 地物索引和叠图已重建，须重新应用当前帧的建筑、占点和选区。
+      syncRubble(replay.activeDestroyedBuildings());
+      replay.refresh3D();
+    }
+    redrawMarks();
+    restoreBookmark(rollback);
+    if (!editor.privateReplay) room.mapChanged();
+    return;
+  }
+  editor.bindMap(data, site, source.buildings ?? undefined, terrain);
+  hf = terrain;
+  readySlug = slug = info.slug;
+}, bookmark);
 
 function prepareScene(map: string, env: Environment, signal: AbortSignal) {
   return scenes.prepare(map, signal, {
@@ -144,8 +169,7 @@ const replay = new ReplayPlayer(view, overlay, scenery, store, {
       info: stage.info,
       release: stage.release,
       activate() {
-        const bookmark = { camera: view.getCam(), selected: overlay.selectedId };
-        stage.activate(bookmark);
+        stage.activate(bookmark());
         // 暂停镜头广播，直到新地图和对应文档一起就绪。
         room.setPrivate(true);
         view.stopFlight();
@@ -178,7 +202,17 @@ overlay.onDraft = (m) => room.draft(m);
 room.planningSlug = () => scenes.planningMap ?? slug;
 room.mapName = (s) => maps.find((m) => m.slug === s)?.nameZh ?? s;
 room.onFollow = (p) => goToPeer(p.id);
-room.onStopFollow = () => view.stopFlight();
+function cancelPeerRequest() {
+  ++peerRequest;
+  if (mapRequest?.follow) mapRequest.controller.abort();
+}
+store.onStatus(status => {
+  if (status !== "connected") cancelPeerRequest();
+});
+room.onStopFollow = () => {
+  cancelPeerRequest();
+  view.stopFlight();
+};
 
 setupPopovers(view, () => grid.open());
 setupReplayFiles(store, editor, replay);
@@ -193,20 +227,26 @@ view.onUserMove(() => {
 });
 /** 跳到某人的地图和镜头（跟随 / 召集时"过去看看"） */
 async function goToPeer(id: number) {
+  const request = ++peerRequest;
   const provider = store.provider;
   const following = room.following === id;
   if (!readySlug) await loadingMap;
-  const stillHere = () => provider === store.provider && !editor.privateReplay && (!following || room.following === id);
+  const stillHere = () => request === peerRequest && provider === store.provider && !!provider?.wsconnected
+    && store.status === "connected" && !editor.privateReplay && (!following || room.following === id);
   let v = room.peer(id)?.view;
   if (!v || !v.map || !stillHere()) return;
   replay.stopFollow();
   let instant = false;
   if (v.map !== slug) {
     if (replay.active) return;
-    await openMap(v.map, true);
+    const target = v.map;
+    await openMap(target, () => stillHere() && !replay.active && room.peer(id)?.view?.map === target);
     v = room.peer(id)?.view;
     if (!v || v.map !== slug || !stillHere()) return;
     instant = true;
+  } else if (mapRequest?.follow) {
+    // 队友在新地图加载完毕前又切回来了。
+    mapRequest.controller.abort();
   }
   if (v.mode !== view.mode) {
     setMode(v.mode, true);
@@ -265,12 +305,7 @@ function switchReplay(active: boolean) {
     syncRubble([]);
     hf?.setSmokes([]);
   }
-  if (back) {
-    if (view.mode !== back.camera.mode) setMode(back.camera.mode, true);
-    view.flyTo(back.camera, true);
-    const mark = back.selected && editor.get(back.selected);
-    if (mark && mark.type === "unit" && mark.map === slug) unitUI.select(mark.id);
-  }
+  if (back) restoreBookmark(back);
   room.setPrivate(replay.isPrivate);
   if (!replay.isPrivate) room.mapChanged();
   updateEditingControls();
@@ -278,43 +313,53 @@ function switchReplay(active: boolean) {
   writeHash();
 }
 
-/** byFollow：跟随别人时自动切图（不退出跟随） */
-function openMap(s: string, byFollow = false) {
-  if (s && s === loadingSlug) return loadingMap;
-  const request = new AbortController();
-  mapRequest?.abort();
+/** 同一地图的连续镜头更新共用下载，但只有最新一次跟随请求能提交。 */
+function openMap(s: string, follow?: () => boolean) {
+  if (!follow) {
+    cancelPeerRequest();
+    room.stopFollow();
+  }
+  if (s && s === loadingSlug && mapRequest && !mapRequest.controller.signal.aborted && !!follow === !!mapRequest.follow) {
+    mapRequest.follow = follow;
+    return loadingMap;
+  }
+  const request = { controller: new AbortController(), follow };
+  mapRequest?.controller.abort();
   mapRequest = request;
   loadingSlug = s;
-  loadingMap = loadScene(s, byFollow, request.signal).finally(() => {
-    if (mapRequest === request) loadingSlug = "";
+  loadingMap = loadScene(s, request).finally(() => {
+    if (mapRequest !== request) return;
+    if (readySlug) $("loading").hidden = true;
+    mapRequest = undefined;
+    loadingSlug = "";
   });
   return loadingMap;
 }
 
-async function loadScene(s: string, byFollow: boolean, signal: AbortSignal) {
-  if (!byFollow) room.stopFollow();
-  const entry = maps.find((m) => m.slug === s) ?? maps[0];
+async function loadScene(s: string, request: MapRequest) {
+  const { signal } = request.controller;
+  const entry = maps.find((m) => m.slug === s) ?? (request.follow ? undefined : maps[0]);
   if (!entry) return;
-  grid.reset();
-  if (!$("gridPanel").hidden) closePopovers();
-  editor.invalidate();
   $("loading").hidden = false;
   $("loading").textContent = `加载 ${entry.nameZh}…`;
   try {
     const stage = await prepareScene(entry.slug, site, signal);
     try {
       signal.throwIfAborted();
+      if (request.follow && !request.follow()) return;
       stage.activate();
     } finally {
       stage.release();
     }
+    grid.reset();
+    if (!$("gridPanel").hidden) closePopovers();
     room.mapChanged();
     tools.clearMeasure();
     redrawMarks();
     savePrefs({ map: slug });
     writeHash();
   } catch (err) {
-    if (signal.aborted) return;
+    if (signal.aborted || (request.follow && !request.follow())) return;
     console.error(err);
     const message = `加载失败：${(err as Error).message}`;
     if (!readySlug) {
@@ -324,7 +369,6 @@ async function loadScene(s: string, byFollow: boolean, signal: AbortSignal) {
     $<HTMLSelectElement>("mapSel").value = slug;
     alert(message);
   }
-  $("loading").hidden = true;
 }
 
 function setMode(m: ViewMode, byFollow = false) {

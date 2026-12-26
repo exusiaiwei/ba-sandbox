@@ -381,6 +381,7 @@ export class ReplayPlayer {
     if (!this.replay || !this.frame) return;
     this.fog.refresh3D();
     this.sync3D(true);
+    this.syncSelectionOverlay();
     this.placeLabels();
     this.view.requestRender();
   }

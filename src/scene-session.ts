@@ -27,12 +27,15 @@ export class SceneSession {
 
   private readonly readMap: (slug: string, signal: AbortSignal, source: MapSource) => Promise<MapData>;
   private readonly readScenery: (info: MapInfo, signal: AbortSignal, source: MapSource) => Promise<SceneryData>;
-  private readonly install: (assets: MapAssets & { rules: VisionRules }) => void;
+  private readonly install: (assets: MapAssets & { rules: VisionRules }, rollback?: Bookmark) => void;
+  private readonly bookmark?: () => Bookmark;
 
-  constructor(readMap: SceneSession["readMap"], readScenery: SceneSession["readScenery"], install: SceneSession["install"]) {
+  constructor(readMap: SceneSession["readMap"], readScenery: SceneSession["readScenery"],
+    install: SceneSession["install"], bookmark?: () => Bookmark) {
     this.readMap = readMap;
     this.readScenery = readScenery;
     this.install = install;
+    this.bookmark = bookmark;
   }
 
   get activeBinding() {
@@ -112,11 +115,13 @@ export class SceneSession {
     const current = this.current;
     if (current?.data === next.data && current.binding.rulesRevision === next.binding.rulesRevision
       && sameVisionRules(current.binding.rules, next.binding.rules)) return;
+    // 直到提交前一刻，用户仍可能移动镜头或更换选择。
+    const rollback = current && this.bookmark?.();
     try {
       this.install({ ...next, rules: next.binding.rules });
     } catch (error) {
       // 安装可能已更换地形；用尚未释放的旧数据重建前台。
-      if (current) this.install({ ...current, rules: current.binding.rules });
+      if (current) this.install({ ...current, rules: current.binding.rules }, rollback);
       throw error;
     }
     // 同一份底图可以被两种规则同时引用，离开最后一个引用时才关闭位图。
