@@ -2,6 +2,7 @@
 // 坐标单位米（引擎单位，界面显示距离 × 2），x 向东，y 向南（原点地图左上角）。
 import type { MapData } from "./maps";
 import { helicopterAltitude, helicopterEye, type HelicopterMode } from "./helicopter.ts";
+import type { ReplayMechanicsProfile } from "./replay-mechanics";
 
 export const WATER = 1, FOREST = 2, BUILDING = 4;
 
@@ -70,6 +71,8 @@ export interface ViewshedOptions {
   ringStep?: number;
   /** 可选子步采样间距（米，默认与高程像素一致） */
   sampleStep?: number;
+  mechanics?: ReplayMechanicsProfile;
+  maxDistanceCap?: number;
 }
 
 export interface ViewshedResult {
@@ -86,6 +89,7 @@ export interface LosOptions {
   ignoreA?: readonly RubbleFootprint[];
   ignoreB?: readonly RubbleFootprint[];
   ignoreForest?: boolean;
+  mechanics?: ReplayMechanicsProfile;
 }
 
 export interface LosResult {
@@ -109,16 +113,26 @@ export interface LosResult {
 }
 
 /** 精确等价于 FilterCore 逐 1 m 累加 sum_{n=1..m} max(1, -15 + 0.75n) */
-export function forestTotalCost(m: number): number {
-  if (m <= 21) return Math.max(0, m);
-  return 21 + 0.375 * ((m + 0.5) * (m + 0.5) - 21.5 * 21.5) - 15 * (m - 21);
+export function forestTotalCost(m: number, opacity = FOREST_OPACITY, multiplier = FOREST_MULTIPLAY): number {
+  if (m <= 0) return 0;
+  if (opacity === FOREST_OPACITY && multiplier === FOREST_MULTIPLAY) {
+    if (m <= 21) return m;
+    return 21 + 0.375 * ((m + 0.5) * (m + 0.5) - 21.5 * 21.5) - 15 * (m - 21);
+  }
+  if (multiplier <= 0) return m * Math.max(1, opacity + multiplier);
+  const firstRampStep = Math.max(1, Math.ceil((1 - opacity) / multiplier));
+  const flatSteps = Math.min(m, firstRampStep - 1);
+  const rampSteps = m - flatSteps;
+  if (rampSteps <= 0) return m;
+  const first = flatSteps + 1;
+  return flatSteps + rampSteps * opacity + multiplier * ((first + m) * rampSteps) / 2;
 }
 
 /** 近距豁免由起终点三维距离一次判定。远处目标从观察点第 0 步算到 floor(距离)。 */
-function sightCost(distance: number, forestSteps: number, smokeMeters: number): number {
+function sightCost(distance: number, forestSteps: number, smokeMeters: number, mechanics?: ReplayMechanicsProfile): number {
   if (distance <= MIN_DETECT_DIST) return distance;
   return Math.floor(distance) + 1
-    + (forestTotalCost(forestSteps) - forestSteps)
+    + (forestTotalCost(forestSteps, mechanics?.forestOpacity, mechanics?.forestMultiplier) - forestSteps)
     + (smokeTotalCost(smokeMeters) - smokeMeters);
 }
 
@@ -369,15 +383,17 @@ export class HeightField {
    * - 支持双圈输出（vis = 1 外圈，vis = 2 内圈，对应游戏内 ALT 键双线视野工具）
    */
   viewshed(p: [number, number], eye: number, optics: number, opts: ViewshedOptions = {}): ViewshedResult {
+    const mechanics = opts.mechanics;
     const rays = opts.rays ?? 360;
     const targetH = opts.targetH ?? 2;
     const inBuilding = opts.inBuilding ?? false;
     const ignoreForest = opts.ignoreForest ?? false;
-    const outerMul = Math.max(1 / MAX_ANTI_VISIBLE, opts.outerMul ?? 1);
+    const outerMul = Math.max(1 / (mechanics?.maxAntiVisible ?? MAX_ANTI_VISIBLE), opts.outerMul ?? 1);
     const innerMul = opts.innerMul ?? 0;
 
-    const outerBudget = Math.max(MIN_DETECT_DIST, optics / outerMul);
-    const innerBudget = innerMul > 0 ? Math.max(MIN_DETECT_DIST, optics / innerMul) : 0;
+    const cap = opts.maxDistanceCap ?? Infinity;
+    const outerBudget = Math.min(cap, Math.max(MIN_DETECT_DIST, optics / outerMul));
+    const innerBudget = innerMul > 0 ? Math.min(cap, Math.max(MIN_DETECT_DIST, optics / innerMul)) : 0;
     const scanR = outerBudget;
 
     const ringStep = Math.max(opts.ringStep ?? this.px * 2, scanR / 180);
@@ -471,7 +487,7 @@ export class HeightField {
               // 环形网格按地面距离采样，将累计长度折回该目标的三维射线。
               const step3D = ds * distance / d;
               const forestSteps = startForest + Math.min(Math.floor(distance), Math.round(forest * step3D));
-              const opacityDist = sightCost(distance, forestSteps, smoke * step3D);
+              const opacityDist = sightCost(distance, forestSteps, smoke * step3D, mechanics);
               if (innerBudget > 0 && opacityDist <= innerBudget) seen = 2;
               else if (opacityDist <= outerBudget) seen = 1;
             }
@@ -514,6 +530,7 @@ export class HeightField {
    * 返回物理通视结果、穿林厚度与额外视野消耗、穿烟厚度、发现隐蔽 1 目标所需视野、以及队友点亮时能否隔林射击。
    */
   lineOfSight(a: [number, number], b: [number, number], eyeA = 2, eyeB = 2, opts: LosOptions = {}): LosResult {
+    const mechanics = opts.mechanics;
     const dx = b[0] - a[0], dy = b[1] - a[1];
     const dist = Math.hypot(dx, dy);
     const za = this.ground(a[0], a[1]) + eyeA, zb = this.ground(b[0], b[1]) + eyeB;
@@ -596,9 +613,9 @@ export class HeightField {
     }
 
     const near = distance <= MIN_DETECT_DIST;
-    const forestExtraCost = near ? 0 : forestTotalCost(forestMeters) - forestMeters;
+    const forestExtraCost = near ? 0 : forestTotalCost(forestMeters, mechanics?.forestOpacity, mechanics?.forestMultiplier) - forestMeters;
     const physicalVisible = blockedBy === null;
-    const requiredOptics = physicalVisible ? sightCost(distance, forestMeters, smokeMeters) : Infinity;
+    const requiredOptics = physicalVisible ? sightCost(distance, forestMeters, smokeMeters, mechanics) : Infinity;
     const shootableWhenSpotted = physicalVisible && smokeMeters <= 0.5 && forestMeters <= MAX_SHOOTABLE_FOREST;
     if (physicalVisible && smokeMeters > 0.5 && !near) {
       blockedBy = "烟幕";

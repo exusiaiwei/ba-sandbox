@@ -7,7 +7,7 @@ Freedom Arrow 的 `.bamod` 以 24 张常量表补丁原版数据库。游戏运�
 
 用法（路径按本机实际位置传入）：
 
-  python scripts/build_freedom_arrow.py \
+  python -X utf8 scripts/build_freedom_arrow.py \
     --vanilla <原版解密快照目录> \
     --receipt <游戏目录>/UserData/FreedomArrow/runtime-receipt.json
 
@@ -46,7 +46,10 @@ MOD_VERSION = "0.9.15"
 
 def materialize(vanilla: pathlib.Path, receipt: pathlib.Path, dest: pathlib.Path) -> dict[str, int]:
     """把运行回执回放到原版表，返回最终每张表的行数。"""
-    changes = json.loads(receipt.read_text(encoding="utf-8-sig"))["changes"]
+    record = json.loads(receipt.read_text(encoding="utf-8-sig"))
+    if record.get("package") != "freedomarrow.gameplay" or record.get("version") != MOD_VERSION:
+        raise ValueError(f"需要 Freedom Arrow {MOD_VERSION} 的回执与同版运行配置")
+    changes = record["changes"]
     by: dict[str, dict[str, list[dict]]] = collections.defaultdict(lambda: collections.defaultdict(list))
     for change in changes:
         by[change["table"]][str(change["id"])].append(change)
@@ -92,6 +95,114 @@ def materialize(vanilla: pathlib.Path, receipt: pathlib.Path, dest: pathlib.Path
     return counts
 
 
+def replay_mechanics(db: dict, config: pathlib.Path) -> dict:
+    """回放只需能由单位、改装和弹药 ID 反查的有效参数。"""
+    def read(name):
+        return json.loads((config / name).read_text(encoding="utf-8-sig"))
+
+    detection = read("detection-config.json")
+    heli = read("helicopter-range.json")
+    conquest = read("../FAConquestPrototype/settings.json")
+    # 多个剧本使用同一组区域 UID 和权重，旧版剧本可按完整 UID 集合匹配。
+    weights = []
+    scenarios = {}
+    for name, zones in conquest["MapZoneWeights"].items():
+        if zones not in weights:
+            weights.append(zones)
+        scenarios[name] = weights.index(zones)
+    weapons = {w["Id"]: w for w in db["Weapons"]}
+    ammo = {a["Id"]: a for a in db["Ammunitions"]}
+    abilities = {a["Id"]: a for a in db["Abilities"]}
+    # 同一弹种可能在不同底盘上有不同开火特征，不能从 UI 去重后的武器列表反推。
+    flash = collections.defaultdict(dict)
+    for row in db["WeaponAmmunitions"]:
+        aid, uid = row["AmmunitionId"], row["UnitId"]
+        value = weapons[row["WeaponId"]]["FlashPerShot"]
+        if flash[aid].setdefault(uid, value) != value:
+            raise ValueError(f"单位 {uid} 弹药 {aid} 存在多种闪光值")
+    flash_by_ammo = {aid: next(iter(rows.values())) if len(set(rows.values())) == 1 else rows
+                     for aid, rows in flash.items()}
+
+    # 早期 JRVG-1 回放仍发送 2009951，现表仅保留同一门炮的 2009953 挂载。
+    if 2009951 not in flash_by_ammo and ammo[2009951]["Name"] == ammo[2009953]["Name"]:
+        flash_by_ammo[2009951] = {952: weapons[2009947]["FlashPerShot"]}
+
+    def equipment(ids):
+        result = {}
+        for key in ids:
+            ab = abilities[key]
+            if ab["IsSmoke"]:
+                result["smoke"] = ab["SmokeAmmunitionId"]
+                result["smokeCount"] = ab["SmokeAmmunitionQuantity"]
+            if ab["IsAPS"]:
+                result["aps"] = ab["APSQuantity"]
+            if ab["IsRadar"]:
+                result["radar"] = key
+            if ab["IsDecoy"] and ab["DecoyQuantity"]:
+                result["flares"] = ab["DecoyQuantity"]
+                result["flareDurationMs"] = round(ab["DecoyDuration"] * 1000)
+        return result
+
+    by_unit = collections.defaultdict(list)
+    for row in db["UnitAbilities"]:
+        if abilities[row["AbilityId"]]["IsDefault"]:
+            by_unit[row["UnitId"]].append(row["AbilityId"])
+    mod_units = {m["Id"]: m["UnitId"] for m in db["Modifications"]}
+    controlled = collections.defaultdict(set)
+    by_option = {}
+    slot_size = collections.Counter(o["ModificationId"] for o in db["Options"])
+    for opt in db["Options"]:
+        ids = [opt[k] for k in ("Ability1Id", "Ability2Id", "Ability3Id") if opt.get(k)]
+        uid = mod_units[opt["ModificationId"]]
+        if slot_size[opt["ModificationId"]] == 1:
+            # 编译器省略单选槽，唯一选项仍贡献能力。
+            by_unit[uid].extend(ids)
+        else:
+            controlled[uid].update(ids)
+        if opt.get("ReplaceUnitId"):
+            by_option[opt["Id"]] = {"replacement": opt["ReplaceUnitId"]}
+        elif item := equipment(ids):
+            by_option[opt["Id"]] = item
+    fixed = {uid: equipment(k for k in ids if k not in controlled[uid]) for uid, ids in by_unit.items()}
+    radar = {aid: {"optics": [r["lowAltOptics"], r["highAltOptics"], r["helicopterOpticsMultiplier"]],
+                   "range": [r["lowAltRange"], r["highAltRange"], r["helicopterRangeMultiplier"]]}
+             for r in heli["radar"] for aid in r["abilities"]}
+    return {
+        "conquest": {
+            "weights": weights, "scenarios": scenarios,
+            "scoring": conquest["Scoring"], "contested": conquest["Contested"], "ending": conquest["Ending"],
+            "defaultZoneWeight": conquest["DefaultZoneWeight"], "mapScoreLimits": conquest.get("MapScoreLimits", {}),
+            "deploySeconds": conquest["OnlineDeploySeconds"], "tickSeconds": conquest["TickSeconds"],
+            "openingDelaySeconds": conquest["OpeningDelaySeconds"], "scoreLimit": conquest["ScoreLimit"],
+            "incomePerMinute": conquest["FixedIncomePerMinute"], "startingPoints": read("game-config.json")["DefaultPlayerMoney"],
+            # 0.9.15 Conquest.Settings 中这两项有默认值，正式配置通常省略。
+            "destructionRate": conquest.get("DestructionRate", 0.07),
+            "destructionWindowSeconds": conquest.get("DestructionWindowSeconds", 600),
+        },
+        "detection": {
+            "version": MOD_VERSION,
+            "forestCover": detection["ForestCover"], "buildingCover": detection["BuildingCover"],
+            "forestOpacity": detection["ForestOpacity"], "forestMultiplier": detection["ForestMultiplier"],
+            "maxFlashValue": detection["MaxFlashValue"], "spottedPenalty": detection["SpottedPenalty"],
+            "buildingPenalty": detection["SpottedPenaltyBuildings"],
+            "groundOpticsCaps": read("spotting-caps.json")["OpticsGroundCaps"],
+            # QuietSpotted / SupplyStealth 及原生 FowOfWarConfig 的未覆盖项。
+            "quietSpottedPenalty": 1.2, "quietAfterMs": 10000, "supplyAntiVisible": 0.4,
+            "flashReduction": 0.15, "maxAntiVisible": 1.5, "minDetectDistance": 45,
+        },
+        "flashByAmmo": flash_by_ammo,
+        "units": {uid: item for uid, item in fixed.items() if item},
+        "options": by_option,
+        "smoke": {key: {"r": a["SmokeRadius"], "durMs": round(a["SmokeDuration"] * 1000),
+                        "speed": a["MaxSpeed"] or a["MuzzleVelocity"]}
+                  for key, a in ammo.items() if a["GenerateSmoke"] and a["TrajectoryType"] in (0, 10)},
+        "radar": radar, "radarExempt": heli["radarExempt"], "heliRange": heli["ammo"],
+        "optionMigration": read("option-id-migration.json"),
+        "heliOptics": {f'{r["ground"]:g}/{r["low"]:g}/{r["high"]:g}': r["helicopterOptics"]
+                       for r in heli["sensors"] if r["helicopterOptics"] != r["low"]},
+    }
+
+
 def compile_units(vanilla: pathlib.Path, receipt: pathlib.Path, out: pathlib.Path) -> dict:
     """回执 → 生效表 → 复用原版 build_units 编译 → FA 本地化与图标键。"""
     i18n = json.loads((HERE / "freedom_arrow_i18n.json").read_text(encoding="utf-8"))
@@ -130,10 +241,10 @@ def compile_units(vanilla: pathlib.Path, receipt: pathlib.Path, out: pathlib.Pat
             369,
             118, 139, 140, 176, 330, 321, 420, 426, 427, 431, 432, 433, 434, 435,
             437, 438, 439, 441, 442, 443, 445, 396, 468, 469, 472, 473, 481, 483,
-            481, 485, 486, 489, 490, 491, 492, 493, 494, 495, 496, 497, 710, 711,
+            485, 486, 489, 490, 491, 492, 493, 494, 495, 496, 497, 710, 711,
             713, 360, 451, 456,
         }
-        bu.main()
+        bu.main(include_ammo_ids=True)
         proto = json.loads((stage / "compiled.json").read_text(encoding="utf-8"))
 
     for s in proto["specs"]:
@@ -152,14 +263,24 @@ def compile_units(vanilla: pathlib.Path, receipt: pathlib.Path, out: pathlib.Pat
                 legacy = option_names.get(str(opt["id"]))
                 if legacy:
                     opt["n"] = legacy
+    # 旧版 Z-10K 的 24493 已从 0.9.15 删除。22 次实录出动均为 235 点，
+    # 发射 2017053 / 2017060，与 pla-air-loadouts.json 中的首套挂载一致。
+    z10 = next(u for u in proto["units"] if u["id"] == 913)
+    slot = next(m for m in z10["mods"] if m["id"] == 2017056)
+    if not any(o["id"] == 24493 for o in slot["opts"]):
+        ammo = {w["ammoId"]: w for u in proto["units"] for w in u["weapons"]}
+        default = next(o for o in slot["opts"] if o["id"] == slot["def"])
+        slot["opts"].append({"id": 24493, "n": "AKD-10 / PL-5E（旧版）",
+                             "c": 235 - z10["cost"] + default["c"], "w": [ammo[2017053], ammo[2017060]]})
     data = {
         "gameVersion": GAME_VERSION,
         "modVersion": MOD_VERSION,
         "modName": "Freedom Arrow",
-        "generatedAt": "2026-12-25",
+        "generatedAt": "2026-12-26",
         "specs": proto["specs"],
         "units": proto["units"],
         "artillerySmoke": proto["artillerySmoke"],
+        "mechanics": replay_mechanics(db, receipt.parent),
     }
     out.write_text(json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")), encoding="utf-8")
     return {"tables": counts, "specs": len(data["specs"]), "records": len(data["units"]),

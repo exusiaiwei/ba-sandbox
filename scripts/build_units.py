@@ -205,7 +205,7 @@ def dedup_weapons(ws: list[dict]) -> list[dict]:
     return out
 
 
-def main():
+def main(*, include_ammo_ids=False):
     manifest = json.loads((GAME / "manifest.json").read_text())
     raw = (GAME / "database.json").read_bytes()
     if not manifest.get("game_version") or manifest.get("database_sha256") != hashlib.sha256(raw).hexdigest():
@@ -315,6 +315,8 @@ def main():
                 "g": guided,
                 "at": top_at,
             })
+            if include_ammo_ids:
+                res[-1]["ammoId"] = a["Id"]
         return res
 
     def turret_weapons(uid: int, tid: int, allowed_tids: set[int] | None, visited: set[int] | None = None) -> list[dict]:

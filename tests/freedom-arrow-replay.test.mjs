@@ -26,6 +26,80 @@ const faDb = JSON.parse(readFileSync(new URL("../public/fa/units.json", import.m
 const iconManifest = JSON.parse(readFileSync(new URL("../public/fa/icons/index.json", import.meta.url), "utf8"));
 const defs = new Map(faDb.units.map(u => [u.id, u]));
 
+function storedZip(files) {
+  const locals = [];
+  const central = [];
+  let localOffset = 0;
+  for (const [name, contents] of Object.entries(files)) {
+    const filename = Buffer.from(name);
+    const bytes = Buffer.from(contents);
+    const local = Buffer.alloc(30 + filename.length);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0, 6);
+    local.writeUInt16LE(0, 8);
+    local.writeUInt32LE(bytes.length, 18);
+    local.writeUInt32LE(bytes.length, 22);
+    local.writeUInt16LE(filename.length, 26);
+    filename.copy(local, 30);
+    locals.push(local, bytes);
+
+    const entry = Buffer.alloc(46 + filename.length);
+    entry.writeUInt32LE(0x02014b50, 0);
+    entry.writeUInt16LE(20, 4);
+    entry.writeUInt16LE(20, 6);
+    entry.writeUInt16LE(0, 8);
+    entry.writeUInt16LE(0, 10);
+    entry.writeUInt32LE(bytes.length, 20);
+    entry.writeUInt32LE(bytes.length, 24);
+    entry.writeUInt16LE(filename.length, 28);
+    entry.writeUInt32LE(localOffset, 42);
+    filename.copy(entry, 46);
+    central.push(entry);
+    localOffset += local.length + bytes.length;
+  }
+  const directory = Buffer.concat(central);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(central.length, 8);
+  end.writeUInt16LE(central.length, 10);
+  end.writeUInt32LE(directory.length, 12);
+  end.writeUInt32LE(localOffset, 16);
+  return Buffer.concat([...locals, directory, end]);
+}
+
+test("FA 上传识别优先使用明确元数据，并以 ArrowReplay 的 FA 单位签名兜底", () => {
+  assert.equal(replay.isFreedomArrowReplay({ aaRecorder: "ArrowReplay", aaVersion: "0.7.4-fa.1" }, {}), true);
+  assert.equal(replay.isFreedomArrowReplay({ modName: "Freedom Arrow" }, {}), true);
+  assert.equal(replay.isFreedomArrowReplay({ scenarioName: "Freedom Arrow mission" }, {}), false);
+  assert.equal(replay.isFreedomArrowReplay({ aaRecorder: "ArrowReplay", scenarioName: "自由之箭" }, {}), true);
+  assert.equal(replay.isFreedomArrowReplay({ aaRecorder: "ArrowReplay" }, {
+    Summary: { Participants: [{ Country: 4, Specs: "EhE=" }] }, Details: { UnitInfos: [] },
+  }), true);
+  assert.equal(replay.isFreedomArrowReplay({ aaRecorder: "ArrowReplay", aaVersion: "0.7.4-fast" }, {}), false);
+  assert.equal(replay.isFreedomArrowReplay({ aaRecorder: "ArrowReplay", aaVersion: "0.7.4" }, {
+    Details: { UnitInfos: [{ UnitId: 913 }, { UnitId: 977 }] },
+  }), true);
+  assert.equal(replay.isFreedomArrowReplay({ aaRecorder: "ArrowReplay", aaVersion: "0.7.4" }, {
+    Details: { UnitInfos: [{ UnitId: 300 }, { UnitId: 421 }] },
+  }), false);
+  assert.equal(replay.isFreedomArrowReplay({ aaRecorder: "OtherRecorder" }, {
+    Details: { UnitInfos: [{ UnitId: 913 }, { UnitId: 977 }] },
+  }), false);
+});
+
+test("损坏或异局 FA 结算文件会降级到普通来源识别", async () => {
+  const metadata = JSON.stringify({ fightId: 9, aaRecorder: "ArrowReplay", aaVersion: "0.7.4", scenarioName: "Custom Mission" });
+  const model = JSON.stringify({ Id: 9, ScenarioName: "Custom Mission" });
+  const peek = async match => replay.peekReplayZip(storedZip({ "metadata.json": metadata,
+    "replay_model.json": model, "freedom-arrow/match.json": match }));
+  assert.equal((await peek("{bad json")).header.isFreedomArrow, false);
+  assert.equal((await peek(JSON.stringify({ fight: 10, alpha: 304, bravo: 0 }))).header.isFreedomArrow, false);
+  const valid = await peek(JSON.stringify({ fight: 9, alpha: 304, bravo: 0 }));
+  assert.equal(valid.header.isFreedomArrow, true);
+  assert.deepEqual([valid.header.faMatch.alpha, valid.header.faMatch.bravo], [304, 0]);
+});
+
 /** 模拟回放视图进入 FA 模式所做的事：预取 FA 注册表并临时启用，结束后恢复原版。 */
 async function activateFaForReplay(t) {
   const fetchMock = t.mock.method(globalThis, "fetch", async (input) => {
@@ -49,6 +123,23 @@ test("FA 新专精只在 FA 数据与 FA 回放中生效，原版专精表保持
   assert.equal(faDb.specs.find(s => s.id === 21).shortZh, "中合成");
   assert.equal(faDb.specs.find(s => s.id === 70).shortZh, "轻合成");
   assert.equal(faDb.specs.find(s => s.id === 80).shortZh, "英国");
+});
+
+test("FA 0.9.15 机制包保留胜利条件、雷达参数、能力余量与旧挂载", () => {
+  const { mechanics } = faDb;
+  assert.deepEqual([mechanics.conquest.scoring, mechanics.conquest.contested, mechanics.conquest.ending,
+    mechanics.conquest.openingDelaySeconds, mechanics.conquest.tickSeconds, mechanics.conquest.scoreLimit],
+  ["advantage", "exclude", "score_or_time", 300, 30, 300]);
+  assert.equal(mechanics.detection.version, faDb.modVersion);
+  assert.equal(mechanics.detection.buildingCover, 3.5);
+  assert.equal(mechanics.detection.groundOpticsCaps[1375], 1075);
+  assert.deepEqual(mechanics.radar[58], { optics: [1.5, 2, 1.25], range: [1.5, 1, 1.25] });
+  assert.equal(mechanics.units[902].smoke, 2000194);
+  assert.equal(mechanics.units[902].smokeCount, 1);
+  const z10 = defs.get(913);
+  const oldLoadout = z10.mods[0].opts.find(o => o.id === 24493);
+  assert.ok(oldLoadout);
+  assert.deepEqual(oldLoadout.w.map(w => w.ammoId), [2017053, 2017060]);
 });
 
 test("FA/ArrowReplay 录制包可识别来源、国家队与隐藏班组", { skip: !hasSample }, async (t) => {
@@ -109,7 +200,32 @@ test("大型 FA 回放按真实归属区分玩家与 AI，场景单位可反查�
     ]);
     assert.equal(parsed.units.length, 1858);
     assert.equal(parsed.units.filter(u => u.team === 1).length, 924);
-    assert.equal(parsed.kills.length, 0); // 录制器不写 Details.UnitDeaths；不伪造时间点战损。
+    assert.equal(parsed.kills.length, 959);
+    assert.equal(parsed.kills.filter(k => !k.unscored).length, 902);
+    const { Summary } = await zip.readJSON("replay_model.json");
+    const kd = replay.computeLiveKD(parsed, header.durationMs);
+    for (const { Id, Destructions, Losses } of Summary.Participants) {
+      const row = kd.byPlayer.get(Id);
+      assert.deepEqual([row.kills, row.losses], [Destructions, Losses]);
+      assert.equal(row.spawned, parsed.players.get(Id).unitsSpawned);
+    }
+    assert.deepEqual(kd.byTeam.map(row => [row.kills, row.losses]), [[787, 115], [115, 787]]);
+    assert.equal(parsed.shots.length, 8597 + 3556 + 1032);
+    assert.equal(parsed.shots.filter(s => parsed.unitByNetId.get(s.shooterNetId)?.clientId === 115850).length, 3787);
+    assert.equal(parsed.missiles.filter(m => m.team === 1).length, 491);
+    assert.equal(parsed.supplies.filter(s => s.team === 1).length, 17);
+    assert.equal(parsed.smokes.length, 55);
+    assert.equal(parsed.smokes.filter(s => s.r === 35 && s.endT - s.t === 15000).length, 51);
+    assert.equal(parsed.units.filter(u => u.fa.refundMs !== undefined).length, 684);
+    assert.deepEqual(parsed.unitByNetId.get(448869).fa.radar.slice(0, 2), [
+      { t: 7673, active: true }, { t: 330546, active: false },
+    ]);
+    assert.deepEqual(parsed.unitByNetId.get(450046).fa.shots[0], { t: 364940, flash: 1.4 });
+    assert.equal(parsed.units.filter(u => u.fa.locks.length).length, 647);
+    assert.equal(parsed.kills[0].t, 352745);
+    for (const [time, kills] of [[352744, 0], [352745, 1], [352744, 0]]) {
+      assert.equal(replay.computeLiveKD(parsed, time).byTeam[1].kills, kills);
+    }
 
     // 全量 ID 可查；飞行员/机组已剔除；隐藏场景单位具有实际名称、类别与已部署的原生 SVG。
     const ids = [...new Set(parsed.units.map(u => u.unitId))];

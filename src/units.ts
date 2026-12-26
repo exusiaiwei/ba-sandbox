@@ -3,10 +3,12 @@
 import type { AirLaunch } from "./cruise";
 import type { FlightAmmo } from "./flight";
 import type { HeightField } from "./heightfield";
+import type { FreedomArrowRules } from "./replay-mechanics";
 import { assetUrl } from "./assets.ts";
 import { HELICOPTER_ALTITUDE, helicopterEye } from "./helicopter.ts";
 
 export interface Weapon {
+  ammoId?: number;
   n: string;
   a: string;
   /** 对地、低空、高空射程 */
@@ -196,6 +198,7 @@ interface UnitDataset {
   specs: Spec[];
   gameVersion: string;
   artillerySmoke: SmokeAmmo;
+  mechanics?: FreedomArrowRules;
 }
 
 // Freedom Arrow 回放专用数据包：只有检测到 FA 录制包时才读取，原版流程永远不请求它。
@@ -209,8 +212,15 @@ export async function prepareFreedomArrowUnits(): Promise<void> {
   faLoading ??= (async () => {
     const r = await fetch(assetUrl("fa/units.json"));
     if (!r.ok) throw new Error(`Freedom Arrow 单位数据加载失败：${r.status}`);
-    const d: { gameVersion: string; modName?: string; modVersion?: string; specs: Spec[]; units: UnitDef[]; artillerySmoke: SmokeAmmo } = await r.json();
-    if (!d.modName || d.modName !== "Freedom Arrow" || !d.units?.length) throw new Error("Freedom Arrow 数据包格式不匹配");
+    const d: { gameVersion: string; modName: string; modVersion: string; specs: Spec[]; units: UnitDef[]; artillerySmoke: SmokeAmmo; mechanics: FreedomArrowRules } = await r.json();
+    const rules = d.mechanics;
+    if (d.modName !== "Freedom Arrow" || !d.units?.length || !d.specs?.length || !d.modVersion ||
+        rules?.detection?.version !== d.modVersion || !rules.detection.groundOpticsCaps ||
+        !rules.conquest?.weights?.length || !rules.conquest.scenarios || !rules.conquest.mapScoreLimits ||
+        !rules.flashByAmmo || !rules.units || !rules.options || !rules.optionMigration || !rules.smoke ||
+        !rules.radar || !Array.isArray(rules.radarExempt) || !rules.heliRange || !rules.heliOptics || !d.artillerySmoke) {
+      throw new Error("Freedom Arrow 数据包格式不匹配");
+    }
     const faList = d.units;
     faUnits = {
       defs: new Map(faList.map((u) => [u.id, u])),
@@ -222,9 +232,24 @@ export async function prepareFreedomArrowUnits(): Promise<void> {
       })),
       gameVersion: d.gameVersion,
       artillerySmoke: d.artillerySmoke,
+      mechanics: d.mechanics,
     };
   })().finally(() => { faLoading = null; });
   await faLoading;
+}
+
+/** 解析期间只读本局数据。新回放尚未就绪或被取消时，当前视图仍使用原来的注册表。 */
+export async function replayUnitData(fa: boolean, clientVersion?: string) {
+  if (fa) {
+    await prepareFreedomArrowUnits();
+    return faUnits!;
+  }
+  return {
+    defs: vanillaUnits?.defs ?? defs,
+    specs: vanillaUnits?.specs ?? SPECS,
+    artillerySmoke: replaySmokeAmmo(clientVersion, vanillaUnits?.artillerySmoke ?? artillerySmoke),
+    mechanics: undefined,
+  };
 }
 
 /** 进入 FA 回放时临时启用 FA 注册表；退出时原样恢复原版对象与绑定。 */
@@ -413,7 +438,7 @@ export const RING_COLORS: Record<Ring["kind"], string> = {
 };
 
 /** 射程圈：对地武器按半径合并，制导/攻顶反坦克单独一类；有对空能力时加对空圈；最后是对地视野 */
-export function unitRings(u: UnitDef): Ring[] {
+export function unitRings(u: UnitDef, replay?: { groundVision: number; airRange: (weapon: Weapon) => number }): Ring[] {
   const by = new Map<string, { r: number; names: string[]; kind: Ring["kind"] }>();
   const add = (r: number, kind: Ring["kind"], name: string) => {
     if (r <= 0) return;
@@ -427,10 +452,11 @@ export function unitRings(u: UnitDef): Ring[] {
     // 导弹和炮共用发射器名（如 2A46M-5-01），制导武器标弹药名更好认
     const name = w.g && w.a ? w.a : w.n;
     add(w.r[0], kind, name);
-    add(Math.max(w.r[1], w.r[2]), "air", name);
+    add(replay ? replay.airRange(w) : Math.max(w.r[1], w.r[2]), "air", name);
   }
   const rings = [...by.values()].map((e) => ({ r: e.r, kind: e.kind, label: e.names.slice(0, 2).join(" / ") }));
-  if (u.vision[0] > 0) rings.push({ r: u.vision[0], kind: "vision", label: "视野" });
+  const vision = replay?.groundVision ?? u.vision[0];
+  if (vision > 0) rings.push({ r: vision, kind: "vision", label: "视野" });
   return rings.sort((a, b) => a.r - b.r);
 }
 

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { after, test } from "node:test";
 import { createServer } from "vite";
 
@@ -17,6 +18,9 @@ const {
   sampleUnitStatus,
   parseReplayStream,
   sampleReplayFrame,
+  computeLiveKD,
+  computeSorties,
+  trackUnitDef,
 } = await vite.ssrLoadModule("/src/replay.ts");
 const { describeCrit, renderCritIconsHtml, renderFlankIconsHtml, layoutRoofSquads } = await vite.ssrLoadModule("/src/plate-hud.ts");
 const { loadUnits } = await vite.ssrLoadModule("/src/units.ts");
@@ -59,9 +63,12 @@ function makeRecord(tMs, pkt) {
   return protoBytes(1, rec);
 }
 
-function makeUnitSpawn(netId, clientId, unitId, maxHp, x, z) {
-  const cdata = [...protoVarint(1, unitId), ...protoFloat(6, maxHp)];
-  const prefab = [...new TextEncoder().encode("Unit")];
+function makeUnitSpawn(netId, clientId, unitId, maxHp, x, z, extra = []) {
+  return makeEntitySpawn("Unit", netId, clientId, [...protoVarint(1, unitId), ...protoFloat(6, maxHp), ...extra], x, z);
+}
+
+function makeEntitySpawn(kind, netId, clientId, cdata, x, z) {
+  const prefab = [...new TextEncoder().encode(kind)];
   return [
     0xd2, 0x00, 0x00, 0x00,
     0x01, 0x00, // mask: prefab name present
@@ -319,4 +326,104 @@ test("二进制回放流解码步战车补给(绿/黄/红)、热诱(黄/红)与�
   assert.match(flank.right, /mc-supply sup-3/);
   assert.match(flank.right, /mc-flare flr-2/);
   assert.match(flank.right, /mc-ammo amm-1/);
+});
+
+test("FA 合并主流与 AAO1，按事件回拖状态、战损和退还，BA 忽略旁路", async t => {
+  const registry = await vite.ssrLoadModule("/src/units.ts");
+  const data = readFileSync(new URL("../public/fa/units.json", import.meta.url));
+  const fetchMock = t.mock.method(globalThis, "fetch", async path => {
+    if (path.endsWith("fa/units.json")) return new Response(data);
+    return new Response(readFileSync(new URL("../public/units.json", import.meta.url)));
+  });
+  const base = await loadUnits();
+  fetchMock.mock.resetCalls();
+  const owner = id => protoVarint(4, id);
+  const ability = (kind, remaining) => protoBytes(1, [...protoVarint(1, kind), ...protoVarint(3, remaining)]);
+  const shot = (shooter, target, rounds) => [
+    ...protoVarint(1, 101), ...protoBytes(3, protoBytes(1, [
+      ...protoVarint(3, 19), ...protoVarint(6, target), ...protoVarint(9, rounds),
+    ])), ...owner(shooter),
+  ];
+  const int32 = v => {
+    const bytes = Buffer.alloc(4);
+    bytes.writeInt32LE(v);
+    return [...bytes];
+  };
+  const own = (t, id, code, bytes) => [...int32(t), ...int32(id), code, ...int32(bytes.length), ...bytes];
+  const batch = (id, code, bytes) => {
+    const tag = code === 255 ? [255, 0, 255] : [code];
+    const body = [1, ...encZigzag(id), 1, ...tag, ...encVarint(bytes.length), ...bytes];
+    return [0xd1, 0, body.length & 255, body.length >> 8, ...body];
+  };
+  const death = (victim, killer) => batch(victim, 255, [1, ...int32(killer), 0, 0, 0, 0, 0, 0]);
+  const record = makeRecord;
+  const stream = Uint8Array.from([
+    ...record(0, makeUnitSpawn(11, 1, 10, 20, 100, 100)),
+    ...record(0, makeUnitSpawn(12, 1, 902, 20, 110, 100, protoBytes(13, ability(8, 500)))),
+    ...record(0, makeUnitSpawn(21, 1, 508, 20, 120, 100, [...owner(8), ...protoVarint(15, 1)])),
+    ...record(0, makeUnitSpawn(22, 1, 325, 10, 130, 100, owner(8))),
+    ...record(0, makeUnitSpawn(23, 1, 497, 10, 140, 100, protoVarint(36, 1))),
+    ...record(300, batch(11, 100, [...protoVarint(1, 102), ...protoBytes(3, protoBytes(2, protoVarint(2, 21)))])),
+    ...record(500, batch(11, 100, shot(11, 21, 5))),
+    ...record(550, batch(11, 100, shot(11, 21, 5))),
+    ...record(650, makeEntitySpawn("Missile", 31, 1, shot(21, 11, 4), 120, 100)),
+    ...record(750, batch(21, 10, [...protoVarint(1, 22), ...protoBytes(2, [2])])),
+    ...record(800, batch(11, 100, protoVarint(1, 103))),
+    ...record(1000, makeAbilityPacket(12, 1, 0)),
+    ...record(1400, batch(11, 25, [1])),
+    ...record(2000, death(22, 11)),
+    ...record(2001, death(22, 11)),
+    ...record(2500, death(23, 11)),
+    ...record(3000, death(12, 11)),
+    ...record(3500, batch(21, 18, Array(8).fill(0))),
+    ...record(6000, batch(12, 170, [...ability(1, 1), ...ability(4, 2), ...protoVarint(2, 1)])),
+  ]);
+  const local = Uint8Array.from([
+    ...Buffer.from("AAO1"), ...own(350, 11, 100, shot(11, 21, 5)),
+    ...own(400, 11, 100, shot(11, 21, 3)), ...own(1000, -13, 0, [0xa2, 1, 4, ...f32(14)]),
+    ...own(1600, 11, 100, protoVarint(1, 104)),
+  ]);
+  const zip = {
+    has: key => key === "aa/own.bin" || key === "replay_model.json",
+    readJSON: async () => ({ ClientAlphaIds: [1], ClientBravoIds: [-8] }),
+    readBytes: async key => key === "aa/own.bin" ? local : stream,
+  };
+  const header = { durationMs: 8000, isFreedomArrow: true };
+  const parsed = await parseReplayStream(zip, header, 200);
+  assert.strictEqual(await loadUnits(), base);
+  assert.equal(registry.unitDef(902), undefined);
+  const shooter = parsed.unitByNetId.get(11);
+  const apc = parsed.unitByNetId.get(12);
+  const radar = parsed.unitByNetId.get(21);
+  assert.equal(trackUnitDef(apc).name, "ZBD-04A");
+  assert.deepEqual(parsed.shots.map(s => s.t), [500, 550, 600, 650]);
+  assert.equal(parsed.missiles[0].team, 1);
+  assert.equal(shooter.fa.shots.length, 3);
+  assert.equal(shooter.fa.holdFire.at(-1).active, true);
+  assert.deepEqual(radar.fa.locks, [{ t: 300, end: 800, shooter: 11 }]);
+  assert.deepEqual(radar.fa.radar, [{ t: 0, active: true }, { t: 750, active: false }]);
+  assert.deepEqual(apc.fa.aps, [{ t: 6000, count: 2 }]);
+  assert.equal(apc.ifvSupplyMax, 500);
+  assert.deepEqual([1199, 1200, 1199].map(t => sampleUnitStatus(shooter, t).hp), [20, 14, 20]);
+  assert.deepEqual(parsed.smokes.map(s => [s.r, s.t, s.endT]), [[35, 1000, 16000]]);
+  assert.deepEqual(parsed.units.map(u => u.netId), [11, 12, 21, 23]);
+  assert.equal(parsed.units.at(-1).fa.scenario, true);
+  assert.deepEqual(parsed.kills.map(k => [k.victimNetId, !!k.unscored]), [[22, false], [23, true], [12, true]]);
+  assert.deepEqual([1999, 2000, 1999].map(t => computeLiveKD(parsed, t).byTeam[0].kills), [0, 1, 0]);
+  assert.deepEqual(computeLiveKD(parsed, 4000).byTeam.map(x => [x.spawned, x.alive, x.kills, x.losses, x.exited]),
+    [[2, 1, 1, 0, 0], [1, 0, 0, 1, 1]]);
+  assert.equal(computeSorties(parsed, 4000).totalAlpha, 2);
+  registry.setFreedomArrowUnits(true);
+  try {
+    const ba = await parseReplayStream(zip, { durationMs: 8000 }, 200);
+    assert.equal(ba.fa, undefined);
+    assert.equal(trackUnitDef(ba.unitByNetId.get(12)), undefined);
+    assert.equal(ba.kills.length, 0);
+    assert.equal(ba.shots.length, 0);
+    assert.equal(ba.smokes[0].endT, 31000);
+    assert.equal(ba.unitByNetId.get(11).hpT, undefined);
+    assert.equal(fetchMock.mock.callCount(), 1);
+  } finally {
+    registry.setFreedomArrowUnits(false);
+  }
 });

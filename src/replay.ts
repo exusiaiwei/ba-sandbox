@@ -4,7 +4,11 @@ import { FOREST, MIN_DETECT_DIST, type HeightField, type RubbleFootprint } from 
 import { helicopterEye } from "./helicopter";
 import type { Cap, MapEntry } from "./maps";
 import type { Scenery } from "./scenery";
-import { CAT_ORDER, optionIdsToMods, replaySmokeAmmo, resolveUnit, SPEC_SHORT, unitDef, type UnitDef } from "./units";
+import { CAT_ORDER, optionIdsToMods, replayUnitData, resolveUnit, SPEC_SHORT, unitDef, type UnitDef } from "./units";
+import {
+  activeRadar, FA_CREW, faConquestScores, faEquipment, faOptics, faOwnEvents, faSpotRange, faZoneWeights,
+  flashAt, lastAt, recordFaShot, validFaMatch, type FaMatchRecord, type FaUnitState, type FreedomArrowRules,
+} from "./replay-mechanics";
 import { ZipReader } from "./zip";
 
 export interface ReplayHeader {
@@ -25,14 +29,12 @@ export interface ReplayHeader {
   recordingGameVersion?: string;
   scenarioName?: string;
   isFreedomArrow?: boolean;
+  partialRecording?: boolean;
+  faMatch?: FaMatchRecord;
 }
 
 /** 游戏内全部可玩专精 ID → 规范中文简写（统一复用 units.ts 的 SPEC_SHORT） */
 export const SPEC_ZH: Record<number, string> = SPEC_SHORT;
-/** ArrowReplay 的 FA 玩家卡组可含新增专精；只在识别为 FA 回放时使用，不扩展原版专精表。 */
-const FA_SPEC_ZH: Record<number, string> = { ...SPEC_SHORT, 17: "空军", 18: "重合成", 19: "火箭预备", 20: "两栖", 21: "中合成", 70: "轻合成", 23: "蓝龙", 24: "法国", 25: "德国", 80: "英国" };
-/** FA 回放中飞行员/机组乘员是载具或飞机的内部附属实体，不作为独立单位上屏或计入出动数。 */
-const CREW_ONLY_UNIT_IDS = new Set([322, 323, 324, 325, 326, 327, 487]);
 
 export interface ReplayPlayer {
   id: number;
@@ -57,6 +59,7 @@ export interface GarrisonEvent {
 }
 
 export interface ReplayUnitTrack {
+  fa?: FaUnitState;
   netId: number;
   unitId: number;
   /** 回放原始武器/装备改装选项 ID 列表（来自 replay_model.json Details.UnitInfos.Options 或 0xd2 cdata） */
@@ -159,6 +162,8 @@ export interface SampledSupply {
 }
 
 export interface ReplayKill {
+  /** FA 的场景、友伤、自毁与无来源损失只呈现事件，不计入敌对阵营 K/D。 */
+  unscored?: boolean;
   t: number;
   killerNetId: number;
   victimNetId: number;
@@ -255,6 +260,7 @@ export interface SampledMissile {
 
 export interface ReplayFrame {
   tMs: number;
+  fa?: FreedomArrowRules;
   units: SampledUnit[];
   missiles: SampledMissile[];
   shots: SampledShot[];
@@ -262,13 +268,17 @@ export interface ReplayFrame {
   supplies: SampledSupply[];
   recentKills: ReplayKill[];
   capOwners: (-1 | 0 | 1)[];
-  /** 真正大比分（Victory Points，来自 0x00 0x51 code 13） */
+  /** 原版 Victory Points 或 FA 征服积分。 */
   vp: { alpha: number; bravo: number };
   /** 当前阶段占点领先读条（来自 0x00 0x51 code 12，每阶段清零） */
   phaseTick: { alpha: number; bravo: number };
 }
 
 export interface ParsedReplay {
+  fa?: FreedomArrowRules;
+  /** FA 计时器开始，征服模式再加实际部署时长。中途录制可能没有此事件。 */
+  battleStartMs?: number;
+  conquest?: { durationSeconds: number; finalRecorded: boolean; canEstimate: boolean };
   header: ReplayHeader;
   players: Map<number, ReplayPlayer>;
   units: ReplayUnitTrack[];
@@ -280,6 +290,8 @@ export interface ParsedReplay {
   kills: ReplayKill[];
   capEvents: ReplayCapEvent[];
   capCount: number;
+  /** 剧本的实际区域 UID。地图画点只使用能与标准地图多边形对应的索引。 */
+  faZones?: { id: number; mapIndex?: number }[];
   buildingDestroys: ReplayBuildingDestroy[];
   econ: Map<number, ReplayPlayerEcon>;
   vpScores: ReplayScore[];
@@ -294,13 +306,13 @@ export interface ParsedReplay {
   };
 }
 
-const resolvedTrackCache = new WeakMap<ReplayUnitTrack, UnitDef>();
+const resolvedTrackCache = new WeakMap<ReplayUnitTrack, UnitDef | null>();
 
 /** 解析回放单位的真实改装后属性（带 WeakMap 缓存，60fps 零额外分配） */
 export function trackUnitDef(track: ReplayUnitTrack | undefined): UnitDef | undefined {
   if (!track) return undefined;
   const cached = resolvedTrackCache.get(track);
-  if (cached) return cached;
+  if (cached !== undefined) return cached ?? undefined;
   const base = unitDef(track.unitId);
   if (!base) return undefined;
   const res = resolveUnit(base, track.mods);
@@ -460,6 +472,9 @@ interface RawMeta {
   aaVersion?: string;
   aaGame?: string;
   scenarioName?: string;
+  modName?: string;
+  aaStart?: string;
+  aaEnd?: boolean;
 }
 
 interface RawPlayers {
@@ -468,6 +483,7 @@ interface RawPlayers {
 
 interface RawModel {
   ClientVersion?: string;
+  ScenarioName?: string;
   Id?: number;
   MapId?: number;
   Duration?: number;
@@ -497,6 +513,27 @@ interface RawModel {
   };
 }
 
+/** 版本后缀或模组名优先。旧 ArrowReplay 才使用卡组与单位特征，避免误判原版自定义场景。 */
+export function isFreedomArrowReplay(meta: RawMeta, model: RawModel): boolean {
+  const faName = /\bfreedom[ _-]*arrow(?:replay)?\b|自由之箭/i;
+  if (faName.test(meta.modName ?? "") || meta.modName?.trim().toUpperCase() === "FA" || faName.test(meta.aaRecorder ?? "")) return true;
+  if (/(?:^|[._-])fa(?:[._-]|\d|$)/i.test(meta.aaVersion ?? "")) return true;
+  if (meta.aaRecorder?.trim().toLowerCase() !== "arrowreplay") return false;
+  const scenario = meta.scenarioName || model.ScenarioName || "";
+  if (faName.test(scenario) || /^\[FA\]/i.test(scenario.trim())) return true;
+  for (const p of model.Summary?.Participants ?? []) {
+    const country = Number(p.Country);
+    if (decodeBase64Bytes(p.Specs).some(id =>
+      (country === 2 && id === 23) || (country === 4 && ((id >= 17 && id <= 21) || id === 70)) ||
+      (country === 5 && (id === 24 || id === 25 || id === 80)))) return true;
+  }
+  const faUnitIds = new Set<number>();
+  for (const { UnitId: id } of model.Details?.UnitInfos ?? []) {
+    if ((id >= 901 && id <= 1447) || (id >= 6000 && id <= 6027) || (id >= 7000 && id <= 7053)) faUnitIds.add(id);
+  }
+  return faUnitIds.size >= 2;
+}
+
 function decodeBase64Bytes(s: string | undefined): Uint8Array {
   if (!s) return new Uint8Array(0);
   try {
@@ -514,11 +551,17 @@ export async function peekReplayZip(buf: ArrayBuffer): Promise<{ zip: ZipReader;
   const zip = new ZipReader(new Uint8Array(buf));
   const meta = zip.has("metadata.json") ? await zip.readJSON<RawMeta>("metadata.json") : {};
   const model = zip.has("replay_model.json") ? await zip.readJSON<RawModel>("replay_model.json") : {};
-  const recorderVersion = meta.aaVersion ?? "";
-  const isFreedomArrow = /(?:^|[._\-])fa(?:[._\-]|\d|$)/i.test(recorderVersion) || /自由之箭|freedom\s*arrow/i.test(meta.scenarioName ?? "");
+  const fightId = meta.fightId ?? model.Id ?? 0;
+  let faMatch: FaMatchRecord | undefined;
+  if (zip.has("freedom-arrow/match.json")) {
+    // 附加结算文件可能随中断录制损坏，此时仍可按元数据识别并播放主流。
+    const record = await zip.readJSON<FaMatchRecord>("freedom-arrow/match.json").catch(() => null);
+    if (validFaMatch(record, fightId)) faMatch = record;
+  }
+  const isFreedomArrow = !!faMatch || isFreedomArrowReplay(meta, model);
   const header: ReplayHeader = {
     clientVersion: model.ClientVersion,
-    fightId: meta.fightId ?? model.Id ?? 0,
+    fightId,
     mapSceneName: meta.mapSceneName ?? meta.mapName ?? "",
     mapName: meta.mapName ?? meta.mapSceneName ?? "",
     mapId: meta.mapId ?? model.MapId ?? 0,
@@ -531,8 +574,10 @@ export async function peekReplayZip(buf: ArrayBuffer): Promise<{ zip: ZipReader;
     recorder: meta.aaRecorder,
     recorderVersion: meta.aaVersion,
     recordingGameVersion: meta.aaGame,
-    scenarioName: meta.scenarioName,
+    scenarioName: meta.scenarioName ?? (isFreedomArrow ? model.ScenarioName : undefined),
     isFreedomArrow,
+    ...(faMatch && { faMatch }),
+    ...(isFreedomArrow && (meta.aaStart === "InProcess" || meta.aaEnd === false) && { partialRecording: true }),
   };
   return { zip, header };
 }
@@ -544,6 +589,7 @@ export function replaySourceLabel(header: Pick<ReplayHeader, "isFreedomArrow" | 
 }
 
 interface MutableUnit {
+  fa?: FaUnitState;
   netId: number;
   unitId: number;
   optionIds: number[];
@@ -636,7 +682,7 @@ function pointInPoly(x: number, y: number, poly: [number, number][]): boolean {
 
 /** 第二阶段：完整解码 stream/session.bin，按当前地图高度 mapH 将 Unity (x, z) 转换为沙盘 (x, mapH - z) */
 export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, mapH: number, caps: Cap[] = []): Promise<ParsedReplay> {
-  const artillerySmoke = replaySmokeAmmo(header.clientVersion);
+  const { defs, artillerySmoke, mechanics: fa, specs } = await replayUnitData(header.isFreedomArrow === true, header.clientVersion);
   const playersJson = zip.has("players.json") ? await zip.readJSON<RawPlayers>("players.json") : {};
   const model = zip.has("replay_model.json") ? await zip.readJSON<RawModel>("replay_model.json") : {};
   const sb = await zip.readBytes("stream/session.bin");
@@ -684,7 +730,8 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
   }
   // ArrowReplay / Freedom Arrow 录制包常没有 players.json，Participants 也包含负 ID 的 AI。
   // 仅在识别到 FA 录制器时补建这些玩家、国家与新增专精，原版回放保持上面的原始路径。
-  if (header.isFreedomArrow) {
+  if (fa) {
+    const specNames = new Map(specs.map(s => [s.id, s.shortZh]));
     const countryLabel = (c: number | string | undefined): string => {
       const code = typeof c === "number" ? c : /^\d+$/.test(String(c ?? "").trim()) ? Number(c) : NaN;
       if (code === 1) return "俄罗斯";
@@ -720,7 +767,7 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
       if (part.OldRating) pl.elo = Math.round(part.OldRating);
       const spNames: string[] = [];
       for (const id of decodeBase64Bytes(part.Specs)) {
-        const zh = FA_SPEC_ZH[id];
+        const zh = specNames.get(id);
         if (zh && !spNames.includes(zh)) spNames.push(zh);
       }
       pl.specs = spNames;
@@ -734,6 +781,7 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
   }
 
   const teamOf = (clientId: number): 0 | 1 => players.get(clientId)?.team ?? 0;
+  const faOwner = (id: number) => players.has(id) || id >= 1000 ? id : -id;
 
   const unitsMap = new Map<number, MutableUnit>();
   const missilesMap = new Map<number, MutableMissile>();
@@ -742,7 +790,7 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
   const shots: ReplayShot[] = [];
   const smokes: ReplaySmoke[] = [];
   const kills: ReplayKill[] = [];
-  const vpScores: ReplayScore[] = [{ t: 0, alpha: 0, bravo: 0 }];
+  let vpScores: ReplayScore[] = [{ t: 0, alpha: 0, bravo: 0 }];
   const phaseScores: ReplayScore[] = [];
   const rawCaps: { t: number; zoneId: number; owner: -1 | 0 | 1; clientId: number }[] = [];
   const rawBldDestroys: { t: number; bldHash: number; killerNetId: number }[] = [];
@@ -756,6 +804,45 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
   let transformFrames = 0;
   let artySmokes = 0;
   let maxT = header.durationMs;
+  let waitingForBattle = false;
+  let battleStartMs: number | undefined;
+  let durationSeconds = 0;
+  let nativeDuration = 0;
+  const zoneIds = new Set<number>();
+  const zoneTeams = new Map<number, 0 | 1>();
+
+  // FA 联机剧本的 Team ID 并不固定。GameMode 消息 4 同步场景据点 UID 和 TeamSide。
+  const readZoneSetup = (payload: Uint8Array, t: number) => {
+    const ownership = new Map<number, number>();
+    for (const field of parseProto(payload)) {
+      if (!field.b) continue;
+      const entry = parseProto(field.b);
+      const id = entry.find(f => f.fn === 1)?.v;
+      if (id === undefined) continue;
+      if (field.fn === 1) {
+        zoneIds.add(id);
+        const zone = entry.find(f => f.fn === 2)?.b;
+        const owner = zone && parseProto(zone).find(f => f.fn === 2)?.v;
+        if (owner !== undefined) ownership.set(id, owner);
+      }
+      if (field.fn === 2) {
+        const side = entry.find(f => f.fn === 2)?.v;
+        if (side === 0 || side === 1) zoneTeams.set(id, side);
+      }
+    }
+    for (const [zoneId, teamId] of ownership) {
+      const owner = zoneTeams.get(teamId);
+      if (owner !== undefined) rawCaps.push({ t, zoneId, owner, clientId: 0 });
+    }
+  };
+
+  const readFaSetup = (code: number, payload: Uint8Array, t: number) => {
+    if (code === 4) readZoneSetup(payload, t);
+    if (code === 1) {
+      const mode = parseProto(payload).find(f => f.fn === 2)?.b;
+      if (mode) nativeDuration = parseProto(mode).find(f => f.fn === 1)?.v ?? 0;
+    }
+  };
 
   const pushUnitKf = (u: MutableUnit, tMs: number, force = false) => {
     const sx = u.px;
@@ -813,26 +900,308 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
     }
   };
 
-  const parseWeaponShotAmmo = (buf: Uint8Array, start: number, end: number, fallbackNet: number, tMs: number) => {
+  // 弹药同步、直发和导弹生成都使用 WeaponMessage。原版只在直发包中生成弹道。
+  const activeLocks = new Map<string, { t: number; end: number; shooter: number }>();
+  const lastShots = new Map<string, { t: number; source: string }>();
+  const parseWeaponEvent = (
+    buf: Uint8Array, start: number, end: number, fallbackNet: number, tMs: number,
+    source: "route" | "batch" | "missile" | "own",
+  ) => {
     const pf = parseProto(buf, start, end);
-    let code = 0;
+    let code = 0, index = 0;
     let shooter = fallbackNet;
     let inner: Uint8Array | undefined;
     for (const f of pf) {
       if (f.fn === 1 && f.v !== undefined) code = f.v;
+      else if (f.fn === 2 && f.v !== undefined) index = f.v;
       else if (f.fn === 3 && f.b) inner = f.b;
-      else if (f.fn === 4 && f.v !== undefined && f.v > 0) shooter = f.v;
+      else if (f.fn === 4 && f.v !== undefined && f.v > 0 && (fa || source !== "route")) shooter = f.v;
+    }
+    const u = unitsMap.get(shooter);
+    if (fa && u && (code === 102 || code === 103 || code === 104)) {
+      const key = shooter + "/" + index;
+      const previous = activeLocks.get(key);
+      if (previous) {
+        previous.end = tMs;
+        activeLocks.delete(key);
+      }
+      if (code === 102 && inner) {
+        const target = parseProto(inner).find(f => f.fn === 2)?.b;
+        const id = target && parseProto(target).find(f => f.fn === 2)?.v;
+        const enemy = id ? unitsMap.get(id) : undefined;
+        if (enemy?.fa && enemy.team !== u.team) {
+          const lock = { t: tMs, end: Infinity, shooter };
+          activeLocks.set(key, lock);
+          enemy.fa.locks.push(lock);
+        }
+      }
+      return;
     }
     if (code !== 101 || !inner) return;
-    const shotBuf = parseProto(inner).find((f) => f.fn === 1 && f.b)?.b;
+    const shotBuf = parseProto(inner).find(f => f.fn === 1 && f.b)?.b;
     if (!shotBuf) return;
-    let ammoId = 0;
-    let ammoRem = 0;
+    let targetNetId = 0, weaponSlot = 0, ammoRem = 0, pitchDeg = 315;
+    let gx = 0, gy = 0;
     for (const f of parseProto(shotBuf)) {
-      if (f.fn === 3 && f.v !== undefined) ammoId = f.v;
+      if (f.fn === 1 && f.f !== undefined) pitchDeg = f.f;
+      else if (f.fn === 3 && f.v !== undefined) weaponSlot = f.v;
+      else if (f.fn === 5 && f.b?.length && (fa || source === "route")) {
+        gx = 0;
+        gy = mapH;
+        for (const g of parseProto(f.b)) {
+          if (g.fn === 1 && g.f !== undefined) gx = g.f;
+          else if (g.fn === 3 && g.f !== undefined) gy = mapH - g.f;
+        }
+      } else if (f.fn === 6 && f.v !== undefined) targetNetId = f.v;
       else if (f.fn === 9 && f.v !== undefined) ammoRem = f.v;
     }
-    if (ammoId > 0) recordAmmo(unitsMap.get(shooter), tMs, ammoId, ammoRem);
+    if (fa && u?.fa) {
+      // 跨通道回显只记一次，同通道连发、齐射完整保留。
+      const key = [shooter, index, weaponSlot, ammoRem, targetNetId, gx, gy].join("/");
+      const last = lastShots.get(key);
+      if (last && last.source !== source && Math.abs(tMs - last.t) <= 500) return u;
+      lastShots.set(key, { t: tMs, source });
+      recordFaShot(fa, u.fa, u.unitId, weaponSlot, tMs);
+    }
+    if (weaponSlot > 0) recordAmmo(u, tMs, weaponSlot, ammoRem);
+    if (!fa && source !== "route") return;
+    if (targetNetId > 0 || (gx !== 0 && gy !== 0)) {
+      shots.push({ t: tMs, shooterNetId: shooter, targetNetId, gx, gy, weaponSlot });
+    }
+    const smSpec = artillerySmoke[weaponSlot] ?? fa?.smoke[weaponSlot];
+    if (smSpec && u && (!fa || smSpec.speed > 0) && gx !== 0 && gy !== 0) {
+      const dist = Math.hypot(gx - u.px, gy - (mapH - u.pz));
+      const elevDeg = Math.max(15, Math.min(78, pitchDeg > 180 ? 360 - pitchDeg : Math.abs(pitchDeg) || 45));
+      const vHoriz = Math.max(45, smSpec.speed * Math.cos((elevDeg * Math.PI) / 180));
+      const flightMs = Math.round(Math.max(1500, Math.min(24000, (dist / vHoriz) * 1000)));
+      const landT = tMs + flightMs;
+      smokes.push({
+        t: landT, endT: landT + smSpec.durMs, x: gx, y: gy, r: smSpec.r,
+        unitNetId: shooter, team: u.team, source: "arty",
+      });
+      artySmokes++;
+    }
+    return u;
+  };
+
+  const readFaCommand = (netId: number, code: number, data: Uint8Array, tMs: number) => {
+    const u = unitsMap.get(netId);
+    if (!u?.fa) return;
+    if (code === 18 && data.length === 8) {
+      u.fa.refundMs ??= tMs;
+    } else if (code === 255 && data.length === 11 && (data[0] === 1 || data[0] === 2)) {
+      if (u.fa.deathMs !== undefined) return;
+      u.fa.deathMs = tMs;
+      const killer = new DataView(data.buffer, data.byteOffset, data.length).getInt32(1, true);
+      if (!deathByVictim.has(netId)) u.killerNetId = killer;
+    } else if (code === 25 && data.length) {
+      u.fa.holdFire.push({ t: tMs, active: (data[0] & 1) !== 0 });
+    } else if (code === 10 && u.fa.equipment.radar) {
+      const fields = parseProto(data);
+      if (fields.find(f => f.fn === 1)?.v !== 22) return;
+      // RemoteRadarSwitchCommand 读取两个位，第一位才是开关，第二位表示下发命令。
+      const command = fields.find(f => f.fn === 2)?.b;
+      if (!command?.length) return;
+      const active = (command[0] & 1) !== 0;
+      if (active !== u.fa.radar.at(-1)?.active) u.fa.radar.push({ t: tMs, active });
+    }
+  };
+
+  const readVars = (netId: number, pkt: Uint8Array, oP: number, pEnd: number, tMs: number,
+    pdv = new DataView(pkt.buffer, pkt.byteOffset, pkt.byteLength)) => {
+    if (pEnd - oP >= 3 && pkt[oP] === 0xa2) {
+      const sp = suppliesMap.get(netId);
+      const u = sp ? undefined : unitsMap.get(netId);
+      if (sp || u) {
+        let j = oP + 1;
+        while (j + 2 <= pEnd) {
+          const key = pkt[j];
+          const len = pkt[j + 1];
+          j += 2;
+          if (j + len > pEnd) break;
+          if (u?.fa && key === 6 && len === 1) u.fa.lowAltitude.push({ t: tMs, active: pkt[j] !== 0 });
+          if (len === 4) {
+            const val = pdv.getFloat32(j, true);
+            if (sp && key === 3 && Number.isFinite(val) && val >= 0 && val <= 100000) {
+              const lastT = sp.ptT[sp.ptT.length - 1];
+              const lastV = sp.ptV[sp.ptV.length - 1];
+              if (Math.abs(val - lastV) >= 25 || tMs - lastT >= 1000) {
+                sp.ptT.push(tMs);
+                sp.ptV.push(val);
+              }
+            } else if (u && key === 1 && Number.isFinite(val) && val >= 0 && val <= 100000) {
+              const prevV = u.hpV.length ? u.hpV[u.hpV.length - 1] : -1;
+              if (prevV < 0 || Math.abs(val - prevV) >= 0.05 || (val === 0 && prevV !== 0)) {
+                u.hpT.push(tMs);
+                u.hpV.push(val);
+              }
+            } else if (u?.fa && key === 4 && Number.isFinite(val) && val >= 0) {
+              u.fa.fuel.push({ t: tMs, seconds: val });
+            } else if (u && key === 5 && Number.isFinite(val) && val >= 0 && val <= 10000) {
+              const prevLen = u.stressV.length;
+              const prevV = prevLen ? u.stressV[prevLen - 1] : 0;
+              const prevT = prevLen ? u.stressT[prevLen - 1] : -1;
+              const prevTier = prevV >= 800 ? 2 : prevV >= 500 ? 1 : 0;
+              const curTier = val >= 800 ? 2 : val >= 500 ? 1 : 0;
+              if (
+                prevTier !== curTier
+                || (val === 0 && prevV > 0)
+                || (val > 0 && prevLen === 0)
+                || Math.abs(val - prevV) >= 15
+                || (prevT >= 0 && tMs - prevT >= 1000 && Math.abs(val - prevV) >= 1)
+              ) {
+                u.stressT.push(tMs);
+                u.stressV.push(val);
+              }
+            } else if (u && key === 8 && Number.isFinite(val) && val >= -10 && val <= 100000) {
+              // 步战车/装甲车随车步兵补给池（常见初值 250 / 400 / 800）
+              const clamped = val <= 0.05 ? 0 : val;
+              if (u.ifvSupplyMax <= 0 && clamped > 0) u.ifvSupplyMax = clamped;
+              else if (clamped > u.ifvSupplyMax) u.ifvSupplyMax = clamped;
+              const maxS = u.ifvSupplyMax;
+              const prevLen = u.ifvSupplyV.length;
+              const prevV = prevLen ? u.ifvSupplyV[prevLen - 1] : -1;
+              const tierOf = (v: number) => (v <= 0.5 ? 3 : maxS > 0 && v <= maxS * 0.3 ? 2 : 1);
+              if (prevLen === 0 || tierOf(clamped) !== tierOf(prevV) || Math.abs(clamped - prevV) >= 5) {
+                u.ifvSupplyT.push(tMs);
+                u.ifvSupplyV.push(clamped);
+              }
+            }
+          }
+          j += len;
+        }
+      }
+    }
+  };
+
+  const readRoute = (netId: number, ext: number, pkt: Uint8Array, o2: number, plEnd: number, tMs: number,
+    source: "route" | "own" | "spawn" = "route") => {
+    if (fa && (ext === 10 || ext === 18 || ext === 25 || ext === 255)) {
+      readFaCommand(netId, ext, pkt.subarray(o2, plEnd), tMs);
+    } else if (ext === 0x18 && o2 < pkt.length) {
+      // NetworkUnitService.SendUnitGetCriticalEffect：空串清零，非空为四部件损伤 JSON
+      const u = unitsMap.get(netId);
+      if (u) {
+        const [jsonLen, jStart] = readVarint(pkt, o2);
+        let bits = -1;
+        if (jsonLen === 0) {
+          bits = 0;
+        } else if (jStart + jsonLen <= pkt.length) {
+          try {
+            const obj = JSON.parse(td.decode(pkt.subarray(jStart, jStart + jsonLen))) as Record<string, unknown>;
+            bits = packCrit(obj.Targeting, obj.Loading, obj.Optics, obj.Mobility);
+          } catch {
+            bits = -1;
+          }
+        }
+        if (bits >= 0) {
+          const prev = u.critV.length ? u.critV[u.critV.length - 1] : 0;
+          if (bits !== prev) {
+            u.critT.push(tMs);
+            u.critV.push(bits);
+          }
+        }
+      }
+    } else if (ext === 0x64) {
+      if (source !== "spawn") parseWeaponEvent(pkt, o2, plEnd, netId, tMs, source);
+    } else if (ext === 0xaa) {
+      // UnitAbility -> Smoke (1)。注：单位在补给点补充烟幕弹时也会发 type=1，此时剩余数量 count 增加而非减少
+      const pf = parseProto(pkt, o2, plEnd);
+      const onlySync = source === "spawn" || (fa && pf.some(f => f.fn === 2 && f.v === 1));
+      // FA 补给会把多种能力放在同一包，OnlySyncCount 只刷新库存。
+      const abilities = pf.filter(f => f.fn === 1 && f.b);
+      for (const field of fa ? abilities : abilities.slice(0, 1)) {
+        const abBuf = field.b!;
+        const ap = parseProto(abBuf);
+        const ability = ap.find((f) => f.fn === 1)?.v ?? 0;
+        const count = ap.find((f) => f.fn === 3)?.v ?? 0;
+        const u = unitsMap.get(netId);
+        if (!u) continue;
+        if (u.fa) {
+          const stock = ability === 1 ? u.fa.smoke : ability === 4 ? u.fa.aps : undefined;
+          if (stock && stock.at(-1)?.count !== count) stock.push({ t: tMs, count });
+          if (!onlySync || source === "spawn") {
+            const active = ap.some(f => f.fn === 2 && f.v === 1);
+            if (ability === 3) u.fa.sprint.push({ t: tMs, active });
+            if (ability === 5) u.fa.afterburner.push({ t: tMs, active });
+            if (ability === 6) u.fa.altitudeCommand.push({ t: tMs, active });
+            if (!onlySync && (ability === 2 || ability === 7)) u.fa.decoy.push({ t: tMs, active: ability === 2 });
+            if (ability === 8) u.fa.resupply.push({ t: tMs, active });
+          }
+        }
+        if (ability === 1) {
+          if (!onlySync) {
+            const sx = u.px;
+            const sy = mapH - u.pz;
+            const prev = lastSmokeByUnit.get(netId);
+            if (!fa && prev && count > prev.count) {
+              // 烟幕弹药补给，不生成烟幕
+              prev.count = count;
+            } else if (!prev || tMs - prev.t >= 4000 || Math.hypot(sx - prev.x, sy - prev.y) >= 18) {
+              lastSmokeByUnit.set(netId, { t: tMs, x: sx, y: sy, count });
+              const def = defs?.get(u.unitId);
+              const smoke = fa?.smoke[u.fa?.equipment.smoke ?? 0];
+              smokes.push({
+                t: tMs,
+                endT: tMs + (smoke?.durMs ?? 30000),
+                x: sx,
+                y: sy,
+                r: smoke?.r ?? (def?.type === "Infantry" ? 30 : 35),
+                unitNetId: netId,
+                team: u.team,
+                source: "unit",
+              });
+            } else {
+              prev.count = count;
+            }
+          }
+        } else if (u.fa && ability === 8 && !u.ifvSupplyT.length && count > 0) {
+          u.ifvSupplyMax = count;
+          u.ifvSupplyT.push(tMs);
+          u.ifvSupplyV.push(count);
+        } else if (ability === 2) {
+          // 飞机/直升机热诱（Flares）：fn3 为剩余发数，缺省为 0（打光）；首次释放即为满载 - 1
+          if (u.flareMax <= 0) u.flareMax = onlySync ? count : count + 1;
+          else if (count > u.flareMax) u.flareMax = count;
+          const prev = u.flareV.length ? u.flareV[u.flareV.length - 1] : -1;
+          if (count !== prev) {
+            u.flareT.push(tMs);
+            u.flareV.push(Math.min(65535, count));
+          }
+        }
+      }
+    } else if (ext === 0x32 || ext === 0x33) {
+      // LoadUnit (0x32) / UnloadUnit (0x33)
+      const u = unitsMap.get(netId);
+      if (u) {
+        if (ext === 0x33) {
+          u.garrison.push({ t: tMs, inBuilding: false, inTransport: false });
+        } else {
+          const pf = parseProto(pkt, o2, plEnd);
+          const cBuf = pf.find((f) => f.fn === 1 && f.b)?.b;
+          const kind = cBuf ? (parseProto(cBuf).find((f) => f.fn === 2)?.v ?? 0) : 0;
+          u.garrison.push({ t: tMs, inBuilding: kind === 2, inTransport: kind !== 2 });
+        }
+      }
+    }
+  };
+
+  const own = fa && zip.has("aa/own.bin") ? faOwnEvents(await zip.readBytes("aa/own.bin")) : undefined;
+  let nextOwn = own?.next().value;
+  const drainOwn = (until: number) => {
+    while (nextOwn && nextOwn.t <= until) {
+      const { t, netId, code, data } = nextOwn;
+      if (netId === -1) {
+        const room = parseProto(data);
+        const setup = room.find(f => f.fn === 2)?.b;
+        if (setup) readFaSetup(room.find(f => f.fn === 1)?.v ?? 0, setup, t);
+      } else if (code === 0) {
+        readVars(netId, data, 0, data.length, t);
+      } else {
+        readRoute(netId, code, data, 0, data.length, t, "own");
+      }
+      nextOwn = own!.next().value;
+    }
   };
 
   while (pos < n) {
@@ -865,6 +1234,8 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
         break;
       }
     }
+    // 同毫秒先处理主流的实体生成，再投递延迟后的本地事件。
+    if (nextOwn) drainOwn(tMs - 1);
     records++;
     if (tMs > maxT) maxT = tMs;
     if (!pkt || pkt.length < 4) continue;
@@ -924,16 +1295,19 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
           else if (f.fn === 30 && f.v !== undefined && !cost) cost = f.v;
         }
         const optionIds = info?.Options?.length ? [...info.Options] : cdataOpts;
-        if (header.isFreedomArrow && CREW_ONLY_UNIT_IDS.has(unitId)) continue;
+        if (fa) {
+          for (let i = 0; i < optionIds.length; i++) optionIds[i] = fa.optionMigration[optionIds[i]] ?? optionIds[i];
+        }
         let owner = det?.ClientId ?? clientId;
         if (header.isFreedomArrow && !det && cdataOwner > 0) {
           // 原版回放的 Details.Units 直接给出 ClientId；ArrowReplay 的 Details 为空。
           // 实测服务器/主机代发的 AI 实体在包头写的是生成者（常为房主），cdata.fn4 才写真正的 AI 编号：
           // 人类玩家为自己 11 万多的正 clientId，Bot 为 |负数 Id|（如 8 → -8、6 → -6）。
           // 场景自带的平民/友军 AI 还可能使用不在参赛名单里的小编号，统一映射到负的内部归属。
-          if (players.has(cdataOwner)) owner = cdataOwner;
-          else if (players.has(-cdataOwner)) owner = -cdataOwner;
-          else if (cdataOwner < 1000) owner = -cdataOwner;
+          owner = faOwner(cdataOwner);
+        } else if (fa && !det && cf.some(f => f.fn === 36 && f.v === 1)) {
+          // 编辑器预置的无主单位省略 OwnerId，连接 ID 仍会写成房主。
+          owner = 0;
         }
         const team = teamOf(owner);
         const death = deathByVictim.get(netId);
@@ -962,17 +1336,32 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
           flareMax: 0, flareT: [], flareV: [],
           ammoRem: new Map(), ammoT: [], ammoV: [],
         };
+        if (fa) {
+          const equipment = faEquipment(fa, unitId, optionIds, defs?.get(unitId));
+          const active = cf.some(f => f.fn === 15 && f.v === 1);
+          const hold = cf.some(f => f.fn === 21 && f.v === 1);
+          const fuel = cf.find(f => f.fn === 10)?.f;
+          u.fa = {
+            equipment, scenario: !players.has(owner), radar: [{ t: tMs, active }],
+            holdFire: [{ t: tMs, active: hold }], sprint: [], afterburner: [], resupply: [],
+            smoke: [], aps: [], decoy: [], lowAltitude: [], altitudeCommand: [], shots: [], locks: [],
+            fuel: fuel === undefined ? [] : [{ t: tMs, seconds: fuel }],
+          };
+          u.flareMax = equipment.flares ?? 0;
+        }
         pushUnitKf(u, tMs, true);
         unitsMap.set(netId, u);
+        const abilities = fa && cf.find(f => f.fn === 13)?.b;
+        if (abilities) readRoute(netId, 170, abilities, 0, abilities.length, tMs, "spawn");
         const pl = players.get(owner);
-        if (pl) pl.unitsSpawned++;
+        if (pl && !(fa && FA_CREW[unitId])) pl.unitsSpawned++;
       } else if (prefab === "Supply") {
         const cf = parseProto(cdata);
         let pts = 0;
         let owner = clientId;
         for (const f of cf) {
           if (f.fn === 1 && f.f !== undefined) pts = f.f;
-          else if (f.fn === 9 && f.v !== undefined && f.v > 0) owner = f.v;
+          else if (f.fn === 9 && f.v !== undefined && f.v > 0) owner = fa ? faOwner(f.v) : f.v;
         }
         suppliesMap.set(netId, {
           netId,
@@ -990,11 +1379,11 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
         });
       } else {
         // 导弹生成 cdata 中内嵌 WeaponMessage（fn4=发射者 netId，fn3->fn1->fn3=弹药ID / fn9=剩余发数）
-        if (cdata.length > 0) parseWeaponShotAmmo(cdata, 0, cdata.length, 0, tMs);
+        const shooter = cdata.length ? parseWeaponEvent(cdata, 0, cdata.length, 0, tMs, "missile") : undefined;
         const m: MutableMissile = {
           netId,
-          clientId,
-          team: teamOf(clientId),
+          clientId: shooter?.clientId ?? clientId,
+          team: shooter?.team ?? teamOf(clientId),
           spawnMs: tMs,
           despawnMs: -1,
           px, py, pz,
@@ -1025,7 +1414,7 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
           const evEnd = oS + sz;
           if (evEnd > pkt.length) { off = pkt.length; break; }
           if (code === 100) {
-            parseWeaponShotAmmo(pkt, oS, evEnd, netId, tMs);
+            parseWeaponEvent(pkt, oS, evEnd, netId, tMs, "batch");
           } else if (code === 181) {
             for (const f of parseProto(pkt, oS, evEnd)) {
               if (f.fn !== 1 || !f.b) continue;
@@ -1047,6 +1436,9 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
                 if (aid > 0) recordAmmo(u, tMs, aid, rem);
               }
             }
+          } else if (fa && (code === 10 || code === 18 || code === 24 || code === 25 ||
+                           code === 50 || code === 51 || code === 170 || code === 255)) {
+            readRoute(netId, code, pkt, oS, evEnd, tMs);
           }
           off = evEnd;
         }
@@ -1143,66 +1535,7 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
         const [plen, oP] = readVarint(pkt, oN);
         const pEnd = Math.min(pkt.length, oP + plen);
         const netId = zigzag(nidR);
-        if (plen >= 3 && pkt[oP] === 0xa2) {
-          const sp = suppliesMap.get(netId);
-          const u = sp ? undefined : unitsMap.get(netId);
-          if (sp || u) {
-            let j = oP + 1;
-            while (j + 2 <= pEnd) {
-              const key = pkt[j];
-              const len = pkt[j + 1];
-              j += 2;
-              if (j + len > pEnd) break;
-              if (len === 4) {
-                const val = pdv.getFloat32(j, true);
-                if (sp && key === 3 && Number.isFinite(val) && val >= 0 && val <= 100000) {
-                  const lastT = sp.ptT[sp.ptT.length - 1];
-                  const lastV = sp.ptV[sp.ptV.length - 1];
-                  if (Math.abs(val - lastV) >= 25 || tMs - lastT >= 1000) {
-                    sp.ptT.push(tMs);
-                    sp.ptV.push(val);
-                  }
-                } else if (u && key === 1 && Number.isFinite(val) && val >= 0 && val <= 100000) {
-                  const prevV = u.hpV.length ? u.hpV[u.hpV.length - 1] : -1;
-                  if (prevV < 0 || Math.abs(val - prevV) >= 0.05 || (val === 0 && prevV !== 0)) {
-                    u.hpT.push(tMs);
-                    u.hpV.push(val);
-                  }
-                } else if (u && key === 5 && Number.isFinite(val) && val >= 0 && val <= 10000) {
-                  const prevLen = u.stressV.length;
-                  const prevV = prevLen ? u.stressV[prevLen - 1] : 0;
-                  const prevT = prevLen ? u.stressT[prevLen - 1] : -1;
-                  const prevTier = prevV >= 800 ? 2 : prevV >= 500 ? 1 : 0;
-                  const curTier = val >= 800 ? 2 : val >= 500 ? 1 : 0;
-                  if (
-                    prevTier !== curTier
-                    || (val === 0 && prevV > 0)
-                    || (val > 0 && prevLen === 0)
-                    || Math.abs(val - prevV) >= 15
-                    || (prevT >= 0 && tMs - prevT >= 1000 && Math.abs(val - prevV) >= 1)
-                  ) {
-                    u.stressT.push(tMs);
-                    u.stressV.push(val);
-                  }
-                } else if (u && key === 8 && Number.isFinite(val) && val >= -10 && val <= 100000) {
-                  // 步战车/装甲车随车步兵补给池（常见初值 250 / 400 / 800）
-                  const clamped = val <= 0.05 ? 0 : val;
-                  if (u.ifvSupplyMax <= 0 && clamped > 0) u.ifvSupplyMax = clamped;
-                  else if (clamped > u.ifvSupplyMax) u.ifvSupplyMax = clamped;
-                  const maxS = u.ifvSupplyMax;
-                  const prevLen = u.ifvSupplyV.length;
-                  const prevV = prevLen ? u.ifvSupplyV[prevLen - 1] : -1;
-                  const tierOf = (v: number) => (v <= 0.5 ? 3 : maxS > 0 && v <= maxS * 0.3 ? 2 : 1);
-                  if (prevLen === 0 || tierOf(clamped) !== tierOf(prevV) || Math.abs(clamped - prevV) >= 5) {
-                    u.ifvSupplyT.push(tMs);
-                    u.ifvSupplyV.push(clamped);
-                  }
-                }
-              }
-              j += len;
-            }
-          }
-        }
+        readVars(netId, pkt, oP, pEnd, tMs, pdv);
         off = pEnd;
       }
     } else if (op === 0x02 && pkt.length > 6) {
@@ -1215,161 +1548,7 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
       const [plen, o2] = readVarint(pkt, off);
       const plEnd = Math.min(pkt.length, o2 + plen);
 
-      if (ext === 0x18 && pkt[o1] === 0 && o2 < pkt.length) {
-        // NetworkUnitService.SendUnitGetCriticalEffect：空串清零，非空为四部件损伤 JSON
-        const u = unitsMap.get(netId);
-        if (u) {
-          const [jsonLen, jStart] = readVarint(pkt, o2);
-          let bits = -1;
-          if (jsonLen === 0) {
-            bits = 0;
-          } else if (jStart + jsonLen <= pkt.length) {
-            try {
-              const obj = JSON.parse(td.decode(pkt.subarray(jStart, jStart + jsonLen))) as Record<string, unknown>;
-              bits = packCrit(obj.Targeting, obj.Loading, obj.Optics, obj.Mobility);
-            } catch {
-              bits = -1;
-            }
-          }
-          if (bits >= 0) {
-            const prev = u.critV.length ? u.critV[u.critV.length - 1] : 0;
-            if (bits !== prev) {
-              u.critT.push(tMs);
-              u.critV.push(bits);
-            }
-          }
-        }
-      } else if (ext === 0x64) {
-        // WeaponEvent -> WeaponShot (101)
-        const pf = parseProto(pkt, o2, plEnd);
-        let code = 0;
-        let inner: Uint8Array | undefined;
-        for (const f of pf) {
-          if (f.fn === 1 && f.v !== undefined) code = f.v;
-          else if (f.fn === 3 && f.b) inner = f.b;
-        }
-        if (code === 101 && inner) {
-          const i1 = parseProto(inner);
-          const shotBuf = i1.find((f) => f.fn === 1 && f.b)?.b;
-          if (shotBuf) {
-            const sp = parseProto(shotBuf);
-            let targetNetId = 0;
-            let weaponSlot = 0;
-            let ammoRem = 0;
-            let pitchDeg = 315;
-            let gx = 0;
-            let gy = 0;
-            let gBuf: Uint8Array | undefined;
-            for (const f of sp) {
-              if (f.fn === 1 && f.f !== undefined) pitchDeg = f.f;
-              else if (f.fn === 3 && f.v !== undefined) weaponSlot = f.v;
-              else if (f.fn === 5 && f.b && f.b.length > 0) gBuf = f.b;
-              else if (f.fn === 6 && f.v !== undefined) targetNetId = f.v;
-              else if (f.fn === 9 && f.v !== undefined) ammoRem = f.v;
-            }
-            if (weaponSlot > 0) recordAmmo(unitsMap.get(netId), tMs, weaponSlot, ammoRem);
-            if (gBuf) {
-              const gp = parseProto(gBuf);
-              let rawX = 0;
-              let rawZ = 0;
-              for (const gf of gp) {
-                if (gf.fn === 1 && gf.f !== undefined) rawX = gf.f;
-                else if (gf.fn === 3 && gf.f !== undefined) rawZ = gf.f;
-              }
-              gx = rawX;
-              gy = mapH - rawZ;
-            }
-            if (targetNetId > 0 || (gx !== 0 && gy !== 0)) {
-              shots.push({ t: tMs, shooterNetId: netId, targetNetId, gx, gy, weaponSlot });
-            }
-            // 识别迫击炮/榴弹炮/火箭炮烟幕弹（fn3 = Ammunition.Id），按射程与仰角估算落地时刻生成完整炮击烟幕墙
-            const smSpec = artillerySmoke[weaponSlot];
-            if (smSpec && gx !== 0 && gy !== 0) {
-              const u = unitsMap.get(netId);
-              if (u) {
-                const dist = Math.hypot(gx - u.px, gy - (mapH - u.pz));
-                const elevDeg = Math.max(15, Math.min(78, pitchDeg > 180 ? 360 - pitchDeg : Math.abs(pitchDeg) || 45));
-                const vHoriz = Math.max(45, smSpec.speed * Math.cos((elevDeg * Math.PI) / 180));
-                const flightMs = Math.round(Math.max(1500, Math.min(24000, (dist / vHoriz) * 1000)));
-                const landT = tMs + flightMs;
-                smokes.push({
-                  t: landT,
-                  endT: landT + smSpec.durMs,
-                  x: gx,
-                  y: gy,
-                  r: smSpec.r,
-                  unitNetId: netId,
-                  team: u.team,
-                  source: "arty",
-                });
-                artySmokes++;
-              }
-            }
-          }
-        }
-      } else if (ext === 0xaa) {
-        // UnitAbility -> Smoke (1)。注：单位在补给点补充烟幕弹时也会发 type=1，此时剩余数量 count 增加而非减少
-        const pf = parseProto(pkt, o2, plEnd);
-        const abBuf = pf.find((f) => f.fn === 1 && f.b)?.b;
-        if (abBuf) {
-          const ap = parseProto(abBuf);
-          const ability = ap.find((f) => f.fn === 1)?.v ?? 0;
-          if (ability === 1) {
-            const count = ap.find((f) => f.fn === 3)?.v ?? 0;
-            const u = unitsMap.get(netId);
-            if (u) {
-              const sx = u.px;
-              const sy = mapH - u.pz;
-              const prev = lastSmokeByUnit.get(netId);
-              if (prev && count > prev.count) {
-                // 烟幕弹药补给，不生成烟幕
-                prev.count = count;
-              } else if (!prev || tMs - prev.t >= 4000 || Math.hypot(sx - prev.x, sy - prev.y) >= 18) {
-                lastSmokeByUnit.set(netId, { t: tMs, x: sx, y: sy, count });
-                const def = unitDef(u.unitId);
-                smokes.push({
-                  t: tMs,
-                  endT: tMs + 30000, // 游戏 database.json: SmokeDuration = 30s
-                  x: sx,
-                  y: sy,
-                  r: def?.type === "Infantry" ? 30 : 35, // database.json: 步兵 30 m / 载具 35 m（引擎米）
-                  unitNetId: netId,
-                  team: u.team,
-                  source: "unit",
-                });
-              } else {
-                prev.count = count;
-              }
-            }
-          } else if (ability === 2) {
-            // 飞机/直升机热诱（Flares）：fn3 为剩余发数，缺省为 0（打光）；首次释放即为满载 - 1
-            const count = ap.find((f) => f.fn === 3)?.v ?? 0;
-            const u = unitsMap.get(netId);
-            if (u) {
-              if (u.flareMax <= 0) u.flareMax = count + 1;
-              else if (count > u.flareMax) u.flareMax = count;
-              const prev = u.flareV.length ? u.flareV[u.flareV.length - 1] : -1;
-              if (count !== prev) {
-                u.flareT.push(tMs);
-                u.flareV.push(Math.min(65535, count));
-              }
-            }
-          }
-        }
-      } else if (ext === 0x32 || ext === 0x33) {
-        // LoadUnit (0x32) / UnloadUnit (0x33)
-        const u = unitsMap.get(netId);
-        if (u) {
-          if (ext === 0x33) {
-            u.garrison.push({ t: tMs, inBuilding: false, inTransport: false });
-          } else {
-            const pf = parseProto(pkt, o2, plEnd);
-            const cBuf = pf.find((f) => f.fn === 1 && f.b)?.b;
-            const kind = cBuf ? (parseProto(cBuf).find((f) => f.fn === 2)?.v ?? 0) : 0;
-            u.garrison.push({ t: tMs, inBuilding: kind === 2, inTransport: kind !== 2 });
-          }
-        }
-      }
+      if (ext !== 0x18 || pkt[o1] === 0) readRoute(netId, ext, pkt, o2, plEnd, tMs);
     } else if (op === 0x00 && pkt.length >= 6) {
       const ext = pkt[1];
       if (ext === 0x54) {
@@ -1405,7 +1584,21 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
       } else if (ext === 0x51) {
         const pf = parseProto(pkt, 4);
         const code = pf.find((f) => f.fn === 1)?.v ?? 0;
-        if (code === 3) {
+        if (fa && (code === 1 || code === 4)) {
+          const setup = pf.find(f => f.fn === 2)?.b;
+          if (setup) readFaSetup(code, setup, tMs);
+        } else if (fa && code === 20 && battleStartMs === undefined) {
+          const timer = pf.find(f => f.fn === 2)?.b;
+          if (timer?.length === 10) {
+            // TimerType.WaitLoadingPlayers = 10，DeploymentPhase = 20，GameMode = 1。
+            if (timer[0] === 10 || timer[0] === 20) waitingForBattle = true;
+            if (timer[0] === 1 && waitingForBattle) {
+              battleStartMs = tMs;
+              const seconds = new DataView(timer.buffer, timer.byteOffset).getFloat32(1, true);
+              if (seconds > 0 && seconds <= 86400) durationSeconds = seconds;
+            }
+          }
+        } else if (code === 3) {
           // 占领点归属变动（fn1: {fn1: zoneId, fn2: teamCode(1=Alpha, 4=Bravo)}, fn2: 1=占领 / 缺省=中立化, fn3: clientId）
           const b2 = pf.find((f) => f.fn === 2 && f.b)?.b;
           if (b2) {
@@ -1418,8 +1611,10 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
               const zoneId = zp.find((f) => f.fn === 1)?.v ?? 0;
               const teamCode = zp.find((f) => f.fn === 2)?.v ?? 0;
               if (zoneId > 0) {
-                const team: 0 | 1 = teamCode === 4 ? 1 : teamCode === 1 ? 0 : teamOf(cid);
-                rawCaps.push({ t: tMs, zoneId, owner: captured ? team : -1, clientId: cid });
+                const clientId = fa ? faOwner(cid) : cid;
+                const team = zoneTeams.get(teamCode) ?? (teamCode === 4 ? 1 : teamCode === 1 ? 0 : teamOf(clientId));
+                if (fa) zoneIds.add(zoneId);
+                rawCaps.push({ t: tMs, zoneId, owner: captured ? team : -1, clientId });
               }
             }
           }
@@ -1450,6 +1645,7 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
   }
 
   const finalDuration = Math.max(header.durationMs, maxT);
+  if (nextOwn) drainOwn(finalDuration);
   header.durationMs = finalDuration;
 
   // 推算对局起始 Unix 时间戳（实测服务端在阵亡/RTB 后固定延迟 30.0 s 发 0xd4），用来补全终局最后 30 s 内的阵亡时间
@@ -1467,7 +1663,7 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
   const pendingKills: { u: MutableUnit; track: ReplayUnitTrack; killMs: number; impactMs: number }[] = [];
 
   for (const u of unitsMap.values()) {
-    const baseDef = unitDef(u.unitId);
+    const baseDef = defs?.get(u.unitId);
     const mods = baseDef ? optionIdsToMods(baseDef, u.optionIds) : undefined;
     const def = baseDef ? resolveUnit(baseDef, mods) : undefined;
     const isAir = def?.type === "Plane" || def?.type === "Helicopter";
@@ -1475,14 +1671,14 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
     let despawnMs = finalDuration + 1000;
     let killMs = -1;
 
-    if (deathByVictim.has(u.netId)) {
+    if (u.fa?.deathMs !== undefined || deathByVictim.has(u.netId)) {
       // UnitDeaths 记录损失。即使击毁者缺失，也不能把它算作返航。
       deathReason = 2;
-      killMs = u.d4Ms >= 0
+      killMs = u.fa?.deathMs ?? (u.d4Ms >= 0
         ? Math.max(u.spawnMs, u.d4Ms - 30000)
         : matchStartSec > 0 && u.deathTimeSec > 0
           ? Math.max(u.spawnMs, Math.min(finalDuration, Math.round((u.deathTimeSec - matchStartSec) * 1000)))
-          : finalDuration;
+          : finalDuration);
       if (isAir) {
         // 飞机/直升机被击落后会继续坠落 2–5 秒再撞地：保留完整坠机动画，裁掉撞地后 25–28 s 的静态残骸
         const impactMs = Math.max(killMs, Math.min(u.d4Ms >= 0 ? u.d4Ms : finalDuration, u.lastMoveT + 250));
@@ -1490,6 +1686,9 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
       } else {
         despawnMs = killMs;
       }
+    } else if (u.fa?.refundMs !== undefined) {
+      deathReason = 1;
+      despawnMs = u.fa.refundMs;
     } else if (u.d4Ms >= 0) {
       // 退还和少量其他移除都不计入战损。沿用清理延时估计离场时刻。
       deathReason = 1;
@@ -1538,9 +1737,25 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
       ammoT: u.ammoT.length ? Uint32Array.from(u.ammoT) : undefined,
       ammoV: u.ammoV.length ? Uint8Array.from(u.ammoV) : undefined,
     };
-    units.push(track);
+    if (u.fa) track.fa = u.fa;
+    // 缺失的 ID 也要绑定到本局，防止切换数据集后按另一套单位表重新解释。
+    if (defs) resolvedTrackCache.set(track, def ?? null);
+    if (!fa || !FA_CREW[u.unitId]) units.push(track);
     unitByNetId.set(track.netId, track);
     if (killMs >= 0) pendingKills.push({ u, track, killMs, impactMs: despawnMs });
+  }
+
+  if (fa) {
+    // 多名射手可同时锁定同一目标。保存截至每个起点的最远终点，回拖时只需一次二分。
+    for (const u of units) {
+      let end = 0;
+      for (const lock of u.fa!.locks) {
+        const shooter = unitByNetId.get(lock.shooter);
+        const exit = shooter?.fa?.deathMs ?? shooter?.despawnMs ?? finalDuration;
+        end = Math.max(end, Math.min(lock.end, exit));
+        lock.end = end;
+      }
+    }
   }
 
   for (const pk of pendingKills) {
@@ -1552,7 +1767,10 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
     const killerClientId = kTrack?.clientId ?? null;
     const killerTeam = kTrack?.team ?? null;
     const victimCost = pk.track.cost;
+    const unscored = fa && (!kTrack || kTrack.team === pk.track.team ||
+      !players.has(pk.u.clientId) || !players.has(kTrack.clientId));
     kills.push({
+      ...(unscored && { unscored: true }),
       t: pk.killMs,
       killerNetId: pk.u.killerNetId,
       victimNetId: pk.u.netId,
@@ -1564,6 +1782,7 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
       x: posAt.x,
       y: posAt.y,
     });
+    if (unscored) continue;
     const vPl = players.get(pk.u.clientId);
     if (vPl) {
       vPl.losses++;
@@ -1579,10 +1798,13 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
 
   // 自动将 0x00 0x51 code 3 的 zoneId 一对一映射到地图 caps（按占点时刻该玩家地面单位是否在多边形内打分）
   const capEvents: ReplayCapEvent[] = [];
+  const zoneToCap = new Map<number, number>();
+  const groundByClient = new Map<number, ReplayUnitTrack[]>();
+  const faZones: ParsedReplay["faZones"] = fa && zoneIds.size ? [...zoneIds].map(id => ({ id })) : undefined;
   if (caps.length > 0 && rawCaps.length > 0) {
-    const groundByClient = new Map<number, ReplayUnitTrack[]>();
     for (const tr of units) {
-      const def = unitDef(tr.unitId);
+      if (tr.fa?.scenario) continue;
+      const def = defs?.get(tr.unitId);
       if (def?.type === "Plane" || def?.type === "Helicopter") continue;
       let arr = groundByClient.get(tr.clientId);
       if (!arr) { arr = []; groundByClient.set(tr.clientId, arr); }
@@ -1611,23 +1833,27 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
     const pairs: { zid: number; ci: number; sc: number }[] = [];
     for (const [zid, row] of scoresByZone) {
       for (let ci = 0; ci < caps.length; ci++) {
-        if (row[ci] > 0) pairs.push({ zid, ci, sc: row[ci] });
+        if (fa ? row[ci] >= 10 : row[ci] > 0) pairs.push({ zid, ci, sc: row[ci] });
       }
     }
     pairs.sort((a, b) => b.sc - a.sc);
-    const zoneToCap = new Map<number, number>();
     const usedCap = new Set<number>();
     for (const p of pairs) {
       if (zoneToCap.has(p.zid) || usedCap.has(p.ci)) continue;
       zoneToCap.set(p.zid, p.ci);
       usedCap.add(p.ci);
     }
-    for (const ev of rawCaps) {
-      const ci = zoneToCap.get(ev.zoneId);
-      if (ci !== undefined) capEvents.push({ t: ev.t, capIdx: ci, owner: ev.owner });
-    }
-    capEvents.sort((a, b) => a.t - b.t);
   }
+  // FA 剧本与同名原版地图可有不同数量的据点。占点统计和计分只依赖实录 UID。
+  if (faZones) {
+    for (const zone of faZones) zone.mapIndex = zoneToCap.get(zone.id);
+  }
+  const capIndices = faZones ? new Map(faZones.map((z, i) => [z.id, i])) : zoneToCap;
+  for (const ev of rawCaps) {
+    const ci = capIndices.get(ev.zoneId);
+    if (ci !== undefined) capEvents.push({ t: ev.t, capIdx: ci, owner: ev.owner });
+  }
+  capEvents.sort((a, b) => a.t - b.t);
 
   const missiles: ReplayMissileTrack[] = [];
   for (const m of missilesMap.values()) {
@@ -1733,13 +1959,56 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
     vpScores.push({ t: finalDuration, alpha: finalVpBytes[0], bravo: finalVpBytes[1] });
   }
   vpScores.sort((a, b) => a.t - b.t);
-  const phaseEndsMs = vpScores.filter((v) => v.t > 60000 && v.t < finalDuration - 10000).map((v) => v.t);
-  if (phaseEndsMs.length === 0 && finalDuration > 960000) {
+  let conquest: ParsedReplay["conquest"];
+  if (fa && (header.faMatch || /^\[FA\]/i.test(header.scenarioName?.trim() ?? ""))) {
+    const settings = fa.conquest;
+    const match = header.faMatch;
+    const scenario = header.scenarioName?.trim() ?? "";
+    const weights = faZoneWeights(settings, scenario, zoneIds);
+    if (match || weights) {
+      // 联机初始化时限包含完整部署期，提前就绪只影响开战时刻。缺初始化包时用首个战斗倒计时。
+      if (nativeDuration > settings.deploySeconds && nativeDuration <= 86400) {
+        durationSeconds = nativeDuration - settings.deploySeconds;
+      }
+      const deploy = match?.deploySeconds && match.deploySeconds > 0
+        ? Math.min(match.deploySeconds, settings.deploySeconds) : settings.deploySeconds;
+      if (battleStartMs !== undefined) battleStartMs += Math.round(deploy * 1000);
+      const alpha = [...players.values()].filter(p => p.team === 0).length;
+      const teamSize = Math.max(alpha, players.size - alpha);
+      const final = !header.partialRecording && typeof match?.alpha === "number" && typeof match.bravo === "number"
+        ? { t: finalDuration, alpha: match.alpha, bravo: match.bravo } : undefined;
+      const canEstimate = !!weights && battleStartMs !== undefined && durationSeconds > 0;
+      conquest = { durationSeconds, finalRecorded: !!final, canEstimate };
+      // TeamsInside 未逐帧同步。仅当剧本点位能对应标准地图时，用双方在圈内的地面单位估计争夺。
+      const contested = (id: number, time: number) => {
+        const ci = zoneToCap.get(id);
+        if (ci === undefined || zoneIds.size !== caps.length) return false;
+        let sides = 0;
+        for (const group of groundByClient.values()) {
+          for (const track of group) {
+            if (sides & (1 << track.team) || time >= track.despawnMs) continue;
+            const pos = sampleUnitAt(track, time);
+            if (!pos || pos.inTransport || !pointInPoly(pos.x, pos.y, caps[ci].poly)) continue;
+            sides |= 1 << track.team;
+            if (sides === 3) return true;
+          }
+        }
+        return false;
+      };
+      vpScores = faConquestScores(settings, { scenario, weights, events: rawCaps, contested, kills, match,
+        start: battleStartMs, end: finalDuration, duration: durationSeconds, teamSize });
+      if (final) vpScores.push(final);
+      phaseScores.length = 0;
+    }
+  }
+  const phaseEndsMs = conquest ? [] : vpScores.filter((v) => v.t > 60000 && v.t < finalDuration - 10000).map((v) => v.t);
+  if (!fa && phaseEndsMs.length === 0 && finalDuration > 960000) {
     if (finalDuration > 960000) phaseEndsMs.push(960000);
     if (finalDuration > 1860000) phaseEndsMs.push(1860000);
   }
 
   return {
+    ...(fa && { fa, battleStartMs, conquest, faZones }),
     header,
     players,
     units,
@@ -1750,7 +2019,7 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
     supplies,
     kills,
     capEvents,
-    capCount: caps.length,
+    capCount: faZones?.length ?? caps.length,
     buildingDestroys,
     econ,
     vpScores,
@@ -2015,7 +2284,7 @@ export function sampleReplayFrame(replay: ParsedReplay, tMs: number): ReplayFram
     }
   }
 
-  return { tMs, units, missiles, shots: activeShots, smokes, supplies, recentKills, capOwners, vp, phaseTick };
+  return { tMs, ...(replay.fa && { fa: replay.fa }), units, missiles, shots: activeShots, smokes, supplies, recentKills, capOwners, vp, phaseTick };
 }
 
 /** 采样某玩家在 tMs 时刻的实时可用部署点数与每秒净收入 */
@@ -2062,6 +2331,7 @@ export function computeLiveKD(replay: ParsedReplay, tMs: number): LiveKDSummary 
     if (k.t > tMs) break;
     if (dead.has(k.victimNetId)) continue;
     dead.add(k.victimNetId);
+    if (k.unscored) continue;
     for (const row of [byTeam[k.victimTeam], byPlayer.get(k.victimClientId)]) {
       if (!row) continue;
       row.losses++;
@@ -2076,7 +2346,7 @@ export function computeLiveKD(replay: ParsedReplay, tMs: number): LiveKDSummary 
     }
   }
   for (const u of replay.units) {
-    if (u.spawnMs > tMs) continue;
+    if (u.spawnMs > tMs || u.fa?.scenario) continue;
     const active = onField(u, tMs, dead);
     for (const row of [byTeam[u.team], byPlayer.get(u.clientId)]) {
       if (!row) continue;
@@ -2132,10 +2402,15 @@ export function computeSorties(
   const kCountByNet = new Map<number, number>();
   const kPtsByNet = new Map<number, number>();
   const deadByNet = new Set<number>();
+  const unscored = new Set<number>();
   for (const k of replay.kills) {
     if (k.t > scopeMs) break;
     if (deadByNet.has(k.victimNetId)) continue;
     deadByNet.add(k.victimNetId);
+    if (k.unscored) {
+      unscored.add(k.victimNetId);
+      continue;
+    }
     if (k.killerTeam !== null && k.killerTeam !== k.victimTeam) {
       kCountByNet.set(k.killerNetId, (kCountByNet.get(k.killerNetId) ?? 0) + 1);
       kPtsByNet.set(k.killerNetId, (kPtsByNet.get(k.killerNetId) ?? 0) + k.victimCost);
@@ -2144,7 +2419,7 @@ export function computeSorties(
 
   const map = new Map<string, SortieRow>();
   for (const tr of replay.units) {
-    if (tr.spawnMs > scopeMs) continue;
+    if (tr.spawnMs > scopeMs || tr.fa?.scenario) continue;
     if (opts.playerId !== null && opts.playerId !== undefined && tr.clientId !== opts.playerId) continue;
     if (opts.team !== undefined && opts.team !== "all" && tr.team !== opts.team) continue;
     const def = trackUnitDef(tr);
@@ -2188,7 +2463,7 @@ export function computeSorties(
     if (onField(tr, scopeMs, deadByNet)) row.alive++;
     row.kills += kCountByNet.get(tr.netId) ?? 0;
     row.killPts += kPtsByNet.get(tr.netId) ?? 0;
-    if (deadByNet.has(tr.netId)) {
+    if (deadByNet.has(tr.netId) && !unscored.has(tr.netId)) {
       row.losses++;
       row.lossPts += tr.cost || def.cost;
     }
@@ -2206,15 +2481,33 @@ export interface TeamSpottingResult {
   spottedSupplies: Set<number>;
 }
 
+/** AltitudeChange (能力 6) 是切换指令。AltitudeSystem 用实际离地高度判档，
+ * 上升超过 100 + 0.4 × (400 - 100) 时切高空，下降到 0.3 档时切低空。
+ * 过渡区回查此前最近的明确档位，保证拖动和连续播放的判定一致。 */
+export function faHighPlane(track: ReplayUnitTrack, altitude: number, t: number, hf: HeightField): boolean {
+  const low = track.fa && lastAt(track.fa.lowAltitude, t);
+  if (low) return !low.active;
+  if (altitude <= 190 || altitude > 220) return altitude > 220;
+  let i = upperBound(track.t, t);
+  while (altitude > 190 && altitude <= 220 && i > 0) {
+    i--;
+    altitude = track.elev[i] - hf.ground(track.x[i], track.y[i]);
+  }
+  return altitude > 220;
+}
+
 /** 计算 team（0=Alpha / 1=Bravo）在当前帧基于真实 3D 地形/建筑/林地/烟幕与改装观瞄发现的敌方单位与补给堆 */
 export function computeTeamSpotted(
   frame: ReplayFrame,
   team: 0 | 1,
   hf: HeightField,
   scenery: Scenery,
+  previous?: TeamSpottingResult,
 ): TeamSpottingResult {
   const spottedUnits = new Set<number>();
   const spottedSupplies = new Set<number>();
+  const fa = frame.fa;
+  const profile = fa?.detection;
 
   interface Obs {
     x: number;
@@ -2225,10 +2518,13 @@ export function computeTeamSpotted(
     vGround: number;
     vLow: number;
     vHigh: number;
+    vHeli: number;
+    highPlane: boolean;
   }
   const observers: Obs[] = [];
   for (const u of frame.units) {
-    if (u.track.team !== team || u.inTransport) continue;
+    if (u.track.team !== team || u.inTransport || u.track.fa?.scenario) continue;
+    if (u.track.fa?.deathMs !== undefined && u.track.fa.deathMs <= frame.tMs) continue;
     if (!hf.inside(u.x, u.y)) continue;
     const def = trackUnitDef(u.track);
     if (!def) continue;
@@ -2252,12 +2548,18 @@ export function computeTeamSpotted(
         eye = Math.max(eye, alt);
       }
     }
-    observers.push({ x: u.x, y: u.y, eye, inBuilding: u.inBuilding, footprints, vGround: vg, vLow: vl, vHigh: vh });
+    const air = fa && faOptics(fa, def, activeRadar(fa, u.track.fa, frame.tMs));
+    observers.push({
+      x: u.x, y: u.y, eye, inBuilding: u.inBuilding, footprints, vGround: vg,
+      vLow: air?.low ?? vl, vHigh: air?.high ?? vh, vHeli: air?.heli ?? vl,
+      highPlane: !!fa && def.type === "Plane" && faHighPlane(u.track, alt, frame.tMs, hf),
+    });
   }
   if (observers.length === 0) return { spottedUnits, spottedSupplies };
 
   for (const e of frame.units) {
     if (e.track.team === team || e.inTransport) continue;
+    if (e.track.fa?.deathMs !== undefined && e.track.fa.deathMs <= frame.tMs) continue;
     if (!hf.inside(e.x, e.y)) continue;
     const def = trackUnitDef(e.track);
     const isPlane = def?.type === "Plane";
@@ -2274,15 +2576,31 @@ export function computeTeamSpotted(
       }
     }
     const baseStealth = def?.stealth ?? 1;
-    const cover = isAir ? 1 : e.inBuilding ? 2 : hf.cover(e.x, e.y) === FOREST ? 2 : 1;
+    const cover = isAir ? 1 : e.inBuilding ? profile?.buildingCover ?? 2
+      : hf.cover(e.x, e.y) === FOREST ? profile?.forestCover ?? 2 : 1;
     const reveal = e.firing ? 1.5 : 1;
     const mult = Math.max(1 / 1.5, (baseStealth * cover) / reveal);
+    const state = e.track.fa;
+    const lastShot = state && lastAt(state.shots, frame.tMs);
+    const flash = profile ? flashAt(profile, lastShot, frame.tMs) : 1;
+    const lock = state && lastAt(state.locks, frame.tMs);
+    const highPlane = fa && isPlane ? faHighPlane(e.track, alt, frame.tMs, hf) : alt > 65;
+    // 首次发现前没有点亮惩罚。丢失视线后清除，跳转时由仍有效的锁定事件重建。
+    let spotted = 1;
+    if (profile && (previous?.spottedUnits.has(e.track.netId) || (lock && lock.end > frame.tMs))) {
+      const penalty = e.inBuilding ? profile.buildingPenalty : profile.spottedPenalty;
+      spotted = lastShot && frame.tMs - lastShot.t < profile.quietAfterMs
+        ? penalty : Math.min(profile.quietSpottedPenalty, penalty);
+    }
 
     for (const f of observers) {
-      const optics = isPlane ? (alt > 65 ? f.vHigh || f.vLow : f.vLow || f.vHigh) : isHeli ? f.vLow : f.vGround;
+      const high = f.highPlane || highPlane;
+      const optics = isPlane ? (high ? f.vHigh || f.vLow : f.vLow || f.vHigh) : isHeli ? f.vHeli : f.vGround;
       if (optics <= 0) continue;
       const dist = Math.hypot(e.x - f.x, e.y - f.y);
-      const maxR = Math.max(MIN_DETECT_DIST, optics / mult);
+      const maxR = profile
+        ? faSpotRange(profile, optics, baseStealth, flash, spotted, cover, !isAir)
+        : Math.max(MIN_DETECT_DIST, optics / mult);
       if (dist > maxR) continue;
       const los = hf.lineOfSight([f.x, f.y], [e.x, e.y], f.eye, eyeE, {
         clearA: f.inBuilding ? 30 : 8,
@@ -2290,6 +2608,7 @@ export function computeTeamSpotted(
         ignoreA: f.footprints,
         ignoreB: eFootprints,
         ignoreForest: isPlane,
+        mechanics: profile,
       });
       if (los.visible && los.requiredOptics <= maxR) {
         spottedUnits.add(e.track.netId);
@@ -2305,12 +2624,17 @@ export function computeTeamSpotted(
     for (const f of observers) {
       if (f.vGround <= 0) continue;
       const dist = Math.hypot(s.x - f.x, s.y - f.y);
-      const maxR = Math.max(MIN_DETECT_DIST, f.vGround);
+      const maxR = profile
+        ? faSpotRange(profile, f.vGround, profile.supplyAntiVisible, 1,
+          previous?.spottedSupplies.has(s.netId) ? profile.quietSpottedPenalty : 1,
+          hf.cover(s.x, s.y) === FOREST ? profile.forestCover : 1)
+        : Math.max(MIN_DETECT_DIST, f.vGround);
       if (dist > maxR) continue;
       const los = hf.lineOfSight([f.x, f.y], [s.x, s.y], f.eye, 1.8, {
         clearA: f.inBuilding ? 30 : 8,
         clearB: 8,
         ignoreA: f.footprints,
+        mechanics: profile,
       });
       if (los.visible && los.requiredOptics <= maxR) {
         spottedSupplies.add(s.netId);

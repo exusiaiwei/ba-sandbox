@@ -9,6 +9,6 @@ self.onmessage = ({ data }: MessageEvent<FogGrid | FogScan>) => {
   }
   if (data.rubble) terrain.setRubble(data.rubble.footprints, data.rubble.sig);
   terrain.setSmokes(data.smoke);
-  const fields = data.observers.map(u => groundScan(terrain, u));
+  const fields = data.observers.map(u => groundScan(terrain, u, undefined, data.mechanics));
   self.postMessage(fields, { transfer: fields.map(f => f.vis.buffer) });
 };

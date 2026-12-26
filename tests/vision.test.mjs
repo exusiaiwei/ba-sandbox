@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { after, test } from "node:test";
 import { createServer } from "vite";
 
@@ -138,6 +139,42 @@ test("回放的敌军和补给堆共用穿林判定，近距不能只看平面�
   assert.deepEqual(observe(hf, A, edge, 2), [true, false]); // 补给堆低 0.2 m
   hf.data.height[4 * hf.w + 55] = 2;
   assert.deepEqual(observe(hf, A, edge, 2), [false, false]);
+});
+
+test("FA 首次发现、已点亮、脱离、锁定、静默和补给堆走当前局规则", async t => {
+  const defs = await fixtures(t);
+  const fa = JSON.parse(readFileSync(new URL("../public/fa/units.json", import.meta.url), "utf8")).mechanics;
+  const original = defs[0].vision[0];
+  t.after(() => { defs[0].vision[0] = original; });
+  defs[0].vision[0] = 250;
+  const hf = field([]);
+  const enemy = { x: 245.5, y: 4.5, elev: 0, track: { team: 1, netId: 2, unitId: 1, fa: { shots: [], locks: [], lowAltitude: [] } } };
+  const frame = {
+    fa, tMs: 10_000, units: [{ x: 10.5, y: 4.5, elev: 0, track: { team: 0, netId: 1, unitId: 1 } }, enemy],
+    supplies: [{ supply: { team: 1, netId: 3, x: 115.5, y: 4.5 } }],
+  };
+  const seen = previous => computeTeamSpotted(frame, 0, hf, {}, previous);
+  const first = seen();
+  assert.ok(first.spottedUnits.has(2));
+  assert.ok(!first.spottedSupplies.has(3));
+  enemy.x = 285.5;
+  assert.ok(!seen().spottedUnits.has(2));
+  assert.ok(seen(first).spottedUnits.has(2));
+  enemy.x = 340.5;
+  const lost = seen(first);
+  assert.ok(!lost.spottedUnits.has(2));
+  enemy.track.fa.shots.push({ t: 1, flash: 1.1 });
+  assert.ok(!seen(lost).spottedUnits.has(2));
+  enemy.track.fa.locks.push({ t: 5000, end: 12000 });
+  assert.ok(seen().spottedUnits.has(2));
+  frame.tMs = 10001;
+  assert.ok(!seen().spottedUnits.has(2));
+  enemy.x = 285.5;
+  frame.tMs = 12000;
+  assert.ok(!seen().spottedUnits.has(2));
+  const ba = computeTeamSpotted({ ...frame, fa: undefined }, 0, hf, {}, first);
+  assert.ok(!ba.spottedUnits.has(2));
+  assert.ok(ba.spottedSupplies.has(3));
 });
 
 test("摆放直升机按档位避障，降高越林时抬到 30 m，拆楼后回落", async (t) => {

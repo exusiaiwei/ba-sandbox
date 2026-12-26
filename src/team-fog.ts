@@ -2,6 +2,7 @@ import * as THREE from "three";
 import { MIN_DETECT_DIST, type HeightField, type SmokePuff, type ViewshedResult } from "./heightfield";
 import { FOG_RAYS as rays, type GroundObserver } from "./fog-scan";
 import { FogSampler } from "./fog-sampler";
+import type { ReplayMechanicsProfile } from "./replay-mechanics";
 import type { View } from "./view";
 
 export type { GroundObserver } from "./fog-scan";
@@ -185,7 +186,11 @@ export class TeamFog {
     return { outer, inner };
   }
 
-  paint(observers: GroundObserver[], extraSmokes?: readonly SmokePuff[]) {
+  paint(
+    observers: GroundObserver[],
+    extraSmokes?: readonly SmokePuff[],
+    mechanics?: ReplayMechanicsProfile,
+  ) {
     const hf = this.view.hf;
     if (!hf || !this.fogMesh) return;
     if (this.rubbleSignature !== hf.rubbleSignature) {
@@ -201,9 +206,9 @@ export class TeamFog {
       if (u.optics <= 0 || !hf.inside(u.x, u.y)) continue;
       // Smoke is mutable. Only its geometry within the outer visibility budget
       // can affect this observer, even when the replay updates distant smokes.
-      const range = Math.max(MIN_DETECT_DIST, u.optics);
+      const range = Math.min(mechanics?.groundOpticsCaps[u.optics] ?? Infinity, Math.max(MIN_DETECT_DIST, u.optics));
       const smoke = hf.smokesInRange(u.x, u.y, range, extraSmokes);
-      const key = JSON.stringify([u.x, u.y, u.eye, u.optics, u.inBuilding, u.footprints,
+      const key = JSON.stringify([mechanics?.version, u.x, u.y, u.eye, u.optics, u.inBuilding, u.footprints,
         smoke.map(s => [s.x, s.y, s.r])]);
       points.set(key, u);
     }
@@ -224,7 +229,7 @@ export class TeamFog {
       this.masks = next;
       this.draw(next);
       this.view.requestRender();
-    });
+    }, mechanics);
     // Until the first asynchronous response use full fog, never another team's coverage.
     if (!this.fogMesh.visible) this.draw(new Map());
   }
