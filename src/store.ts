@@ -6,7 +6,8 @@ import { RoomSession, readInvitation, type ReplayInvitation } from "./room-sessi
 import { LocalPlans, type LocalPlan } from "./local-plans.ts";
 import { assertPlanCompatible, makePlan, parsePlan, serializePlan, type PlanDocument } from "./plan-document.ts";
 
-import type { Mark, MarkColor } from "./scene-contract.ts";
+import type { Mark, MarkColor, SceneStorage } from "./scene-contract.ts";
+import { YjsSceneStorage } from "./yjs-storage.ts";
 export type { Mark, MarkColor, MarkType } from "./scene-contract.ts";
 
 export const COLORS: Record<MarkColor, { hex: string; name: string }> = {
@@ -35,10 +36,7 @@ export function newRoomKey(): string {
 }
 
 function target(doc: Y.Doc, connection?: RoomSession) {
-  const marks = doc.getMap<Mark>("marks");
-  // Yjs 默认只追踪当前标签页发起的编辑。切去复盘时规划撤销栈保留在原对象上。
-  const undo = new Y.UndoManager(marks, { captureTimeout: 300 });
-  return { doc, marks, undo, connection };
+  return { storage: new YjsSceneStorage(doc), connection };
 }
 type Target = ReturnType<typeof target>;
 
@@ -52,9 +50,14 @@ export class Store {
   plans!: LocalPlans;
   private joining?: AbortController;
   private changing = false;
-  doc = this.active.doc;
-  marks = this.active.marks;
-  undo = this.active.undo;
+  private sceneFrozen = false;
+  get doc() { return this.active.storage.doc; }
+  get marks() { return this.active.storage.marks; }
+  get undo() { return this.active.storage.history; }
+  get sceneStorage(): SceneStorage { return this.active.storage; }
+  get sceneId(): string {
+    return this.active.connection?.binding.documentId ?? this.current?.plan.documentId ?? this.doc.guid;
+  }
   replayState = this.doc.getMap<unknown>("replay");
   provider: WebsocketProvider | null = null;
   status: SyncStatus = "local";
@@ -68,15 +71,22 @@ export class Store {
   beforePlanChange?: () => void;
 
   constructor() {
-    this.marks.observe(this.fire);
-    this.undo.on("stack-item-added", this.fire);
-    this.undo.on("stack-item-popped", this.fire);
+    this.active.storage.attach(this.canWrite, this.fire);
+  }
+
+  private canWrite = () => !this.sceneFrozen && !this.readOnly;
+
+  /** 私看期间只编辑 EditorSession 的临时批注，规划本身保持同步。 */
+  setSceneFrozen(frozen: boolean) {
+    if (this.sceneFrozen === frozen) return;
+    this.sceneFrozen = frozen;
+    this.active.storage.endDrag();
   }
 
   get room() { return this.plan.connection?.room ?? null; }
   get localPlan() { return this.current?.plan; }
   get shared() { return this.active.connection?.binding.replay; }
-  get readOnly() { return this.active?.connection?.binding.permission === "read" || this.status === "obsolete"; }
+  get readOnly() { return this.active.connection?.binding.permission === "read" || this.status === "obsolete"; }
   get invitation() { return readInvitation(this.plan.connection?.invitations.get("latest")); }
   get isLecturer() { return this.lecturer !== null && this.lecturer === this.provider?.awareness.clientID; }
   get watchingLecture() { return this.lecturer !== null && !this.isLecturer; }
@@ -108,19 +118,13 @@ export class Store {
   private show(next: Target) {
     if (this.active === next) return;
     if (this.active.connection) this.active.connection.onState = undefined;
-    this.marks.unobserve(this.fire);
-    this.undo.off("stack-item-added", this.fire);
-    this.undo.off("stack-item-popped", this.fire);
+    this.active.storage.detach();
     this.active = next;
-    this.doc = next.doc;
-    this.marks = next.marks;
-    this.undo = next.undo;
-    this.replayState = next.doc.getMap("replay");
+    this.status = next.connection?.status ?? "local";
+    this.replayState = this.doc.getMap("replay");
     this.provider = next.connection?.provider ?? null;
     if (next.connection) next.connection.onState = this.state;
-    this.marks.observe(this.fire);
-    this.undo.on("stack-item-added", this.fire);
-    this.undo.on("stack-item-popped", this.fire);
+    this.active.storage.attach(this.canWrite, this.fire);
     for (const f of this.docListeners) f();
     this.state(true);
     this.inviteChanged();
@@ -140,9 +144,8 @@ export class Store {
     this.current = plan;
     this.local = this.plan = target(plan.doc);
     this.show(this.local);
-    last.undo.destroy();
     if (previous) void previous.close();
-    else last.doc.destroy();
+    else last.storage.doc.destroy();
   }
 
   async changeLocal(open: () => Promise<LocalPlan>) {
@@ -160,10 +163,9 @@ export class Store {
       const room = { key, id: await roomId(key) };
       const link = await RoomSession.connect(room, this.site.envId, request.signal);
       if (request.signal.aborted) { link.close(); request.signal.throwIfAborted(); }
-      this.replacePlan(target(link.doc, link));
-      if (carry.length && !this.readOnly) {
-        this.doc.transact(() => carry.forEach(m => { if (!this.marks.has(m.id)) this.marks.set(m.id, m); }));
-      }
+      const next = target(link.doc, link);
+      this.replacePlan(next);
+      if (carry.length) next.storage.merge(carry, false);
     } finally { if (this.joining === request) this.joining = undefined; }
   }
 
@@ -180,10 +182,7 @@ export class Store {
     this.plan = next;
     next.connection?.invitations.observe(this.inviteChanged);
     this.show(next);
-    if (old !== this.local) {
-      old.undo.destroy();
-      old.connection?.close();
-    }
+    old.connection?.close();
   }
 
   async prepareShared(invite: ReplayInvitation, create: boolean, signal: AbortSignal, env: Environment) {
@@ -206,10 +205,13 @@ export class Store {
   }
 
   enterShared(session: RoomSession) {
+    const old = this.active;
+    if (old.connection === session) return;
     const link = this.plan.connection!;
     if (link.lecturer === link.provider.awareness.clientID) link.provider.ws?.send(new Uint8Array([4, 2]));
     link.provider.awareness.setLocalState(null);
     this.show(target(session.doc, session));
+    if (old !== this.plan) old.connection?.close();
   }
 
   announce(invite: ReplayInvitation) {
@@ -221,7 +223,6 @@ export class Store {
     const old = this.active;
     if (old === this.plan) return;
     this.show(this.plan);
-    old.undo.destroy();
     old.connection?.close();
   }
 
@@ -235,37 +236,7 @@ export class Store {
   }
 
   forMap(slug: string): Mark[] {
-    const out: Mark[] = [];
-    this.marks.forEach((m) => m.map === slug && out.push(m));
-    return out.sort((a, b) => a.at - b.at);
-  }
-
-  /** 新增、删除这类一次性操作各自成为单独的撤销步骤；只有 update（拖动单位）在 300 ms 内连续时会合并 */
-  private discrete(fn: () => void) {
-    if (this.readOnly) return;
-    this.undo.stopCapturing();
-    fn();
-    this.undo.stopCapturing();
-  }
-
-  add(m: Omit<Mark, "id" | "at">): Mark {
-    const mark: Mark = { ...m, id: crypto.randomUUID(), at: Date.now() };
-    this.discrete(() => this.marks.set(mark.id, mark));
-    return mark;
-  }
-
-  update(id: string, patch: Partial<Mark>) {
-    if (this.readOnly) return;
-    const m = this.marks.get(id);
-    if (m) this.marks.set(id, { ...m, ...patch });
-  }
-
-  remove(ids: string[]) {
-    this.discrete(() => this.doc.transact(() => ids.forEach((id) => this.marks.delete(id))));
-  }
-
-  clearMap(slug: string) {
-    this.remove(this.forMap(slug).map((m) => m.id));
+    return this.active.storage.list(slug);
   }
 
   /** 每次变化回调一次（含远端同步、撤销，以及进出房间） */
@@ -282,12 +253,10 @@ export class Store {
   importJSON(text: string) { return this.mergePlan(parsePlan(text)); }
 
   mergePlan(plan: PlanDocument) {
-    if (this.readOnly || this.shared) throw new Error("当前文档不能合并规划");
+    if (!this.sceneStorage.writable || this.shared) throw new Error("当前文档不能合并规划");
     assertPlanCompatible(plan, this.site);
     if (plan.unresolved?.length) throw new Error("此档仍含未确认条目，请另存副本");
-    this.discrete(() => this.doc.transact(() => {
-      for (const m of plan.marks) this.marks.set(m.id, m);
-    }));
+    this.active.storage.merge(plan.marks, true);
     return plan.marks.length;
   }
 }

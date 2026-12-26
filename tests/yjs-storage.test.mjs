@@ -1,0 +1,249 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import * as Y from "yjs";
+import { makePlan } from "../src/plan-document.ts";
+import { RoomSession } from "../src/room-session.ts";
+import { createScenario } from "../src/scenario.ts";
+import { Store } from "../src/store.ts";
+
+const site = { envId: "env", mapRevisions: { coast: "a", city: "b" } };
+const mark = (id, at = 1, map = "coast") => ({ id, at, map, type: "mark", color: "own", pts: [[1, 2]] });
+const put = m => ({ type: "put", mark: m });
+const unit = id => ({ ...mark(id), type: "unit", unitId: 7 });
+const drag = (id, x) => ({ type: "update", id, patch: { pts: [[x, 2]] } });
+const scenario = (store, map = "coast") => createScenario({
+  id: store.sceneId, storage: store.sceneStorage, map, annotations: !!store.shared,
+});
+
+function fixture(t) {
+  const store = new Store();
+  store.site = site;
+  t.after(() => {
+    store.leaveRoom();
+    store.doc.destroy();
+  });
+  return store;
+}
+
+// 只代替外部连接，沿用 Store 的换档、入房和共享复盘流程。
+function session(documentId, permission = "write", replay) {
+  const doc = new Y.Doc();
+  return {
+    doc, invitations: doc.getMap("invitations"), room: {}, status: "connected",
+    provider: { synced: true, awareness: { clientID: 1, setLocalState() {} } },
+    binding: { permission, documentId, replay },
+    close() { doc.destroy(); },
+  };
+}
+
+function blocked(storage) {
+  assert.equal(storage.writable, false);
+  assert.equal(storage.canUndo(), false);
+  assert.equal(storage.canRedo(), false);
+  const version = storage.revision;
+  storage.commit({ type: "insert", mark: mark("denied") });
+  assert.equal(storage.undo(), false);
+  assert.equal(storage.redo(), false);
+  assert.equal(storage.get("denied"), undefined);
+  assert.equal(storage.revision, version);
+}
+
+test("同一组场景命令在内存与 Yjs 中保持相同结果、排序、版本和历史", t => {
+  const store = fixture(t);
+  const scene = scenario(store);
+  const memory = createScenario({ id: store.sceneId, map: "coast" });
+  for (const command of [
+    put(mark("a", 3)), put(mark("b")), put(unit("c")), drag("c", 2),
+    { type: "update", id: "c", patch: { yaw: 2 } },
+    { type: "update", id: "c", patch: { label: "改名" } },
+    { type: "update", id: "c", patch: { label: "改名" } },
+    { type: "remove", ids: ["a", "missing", "b", "b"] },
+    { type: "undo" }, { type: "redo" }, { type: "undo" },
+    { type: "clear" }, { type: "clear" }, { type: "undo" },
+    { type: "remove", id: "b" }, { type: "redo" },
+  ]) {
+    assert.equal(scene.execute(command), memory.execute(command));
+    assert.deepEqual(scene.observe(), memory.observe());
+  }
+  assert.throws(() => scene.execute(put(mark("a"))), /重复/);
+  assert.throws(() => scene.execute(put(mark("z", 1, "city"))), /地图/);
+  assert.deepEqual(scene.observe(), memory.observe());
+});
+
+test("每个标记事务只重绘一次，回调已能看到远端修改、本地撤销与重做后的快照", t => {
+  const store = fixture(t);
+  const scene = scenario(store);
+  const peer = new Y.Doc();
+  t.after(() => peer.destroy());
+  const frames = [];
+  store.onChange(() => {
+    const { revision, marks, canUndo, canRedo } = scene.observe();
+    frames.push([revision, marks.map(m => m.id), canUndo, canRedo]);
+  });
+  const remote = peer.getMap("marks");
+  peer.transact(() => {
+    remote.set("peer", mark("peer"));
+    remote.set("peer2", mark("peer2", 2));
+  });
+  Y.applyUpdate(store.doc, Y.encodeStateAsUpdate(peer));
+  const snapshot = scene.observe();
+  assert.equal(scene.execute({ type: "undo" }), false);
+  store.replayState.set("time", 1);
+  scene.execute(put(mark("mine", 3)));
+  remote.delete("peer2");
+  Y.applyUpdate(store.doc, Y.encodeStateAsUpdate(peer), "provider");
+  scene.execute({ type: "undo" });
+  scene.execute({ type: "redo" });
+  assert.deepEqual(frames, [
+    [1, ["peer", "peer2"], false, false],
+    [2, ["peer", "peer2", "mine"], true, false],
+    [3, ["peer", "mine"], true, false],
+    [4, ["peer"], false, true],
+    [5, ["peer", "mine"], true, false],
+  ]);
+  assert.equal(snapshot.marks.length, 2);
+  assert.throws(() => { snapshot.marks[0].pts[0][0] = 3; }, TypeError);
+});
+
+test("队友覆盖同一标记后本地撤销只清理失效的历史，不覆盖队友的内容", t => {
+  const store = fixture(t);
+  const scene = scenario(store);
+  scene.execute(put(mark("a")));
+  const peer = new Y.Doc();
+  t.after(() => peer.destroy());
+  Y.applyUpdate(peer, Y.encodeStateAsUpdate(store.doc));
+  const other = { ...mark("a"), label: "队友" };
+  peer.getMap("marks").set("a", other);
+  Y.applyUpdate(store.doc, Y.encodeStateAsUpdate(peer));
+  const before = scene.observe();
+  assert.equal(before.canUndo, true);
+  let frame;
+  store.onChange(() => { frame = scene.observe(); });
+  assert.equal(scene.execute({ type: "undo" }), false);
+  assert.equal(frame.revision, before.revision);
+  assert.equal(frame.canUndo, false);
+  assert.deepEqual(frame.marks, [other]);
+});
+
+test("只合并同一单位的连续拖动，切换单位、普通编辑和冻结打断合并", t => {
+  const store = fixture(t);
+  const scene = scenario(store);
+  assert.equal(store.undo.captureTimeout, 300);
+  store.undo.captureTimeout = Infinity;
+  for (const cmd of [put(unit("a")), put(unit("b")), drag("a", 2), drag("a", 3), drag("b", 4), drag("b", 5)]) {
+    scene.execute(cmd);
+  }
+  assert.equal(store.undo.undoStack.length, 4);
+  scene.execute({ type: "undo" });
+  assert.deepEqual(store.marks.get("b"), unit("b"));
+  assert.deepEqual(store.marks.get("a").pts, [[3, 2]]);
+  scene.execute({ type: "undo" });
+  assert.deepEqual(store.marks.get("a"), unit("a"));
+  scene.execute(drag("a", 6));
+  scene.execute({ type: "update", id: "a", patch: { label: "单独撤销" } });
+  scene.execute(drag("a", 7));
+  store.setSceneFrozen(true);
+  blocked(store.sceneStorage);
+  assert.equal(scene.execute(drag("a", 8)), false);
+  assert.throws(() => store.mergePlan(makePlan(site, [mark("denied")])), /不能合并/);
+  store.setSceneFrozen(false);
+  scene.execute(drag("a", 9));
+  assert.equal(store.undo.undoStack.length, 6);
+  scene.execute({ type: "undo" });
+  assert.deepEqual(store.marks.get("a").pts, [[7, 2]]);
+});
+
+test("同一文档跨图共用历史，整份导入只撤销一步，单图清空不越界", t => {
+  const store = fixture(t);
+  const coast = scenario(store);
+  const city = scenario(store, "city");
+  const plan = makePlan(site, [mark("a"), mark("b", 2, "city")]);
+  store.mergePlan(plan);
+  plan.marks[0].label = "外部修改";
+  assert.deepEqual(coast.observe().marks, [mark("a")]);
+  assert.equal(store.undo.undoStack.length, 1);
+  assert.equal(coast.execute({ type: "remove", id: "b" }), false);
+  coast.execute({ type: "clear" });
+  assert.deepEqual(city.observe().marks, [mark("b", 2, "city")]);
+  city.execute({ type: "undo" });
+  assert.deepEqual(coast.observe().marks, [mark("a")]);
+  city.execute({ type: "undo" });
+  assert.equal(store.marks.size, 0);
+});
+
+test("本机、房间、共享复盘隔离，后台继续同步，切回原文档恢复原存储与历史", async t => {
+  const store = fixture(t);
+  const initial = store.sceneStorage;
+  const doc = new Y.Doc();
+  await store.changeLocal(async () => ({ doc, plan: makePlan(site, [], "local-id"), close: () => doc.destroy() }));
+  blocked(initial);
+  const local = store.sceneStorage;
+  assert.equal(store.sceneId, "local-id");
+  scenario(store).execute(put(mark("mine")));
+  const room = session("plan-id");
+  room.doc.getMap("marks").set("keep", mark("keep"));
+  t.mock.method(RoomSession, "connect", async () => room);
+  await store.joinRoom("key", [{ ...mark("keep"), label: "不可覆盖" }, mark("carried", 2)]);
+  assert.equal(store.sceneId, "plan-id");
+  assert.deepEqual(store.forMap("coast"), [mark("keep"), mark("carried", 2)]);
+  blocked(local);
+  const plan = store.sceneStorage;
+  const history = store.undo;
+  let frames = 0;
+  store.onChange(() => frames++);
+  for (let i = 0; i < 2; i++) {
+    const replay = session("review-" + i, "write", { replayId: "replay-" + i });
+    store.enterShared(replay);
+    const notes = store.sceneStorage;
+    assert.equal(store.sceneId, "review-" + i);
+    blocked(plan);
+    const review = scenario(store);
+    assert.throws(() => review.execute(put(unit("u"))), /批注/);
+    review.execute(put(mark("note")));
+    const before = frames;
+    room.doc.transact(() => room.doc.getMap("marks").set("other", mark("other", 3 + i)), "remote");
+    assert.equal(frames, before);
+    assert.equal(plan.revision, i + 2);
+    assert.deepEqual(review.observe().marks, [mark("note")]);
+    store.leaveShared();
+    assert.equal(store.sceneStorage, plan);
+    assert.equal(store.undo, history);
+    assert.equal(store.sceneId, "plan-id");
+    assert.equal(plan.get("other").at, 3 + i);
+    assert.equal(replay.doc.isDestroyed, true);
+    blocked(notes);
+  }
+  const before = frames;
+  assert.equal(plan.undo(), true);
+  assert.equal(frames, before + 1);
+  assert.deepEqual(store.forMap("coast"), [mark("keep"), mark("other", 4)]);
+  store.leaveRoom();
+  blocked(plan);
+  assert.equal(store.sceneStorage, local);
+  assert.equal(store.sceneId, "local-id");
+  assert.deepEqual(store.forMap("coast"), [mark("mine")]);
+  assert.equal(local.undo(), true);
+});
+
+test("只读、过期状态阻止旧场景写入和撤销，原房间断网仍支持离线编辑", async t => {
+  const store = fixture(t);
+  const room = session("writer");
+  const reader = session("reader", "read");
+  t.mock.method(RoomSession, "connect", async () => room);
+  await store.joinRoom("key");
+  const scene = scenario(store);
+  room.status = "disconnected";
+  room.onState();
+  assert.equal(scene.execute(put(mark("offline"))), true);
+  room.status = "obsolete";
+  room.onState();
+  assert.equal(scene.execute({ type: "clear" }), false);
+  blocked(store.sceneStorage);
+  assert.deepEqual(scene.observe().marks, [mark("offline")]);
+  RoomSession.connect.mock.mockImplementation(async () => reader);
+  await store.joinRoom("another", [mark("denied")]);
+  blocked(store.sceneStorage);
+  assert.equal(scenario(store).execute(put(mark("denied"))), false);
+  assert.equal(store.marks.size, 0);
+  assert.equal(scene.execute({ type: "undo" }), false);
+});
