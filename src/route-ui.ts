@@ -191,9 +191,9 @@ export class RouteUI {
       try {
         if (!this.worker) {
           this.worker = new Worker(new URL("./navigation-worker.ts", import.meta.url), { type: "module" });
-          const { info: { slug }, navigationUrl } = this.view.hf!.data;
-          const url = new URL(navigationUrl ?? mapAsset(slug, "navigation.bin"), document.baseURI).href;
-          const graphs = this.graphMode.checked ? {slug,url} : undefined;
+          const { info: { slug }, navigation, navigationUrl } = this.view.hf!.data;
+          const source = navigation ?? new URL(navigationUrl ?? mapAsset(slug, "navigation.bin"), document.baseURI).href;
+          const graphs = this.graphMode.checked ? {slug,source} : undefined;
           this.worker.postMessage({grid:this.grid, graphs} satisfies NavInit);
         }
         this.busy = true;

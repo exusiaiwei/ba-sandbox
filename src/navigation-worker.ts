@@ -4,7 +4,9 @@ import { GraphNavigator, decodeGraphs } from "./game-navigation";
 async function initialize({grid, graphs}: NavInit) {
   if (graphs) {
     try {
-      const response = await fetch(graphs.url, {signal: AbortSignal.timeout(12000)});
+      const response = typeof graphs.source === "string"
+        ? await fetch(graphs.source, {signal: AbortSignal.timeout(12000)})
+        : new Response(graphs.source);
       if (!response.ok || !response.body) throw Error("导航数据加载失败");
       const plain = response.body.pipeThrough(new DecompressionStream("gzip"));
       const pair = decodeGraphs(await new Response(plain).arrayBuffer(), graphs.slug, grid);

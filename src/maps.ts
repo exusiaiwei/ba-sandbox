@@ -1,5 +1,5 @@
 // 地图清单与资源加载。格式说明见 scripts/build_maps.py。
-import { assetUrl } from "./assets.ts";
+import { assetUrl, hasAssetManifest, loadSiteBytes } from "./assets.ts";
 import type { BuildingType } from "./buildings.ts";
 
 export interface TreeType {
@@ -60,7 +60,8 @@ export interface MapData {
   /** 地物分类：0 开阔 1 水 2 林 3 路 4 建筑 */
   landcover: Uint8Array;
   roadPatches: Uint32Array;
-  /** 寻路图与地表、建筑沿用同一套资源。 */
+  /** 站点导航包先校验，再交给 Worker 解压。本机目录保留原有按需读取路径。 */
+  navigation?: Blob;
   navigationUrl?: string;
   tactical: ImageBitmap | null;
 }
@@ -80,23 +81,42 @@ function mapUrl(path: string, source?: MapSource): string {
   return url.href;
 }
 
-export function mapAsset(slug: string, file: string, source?: MapSource): string {
+function mapPath(slug: string, file: string) {
   if (!/^[a-z0-9][a-z0-9_-]*$/i.test(slug)) throw new Error("无效的地图标识");
-  return mapUrl(`${slug}/${file}`, source);
+  return `${slug}/${file}`;
+}
+
+export function mapAsset(slug: string, file: string, source?: MapSource): string {
+  return mapUrl(mapPath(slug, file), source);
+}
+
+function siteMaps(source?: MapSource) {
+  // 无构建清单的无头读取器仍可使用自备数据。浏览器中缺失指纹必须拒绝。
+  return source?.mapRoot === undefined && (hasAssetManifest || import.meta.env?.SSR === false);
+}
+
+async function mapFile(path: string, signal?: AbortSignal, source?: MapSource) {
+  signal?.throwIfAborted();
+  if (siteMaps(source)) {
+    const data = await loadSiteBytes(`maps/${path}`, signal);
+    // 直接返回已校验的缓冲区，避免给大型实例表再构造一份 Response。
+    return {
+      arrayBuffer: async () => data,
+      blob: async () => new Blob([data], { type: path.endsWith(".png") ? "image/png" : "application/octet-stream" }),
+      json: async () => JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(data)),
+    };
+  }
+  const response = await fetch(mapUrl(path, source), { signal });
+  if (!response.ok) throw new Error(`${path} 加载失败（HTTP ${response.status}）`);
+  return response;
+}
+
+export async function loadMapBuffer(slug: string, file: string, signal?: AbortSignal, source?: MapSource) {
+  return (await mapFile(mapPath(slug, file), signal, source)).arrayBuffer();
 }
 
 export async function loadIndex(signal?: AbortSignal, source?: MapSource): Promise<MapEntry[]> {
-  signal?.throwIfAborted();
-  const r = await fetch(mapUrl("index.json", source), { signal });
-  if (!r.ok) throw new Error(`地图清单加载失败：${r.status}`);
-  return r.json();
-}
-
-async function bitmap(url: string, signal: AbortSignal): Promise<ImageBitmap> {
-  const r = await fetch(url, { signal });
-  if (!r.ok) throw new Error(`${url} 加载失败：${r.status}`);
-  // 高程编码在像素里，必须关掉颜色管理和预乘
-  return createImageBitmap(await r.blob(), { premultiplyAlpha: "none", colorSpaceConversion: "none" });
+  return (await mapFile("index.json", signal, source)).json();
 }
 
 function pixels(img: ImageBitmap): Uint8ClampedArray {
@@ -109,9 +129,7 @@ function pixels(img: ImageBitmap): Uint8ClampedArray {
 /** 成功后 tactical 位图归地图持有者，切出且不再复用地图时由持有者 close。 */
 export async function loadMap(slug: string, cancel?: AbortSignal, source?: MapSource): Promise<MapData> {
   cancel?.throwIfAborted();
-  const url = (file: string) => mapAsset(slug, file, source);
-  const response = await fetch(url("map.json"), { signal: cancel });
-  if (!response.ok) throw new Error(`地图信息加载失败（HTTP ${response.status}）`);
+  const response = await mapFile(mapPath(slug, "map.json"), cancel, source);
   const info: MapInfo = await response.json();
   cancel?.throwIfAborted();
   if (info.slug !== slug) throw new Error("底图与请求的地图名称不符");
@@ -120,7 +138,9 @@ export async function loadMap(slug: string, cancel?: AbortSignal, source?: MapSo
   const signal = cancel ? AbortSignal.any([cancel, pending.signal]) : pending.signal;
   const opened = new Set<ImageBitmap>();
   const read = async (file: string) => {
-    const img = await bitmap(url(file), signal);
+    const blob = await (await mapFile(mapPath(slug, file), signal, source)).blob();
+    // 高程编码在像素里，必须关掉颜色管理和预乘
+    const img = await createImageBitmap(blob, { premultiplyAlpha: "none", colorSpaceConversion: "none" });
     // createImageBitmap 不能中止，其他请求失败后它仍可能晚到。
     if (signal.aborted) {
       img.close();
@@ -130,23 +150,22 @@ export async function loadMap(slug: string, cancel?: AbortSignal, source?: MapSo
     return img;
   };
   try {
-    const [hImg, lcImg, tac, roadPatches] = await Promise.all([
+    const [hImg, lcImg, tac, roadPatches, navigation] = await Promise.all([
       read("height.png"),
       read("landcover.png"),
       info.tactical ? read("tactical.png") : null,
-      fetch(url("roads.bin"), { signal }).then(async r => {
-        if (!r.ok) throw new Error("公路补充数据加载失败");
-        return new Uint32Array(await r.arrayBuffer());
-      }).catch(err => {
+      loadMapBuffer(slug, "roads.bin", signal, source).then(bytes => new Uint32Array(bytes)).catch(err => {
         signal.throwIfAborted();
+        if (siteMaps(source)) throw err;
         console.warn(err);
         return new Uint32Array();
       }),
+      siteMaps(source) ? mapFile(mapPath(slug, "navigation.bin"), signal, source).then(r => r.blob()) : undefined,
     ]);
     signal.throwIfAborted();
     const grids = decodeMapGrids(info, pixels(hImg), pixels(lcImg));
     if (tac) opened.delete(tac);
-    return { info, ...grids, roadPatches, navigationUrl: url("navigation.bin"), tactical: tac };
+    return { info, ...grids, roadPatches, navigation, navigationUrl: mapAsset(slug, "navigation.bin", source), tactical: tac };
   } finally {
     pending.abort();
     for (const img of opened) img.close();

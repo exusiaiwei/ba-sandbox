@@ -1,5 +1,5 @@
 // 构建只注册已验证的正式版组合。临时单位表沿用站点地图和规则，不能指定脚本、URL 或解码器。
-import { assetUrl } from "./assets.ts";
+import { loadSiteBytes, revision } from "./assets.ts";
 import { validateUnitData } from "./catalog-validation.ts";
 import type { MapEntry } from "./maps.ts";
 import { createUnitCatalog, type UnitCatalog } from "./units.ts";
@@ -44,12 +44,6 @@ export interface Environment extends Omit<SiteManifest, "channel" | "gameVersion
 const capabilities = Object.freeze({ planning: true, replay: true, combat: false });
 const revisionPattern = /^[0-9a-f]{16}$/;
 
-async function revision(bytes: ArrayBuffer) {
-  if (!globalThis.crypto?.subtle) throw new Error("校验环境资源需要 HTTPS 或 localhost");
-  const digest = await crypto.subtle.digest("SHA-256", bytes);
-  return Array.from(new Uint8Array(digest, 0, 8), b => b.toString(16).padStart(2, "0")).join("");
-}
-
 function decode(bytes: ArrayBuffer, label: string) {
   try {
     return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
@@ -59,14 +53,7 @@ function decode(bytes: ArrayBuffer, label: string) {
 }
 
 async function siteFile(path: string, expected: string, signal?: AbortSignal) {
-  const response = await fetch(assetUrl(path), { signal });
-  if (!response.ok) throw new Error(`加载 ${path} 失败（HTTP ${response.status}）`);
-  const data = await response.arrayBuffer();
-  signal?.throwIfAborted();
-  const actual = await revision(data);
-  signal?.throwIfAborted();
-  if (actual !== expected) throw new Error(`${path} 内容与环境修订不匹配`);
-  return decode(data, path);
+  return decode(await loadSiteBytes(path, signal, expected), path);
 }
 
 type Binding = Omit<Environment, "envId" | "replayEnvId" | "displayRevision">;
