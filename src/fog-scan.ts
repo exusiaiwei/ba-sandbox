@@ -1,5 +1,6 @@
 import type { HeightField, RubbleFootprint, SmokePuff, ViewshedResult } from "./heightfield";
 import type { MapData } from "./maps";
+import type { ReplayMechanicsProfile } from "./replay-mechanics";
 
 export type GroundObserver = {
   x: number;
@@ -16,9 +17,15 @@ export type FogScan = {
   observers: GroundObserver[];
   smoke: SmokePuff[];
   rubble?: { sig: string; footprints: RubbleFootprint[] };
+  mechanics?: ReplayMechanicsProfile;
 };
 
-export function groundScan(hf: HeightField, u: GroundObserver, extraSmokes?: readonly SmokePuff[]): ViewshedResult {
+export function groundScan(
+  hf: HeightField,
+  u: GroundObserver,
+  extraSmokes?: readonly SmokePuff[],
+  mechanics?: ReplayMechanicsProfile,
+): ViewshedResult {
   return hf.viewshed([u.x, u.y], u.eye, u.optics, {
     extraSmokes,
     rays: FOG_RAYS,
@@ -26,8 +33,10 @@ export function groundScan(hf: HeightField, u: GroundObserver, extraSmokes?: rea
     inBuilding: u.inBuilding,
     ignoreFootprints: u.footprints,
     outerMul: 1,
-    innerMul: 3,
+    innerMul: mechanics ? 2 : 3,
     ringStep: 18,
     sampleStep: 6,
+    mechanics,
+    maxDistanceCap: mechanics?.groundOpticsCaps[u.optics],
   });
 }

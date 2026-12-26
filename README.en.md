@@ -31,6 +31,12 @@ Covers 24 multiplayer maps (with official capture and deployment zones) plus 2 c
 
 ![3D view of Baltiisk Peninsula showing an M2A2 Bradley unit card, weapon range rings, and terrain/building-occluded viewshed](docs/images/terrain-viewshed.jpg)
 
+### Freedom Arrow Replay Support (On Demand)
+
+Vanilla startup, the unit library, and icon modes stay unchanged. Only when an imported replay is identified as Freedom Arrow / ArrowReplay (for example `aaVersion: 0.7.4-fa.1`) does the sandbox fetch a separate FA data pack and SVG icon manifest. Within that replay it uses the FA unit values and shows the matching factions and specialization decks (such as China's `轻合成·空军` or `火箭预备·中合成`), with players, AI, and scenario units attributed to their actual owners. Exiting the replay or loading a vanilla replay immediately restores the original data, icons, and display without leaving FA elements behind; vanilla replays never request the FA resources.
+
+The icons are self-contained SVGs: seven come from upstream self-contained vector masters and the rest are traced from real original PNG silhouettes. Sources and parameters are recorded in the [icon manifest](public/fa/icons/index.json). Replay parsing combines FA-specific state events with unit records to reconstruct timestamped kills and losses, then checks per-player totals against the match summary. Conquest end scores use the recorded result when available. Mid-match capture, contest, and destruction scores are labeled as estimates, and stay blank when the opening clock or scenario rules cannot be resolved. FA data, spotting, and scoring rules load only for identified FA replays. BA replays continue to use their original data and VP flow.
+
 ### Line-of-Sight Ruler, Time of Flight & Route Planning
 
 Press <kbd>L</kbd> to measure distance and direct line of sight, with single-shot time-of-flight estimates for artillery, mortars, MLRS, ballistic missiles, and air-launched cruise missiles. Press <kbd>N</kbd> to plan ground routes using the game navigation graphs and compare **Move** vs. **Fast Move** across the same waypoints, including road/off-road/forest splits and cumulative ETAs.

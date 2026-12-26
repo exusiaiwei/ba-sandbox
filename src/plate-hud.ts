@@ -86,6 +86,7 @@ function renderAmmoIconHtml(tier: DepletionTier): string {
 }
 
 export interface CombatFlankExtras {
+  forestCover?: number;
   sprintActive?: boolean;
   holdFire?: boolean;
   weaponsOff?: boolean;
@@ -103,7 +104,7 @@ export function renderFlankIconsHtml(
   extras?: CombatFlankExtras,
 ): { left: string; right: string } {
   let left = "";
-  if (inForest) left += FOREST_ICON_HTML;
+  if (inForest) left += FOREST_ICON_HTML.replace("×2", `×${extras?.forestCover ?? 2}`);
   if (extras?.radarActive) left += RADAR_ICON_HTML;
   if (extras?.sprintActive) left += SPRINT_ICON_HTML;
   if (extras?.weaponsOff) left += WEAPONS_OFF_ICON_HTML;
@@ -195,6 +196,7 @@ export function applyPlateStatus(
     }
   }
   const fForest = flank?.inForest ? 1 : 0;
+  const forestCover = flank?.forestCover ?? 2;
   const fSup = flank?.ifvSupplyTier ?? 0;
   const fFlr = flank?.flareTier ?? 0;
   const fAmm = flank?.ammoTier ?? 0;
@@ -204,10 +206,11 @@ export function applyPlateStatus(
   const fRadar = flank?.radarActive ? 1 : 0;
   const fCargo = flank?.cargoInfantry ? 1 : 0;
   const fFuel = flank?.lowFuel ? 1 : 0;
-  const flankBits = fForest | (fSup << 1) | (fFlr << 3) | (fAmm << 5) | (fSprint << 7) | (fHold << 8) | (fOff << 9) | (fRadar << 10) | (fCargo << 11) | (fFuel << 12);
+  const flankBits = fForest | (fSup << 1) | (fFlr << 3) | (fAmm << 5) | (fSprint << 7) | (fHold << 8) | (fOff << 9) | (fRadar << 10) | (fCargo << 11) | (fFuel << 12) | (Math.round(forestCover * 10) << 13);
   if (flankBits !== cache.flankBits) {
     cache.flankBits = flankBits;
     const html = renderFlankIconsHtml(Boolean(fForest), fSup, fFlr, fAmm, {
+      forestCover,
       sprintActive: Boolean(fSprint),
       holdFire: Boolean(fHold),
       weaponsOff: Boolean(fOff),

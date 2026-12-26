@@ -4,6 +4,7 @@ import { Line2 } from "three/examples/jsm/lines/Line2.js";
 import { LineGeometry } from "three/examples/jsm/lines/LineGeometry.js";
 import { LineMaterial } from "three/examples/jsm/lines/LineMaterial.js";
 import { FOREST, type HeightField, type LosResult, type RubbleFootprint, type SmokePuff, type ViewshedOptions } from "./heightfield";
+import { faOptics, faWeaponRange, type FreedomArrowRules } from "./replay-mechanics";
 import type { Cap, MapInfo } from "./maps";
 import type { BuildingHit } from "./scenery";
 import { coversMap, estimateRoute, routeTime } from "./route";
@@ -48,6 +49,17 @@ export const VIEWSHED_PRESETS: { id: ViewshedPreset; label: string; desc: string
   { id: "heli", label: "直升机 · 降高", desc: "按低空视野观察降高直升机。空地离地 8 m，飞到林区或楼顶上方会抬升。按 3 m 机身中心估算，视线穿林会衰减" },
   { id: "heli_high", label: "直升机 · 升高", desc: "升高直升机离地 40 m，仍使用低空视野。按 3 m 机身中心估算，视线越过树冠的部分不计林厚" },
 ];
+
+/** FA 初次发现参考目标。林地与建筑分别使用对应的掩体倍率。 */
+export const FA_VIEWSHED_PRESETS = VIEWSHED_PRESETS.map(p => {
+  switch (p.id) {
+    case "dual": return { ...p, label: "双圈（载具 / 步兵）", desc: "外圈为开阔载具，内圈为隐蔽 2 的步兵" };
+    case "inf_open": return { ...p, label: "开阔步兵（隐蔽 2）", desc: "初次发现，AntiVisible 为 0.5" };
+    case "inf_cover": return { ...p, label: "林中步兵（隐蔽 6）", desc: "步兵隐蔽 2，林中 ×3" };
+    case "recon_cover": return { ...p, label: "楼内侦察（隐蔽 10.5）", desc: "侦察隐蔽 3，楼内 ×3.5" };
+    default: return p;
+  }
+});
 
 export interface DemolishPreview {
   x: number;
@@ -307,6 +319,8 @@ export class Overlay {
       viewshed: boolean;
       preset: ViewshedPreset;
       fast?: boolean;
+      fa?: FreedomArrowRules;
+      radar?: FreedomArrowRules["radar"][number];
       ignoreFootprints?: readonly RubbleFootprint[];
     },
   ) {
@@ -314,12 +328,32 @@ export class Overlay {
     this.clear("selection");
     const hf = this.hf;
     if (!hf) return this.view.requestRender();
+    const { fa, radar } = opts;
+    const heli = opts.preset === "heli" || opts.preset === "heli_high";
     if (opts.viewshed) {
       const vs = this.viewshedParams(u, opts.preset, inBuilding, opts.fast ?? false, opts.ignoreFootprints);
+      if (fa) {
+        const profile = fa.detection;
+        vs.opts.mechanics = profile;
+        if (heli) vs.optics = faOptics(fa, u, radar).heli;
+        else vs.opts.maxDistanceCap = profile.groundOpticsCaps[u.vision[0]];
+        switch (opts.preset) {
+          case "dual": vs.opts.innerMul = 2; break;
+          case "inf_open": vs.opts.outerMul = 2; break;
+          case "inf_cover": vs.opts.outerMul = 2 * profile.forestCover; break;
+          case "recon_cover": vs.opts.outerMul = 3 * profile.buildingCover; break;
+        }
+      }
       if (vs.optics > 0) this.viewshedMesh(pos, eye, vs.optics, vs.opts, colorHex);
     }
     if (opts.rings) {
-      const rings = unitRings(u);
+      const rings = unitRings(u, fa && {
+        groundVision: Math.min(u.vision[0], fa.detection.groundOpticsCaps[u.vision[0]] ?? Infinity),
+        airRange: w => {
+          const range = faWeaponRange(fa, w, radar);
+          return heli ? range.heli : Math.max(range.low, range.high);
+        },
+      });
       rings.forEach((r, i) => {
         const col = RING_COLORS[r.kind];
         this.line("selection", circlePts(pos, r.r, 160), col, r.kind === "vision" ? 1.8 : 2.2, 0.95, r.kind === "vision" || r.kind === "air");

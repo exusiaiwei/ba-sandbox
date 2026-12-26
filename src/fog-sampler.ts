@@ -1,5 +1,6 @@
 import type { HeightField, SmokePuff, ViewshedResult } from "./heightfield";
 import { groundScan, type FogGrid, type FogScan, type GroundObserver } from "./fog-scan";
+import type { ReplayMechanicsProfile } from "./replay-mechanics";
 
 type Task = {
   scan: FogScan;
@@ -32,22 +33,27 @@ export class FogSampler {
     clearTimeout(this.timer);
   }
 
-  sample(hf: HeightField, observers: GroundObserver[], extra: readonly SmokePuff[] | undefined,
-    finish: Task["finish"]) {
+  sample(
+    hf: HeightField,
+    observers: GroundObserver[],
+    extra: readonly SmokePuff[] | undefined,
+    finish: Task["finish"],
+    mechanics?: ReplayMechanicsProfile,
+  ) {
     this.cancel();
     // A stationary deployment only needs one scan. Show it immediately, and
     // pay for a second terrain grid only if a large batch recurs.
     const large = observers.length >= 12;
     if (!large || !this.primed || this.disabled || typeof Worker === "undefined") {
       if (large) this.primed = true;
-      finish(observers.map(u => groundScan(hf, u, extra)));
+      finish(observers.map(u => groundScan(hf, u, extra, mechanics)));
       return;
     }
     const fail = () => {
       const latest = this.waiting ?? this.current;
       this.stop();
       this.disabled = true;
-      if (latest) latest.finish(latest.scan.observers.map(u => groundScan(hf, u, latest.scan.smoke)));
+      if (latest) latest.finish(latest.scan.observers.map(u => groundScan(hf, u, latest.scan.smoke, latest.scan.mechanics)));
     };
 
     // The smoke list can change in place. Snapshot only the moving parts;
@@ -55,6 +61,7 @@ export class FogSampler {
     const scan: FogScan = {
       observers,
       smoke: [...hf.smokePuffs, ...(extra ?? [])].map(({ x, y, r }) => ({ x, y, r })),
+      mechanics,
     };
     if (this.sig !== hf.rubbleSignature) {
       scan.rubble = { sig: hf.rubbleSignature, footprints: [...hf.rubbleFootprints] };

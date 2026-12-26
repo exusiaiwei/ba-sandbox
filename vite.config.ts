@@ -6,7 +6,7 @@ import { defineConfig } from "vite";
 // 只给随镜像发布的数据生成版本号。单张地图更新不会让其他地图的缓存失效。
 function dataVersions() {
   const versions: Record<string, string> = {};
-  const files = ["units.json"];
+  const files = ["units.json", "fa/units.json"];
   for (const dir of ["maps", "models"]) {
     for (const entry of readdirSync(`public/${dir}`, { recursive: true, withFileTypes: true })) {
       if (entry.isFile()) files.push(relative("public", join(entry.parentPath, entry.name)).split(sep).join("/"));

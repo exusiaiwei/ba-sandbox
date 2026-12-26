@@ -26,8 +26,12 @@ HERE = pathlib.Path(__file__).resolve().parent.parent
 GAME = pathlib.Path(os.environ.get("BA_GAME_DIR") or (HERE.parent / "data/game"))
 OUT = HERE / "public/units.json"
 # 沙盘使用的兵种和角色名称。键为客户端枚举值。
-CATEGORY = {0: "Recon", 1: "Infantry", 2: "Combat", 3: "Support", 5: "Helicopters", 6: "Air"}
-UNIT_TYPE = {2: "Infantry", 4: "Vehicle", 8: "Helicopter", 16: "Plane"}
+CATEGORY = {0: "Recon", 1: "Infantry", 2: "Combat", 3: "Support", 4: "Support", 5: "Helicopters", 6: "Air"}
+UNIT_TYPE = {2: "Infantry", 4: "Vehicle", 8: "Helicopter", 16: "Plane", 32: "Vehicle"}
+# 原版公开客户端只有俄、美两军；Freedom Arrow 在同一套表里追加了中国与欧洲预览阵营。
+NATION_OF = {1: "ru", 2: "us"}
+# 不进军械库、但会在对局流中出现的隐藏单位（例如 Freedom Arrow 的 AGS-17 班组）；供回放反查。
+EXTRA_REPLAY_UNIT_IDS: set[int] = set()
 ROLE = {
     0: "Misc/Crew",
     10: "IFV",
@@ -58,6 +62,7 @@ ROLE = {
     162: "Strategic Bomber",
     163: "Transport Aircraft",
     164: "Fighter",
+    201: "Landing Craft",
 }
 
 # 规范化的专精全称修正与简称表
@@ -200,7 +205,7 @@ def dedup_weapons(ws: list[dict]) -> list[dict]:
     return out
 
 
-def main():
+def main(*, include_ammo_ids=False):
     manifest = json.loads((GAME / "manifest.json").read_text())
     raw = (GAME / "database.json").read_bytes()
     if not manifest.get("game_version") or manifest.get("database_sha256") != hashlib.sha256(raw).hexdigest():
@@ -210,7 +215,7 @@ def main():
         raise ValueError("客户端数据库不完整")
     chi = json.loads((GAME / "localization/chi.json").read_text())
     chi_lo = {k.lower(): v for k, v in chi.items() if isinstance(v, str)}
-    nation_of = {1: "ru", 2: "us"}
+    nation_of = NATION_OF
     specs = []
     for s in db["Specializations"]:
         if s["CountryId"] not in nation_of or not s.get("ShowInHangar", True):
@@ -310,6 +315,8 @@ def main():
                 "g": guided,
                 "at": top_at,
             })
+            if include_ammo_ids:
+                res[-1]["ammoId"] = a["Id"]
         return res
 
     def turret_weapons(uid: int, tid: int, allowed_tids: set[int] | None, visited: set[int] | None = None) -> list[dict]:
@@ -392,9 +399,12 @@ def main():
     # 可用专精和运输配置决定常规编制。保留军械库及改装子单位的 ID，供旧方案、回放反查。
     # 剧情、训练靶和编辑器对象不作为可部署的单位。
     for uid, du in db_units.items():
-        if not (du["DisplayInArmory"] or du["IsUnitModification"] or uid in unit_specs):
+        if not (du["DisplayInArmory"] or du["IsUnitModification"] or uid in unit_specs or uid in EXTRA_REPLAY_UNIT_IDS):
             continue
-        if du["CountryId"] not in nation_of or du["CategoryType"] == 4:
+        # CategoryType 4 在原版表里是剧情、舰船、平民和乘员等非军械库对象。
+        # 只有显式列入回放专用清单的条目才接收，并按其实体类型归入最近的沙盘类别，供回放显示。
+        replay_extra = uid in EXTRA_REPLAY_UNIT_IDS
+        if du["CountryId"] not in nation_of or (du["CategoryType"] == 4 and not replay_extra):
             if uid in unit_specs:
                 raise ValueError(f"尚未支持的编制单位 {uid}: {du['HUDName']}")
             continue
@@ -408,7 +418,9 @@ def main():
         base_label = du["ThumbnailFileName"]
         common = {
             "id": uid, "nation": nation_of[du["CountryId"]],
-            "cat": CATEGORY[du["CategoryType"]], "role": ROLE[du["Role"]], "type": UNIT_TYPE[du["Type"]],
+            "cat": ("Infantry" if du["Type"] == 2 else "Helicopters" if du["Type"] == 8 else "Support")
+                   if du["CategoryType"] == 4 else CATEGORY[du["CategoryType"]],
+            "role": ROLE.get(du["Role"], f"Role {du['Role']}"), "type": UNIT_TYPE[du["Type"]],
             "h": du["Height"], "len": du["Length"], "wid": du["Width"],
             "specs": sorted(set(unit_specs.get(uid, []))),
         }

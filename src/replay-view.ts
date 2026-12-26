@@ -6,9 +6,9 @@ import { helicopterEye } from "./helicopter";
 import { activityBins } from "./replay-activity";
 import { downloadReplay } from "./replay-sync";
 import { ReplayColors, teamColor, type Team } from "./replay-colors";
-import { unitIcon } from "./icons";
+import { iconMode, prepareFaIcons, setIconMode, unitIcon, type IconMode } from "./icons";
 import type { MapEntry } from "./maps";
-import { DEFAULT_SUPPLY_R, formatDist, VIEWSHED_PRESETS, type Overlay, type ViewshedPreset } from "./overlay";
+import { DEFAULT_SUPPLY_R, FA_VIEWSHED_PRESETS, formatDist, VIEWSHED_PRESETS, type Overlay, type ViewshedPreset } from "./overlay";
 import {
   applyPlateStatus,
   buildPlateInnerHtml,
@@ -26,6 +26,7 @@ import {
   matchReplayMap,
   parseReplayStream,
   peekReplayZip,
+  replaySourceLabel,
   samplePlayerEcon,
   sampleReplayFrame,
   sampleUnitAt,
@@ -37,6 +38,7 @@ import {
   type ReplayUnitTrack,
   type SampledUnit,
 } from "./replay";
+import { activeRadar, FA_CREW, faOptics, faWeaponRange, lastAt } from "./replay-mechanics";
 import type { BuildingHit, Scenery } from "./scenery";
 import { smokeRingTexture } from "./smoke-tex";
 import {
@@ -51,7 +53,7 @@ import {
 import type { Store } from "./store";
 import { UI_ICONS } from "./ui-icons";
 import { statIconSvg } from "./game-icons";
-import { CAT_ORDER, CAT_ZH, unitDef, unitModSummary, type UnitDef } from "./units";
+import { CAT_ORDER, CAT_ZH, prepareFreedomArrowUnits, setFreedomArrowUnits, unitDef, unitModSummary, type UnitDef } from "./units";
 import type { View } from "./view";
 import { TeamFog, type GroundObserver } from "./team-fog";
 
@@ -73,7 +75,21 @@ function fmtPts(v: number): string {
   return String(Math.round(v));
 }
 
-function phaseLabel(tMs: number): string {
+function phaseLabel(tMs: number, replay: ParsedReplay): string {
+  if (replay.fa) {
+    if (replay.battleStartMs !== undefined && tMs < replay.battleStartMs) return "开局准备";
+    if (replay.header.partialRecording) return "录制片段";
+    if (replay.conquest && replay.battleStartMs !== undefined) {
+      const elapsed = (tMs - replay.battleStartMs) / 1000;
+      const config = replay.fa.conquest;
+      if (elapsed < config.openingDelaySeconds) return "初次接触";
+      if (config.destructionRate > 0 && config.destructionWindowSeconds > 0 &&
+          elapsed >= replay.conquest.durationSeconds - config.destructionWindowSeconds) return "征服与摧毁";
+      return "征服";
+    }
+    if (!replay.phaseEndsMs.length) return "对局中";
+    return `Phase ${1 + replay.phaseEndsMs.filter(end => end <= tMs).length}`;
+  }
   const s = tMs / 1000;
   if (s < 60) return "部署阶段";
   if (s <= 960) return "Phase 1";
@@ -147,6 +163,8 @@ export class ReplayPlayer {
   private labelRoot: HTMLElement;
 
   private replay: ParsedReplay | null = null;
+  /** 进入 FA 回放时临时覆盖的图标模式；退出或加载失败时恢复。 */
+  private faIconRestore: IconMode | null = null;
   private frame: ReplayFrame | null = null;
   private resolvedBuildings: { t: number; idx: number }[] = [];
   private lastRubbleCount = -1;
@@ -165,6 +183,7 @@ export class ReplayPlayer {
   private teamView: "all" | 0 | 1 = "all";
   private showTeamFog = true;
   private hideUnspotted = true;
+  private lastFaVisionMs = -1;
   private spottedUnits = new Set<number>();
   private spottedSupplies = new Set<number>();
   private lastFogSync = 0;
@@ -416,12 +435,16 @@ export class ReplayPlayer {
       this.fog.hide();
       return;
     }
+    const mechanics = this.frame.fa?.detection;
     const now = performance.now();
     if (!force && now - this.lastFogSync < 240) return;
     this.lastFogSync = now;
 
     // 1. 精确 3D 判定敌方在场单位与补给是否已被所选阵营发现
-    const sp = computeTeamSpotted(this.frame, this.teamView, hf, this.scenery);
+    const continuing = mechanics && !this.scrubbing && this.lastFaVisionMs >= 0 && this.frame.tMs >= this.lastFaVisionMs;
+    const previous = continuing ? { spottedUnits: this.spottedUnits, spottedSupplies: this.spottedSupplies } : undefined;
+    const sp = computeTeamSpotted(this.frame, this.teamView, hf, this.scenery, previous);
+    this.lastFaVisionMs = mechanics ? this.frame.tMs : -1;
     this.spottedUnits = sp.spottedUnits;
     this.spottedSupplies = sp.spottedSupplies;
 
@@ -433,14 +456,15 @@ export class ReplayPlayer {
 
     const observers: GroundObserver[] = [];
     for (const u of this.frame.units) {
-      if (u.track.team !== this.teamView || u.inTransport) continue;
+      if (u.track.team !== this.teamView || u.inTransport || u.track.fa?.scenario) continue;
+      if (u.track.fa?.deathMs !== undefined && u.track.fa.deathMs <= this.frame.tMs) continue;
       if (!hf.inside(u.x, u.y)) continue;
       const def = trackUnitDef(u.track);
       if (!def || def.vision[0] <= 0) continue;
       const { eye, inBuilding, footprints } = this.resolveUnitEye(u);
       observers.push({ x: u.x, y: u.y, eye, inBuilding, footprints, optics: def.vision[0] });
     }
-    this.fog.paint(observers);
+    this.fog.paint(observers, undefined, mechanics);
   }
 
   private initColors(replay: ParsedReplay) {
@@ -738,6 +762,22 @@ export class ReplayPlayer {
 
   // ---------- 加载回放 ----------
 
+  /** 仅在 FA 回放进入后启用 FA 单位注册表与 SVG 标牌；原版回放不调用。 */
+  private enterFaReplayMode() {
+    setFreedomArrowUnits(true);
+    if (this.faIconRestore === null) this.faIconRestore = iconMode;
+    setIconMode("fa");
+  }
+
+  /** 退出 FA 回放或切换到原版回放时恢复原版数据与玩家原来的图标模式。 */
+  private leaveFaReplayMode() {
+    setFreedomArrowUnits(false);
+    if (this.faIconRestore !== null) {
+      setIconMode(this.faIconRestore);
+      this.faIconRestore = null;
+    }
+  }
+
   async loadFile(file: File) {
     if (this.store.watchingLecture) return;
     const signal = this.beginLoad(null);
@@ -771,6 +811,11 @@ export class ReplayPlayer {
   private async loadArrayBuffer(ab: ArrayBuffer, fileName: string, fileId: string, fromRemote: boolean, signal: AbortSignal) {
     const { zip, header } = await peekReplayZip(ab);
     signal.throwIfAborted();
+    if (header.isFreedomArrow) {
+      this.host.setLoading("加载 Freedom Arrow 数据…");
+      await Promise.all([prepareFreedomArrowUnits(), prepareFaIcons()]);
+      signal.throwIfAborted();
+    }
     const matched = matchReplayMap(header, this.host.maps());
     await this.host.ensureMap(matched?.slug, signal);
     signal.throwIfAborted();
@@ -785,6 +830,7 @@ export class ReplayPlayer {
 
   private enterReplay(parsed: ParsedReplay, fileId: string, fileName: string, fromRemote: boolean) {
     this.exit(true, true);
+    if (parsed.header.isFreedomArrow) this.enterFaReplayMode();
     this.replay = parsed;
     this.initColors(parsed);
     this.loadedFileId = fileId;
@@ -810,6 +856,7 @@ export class ReplayPlayer {
     this.drawerOpen = true;
     $<HTMLInputElement>("rpFowMesh").checked = true;
     $<HTMLInputElement>("rpFowHide").checked = true;
+    $("rpFowNote").textContent = parsed.fa ? "FA " + parsed.fa.detection.version + " · 视野推算 · 争夺状态按单位位置估计" : "";
     this.fog.build();
 
     // 预解析 0x00 0x54 建筑摧毁事件对应的真实 3D 建筑索引（去重避免同次轰炸重复命中同一栋楼）
@@ -825,7 +872,9 @@ export class ReplayPlayer {
       }
     }
 
-    this.tMs = Math.min(65000, parsed.header.durationMs); // 跳过前 60s 部署读秒直接进入开局行军
+    // FA 剧本的准备时间不固定，中途录制从片段起点开始。
+    const start = parsed.battleStartMs ?? 0;
+    this.tMs = parsed.fa ? (start < parsed.header.durationMs ? start : 0) : Math.min(65000, parsed.header.durationMs);
     this.playing = !fromRemote;
     this.group.visible = true;
     this.labelRoot.hidden = false;
@@ -864,7 +913,9 @@ export class ReplayPlayer {
     const hint = $("rpActivityHint");
     bar.replaceChildren();
     hint.hidden = true;
-    const points = this.overlay.caps.map(c => c.label[0]);
+    const points = this.replay.faZones?.map(z =>
+      z.mapIndex === undefined ? "#" + z.id : this.overlay.caps[z.mapIndex]?.label[0] ?? "#" + z.id,
+    ) ?? this.overlay.caps.map(c => c.label[0]);
     bins.forEach(b => {
       const col = document.createElement("div");
       col.style.flexGrow = String(b.to - b.from);
@@ -906,7 +957,19 @@ export class ReplayPlayer {
     if (!this.replay) { box.innerHTML = ""; return; }
     const dur = Math.max(1, this.replay.header.durationMs);
     const marks: { t: number; label: string }[] = [];
-    if (dur > 120000) marks.push({ t: 60000, label: "P1" });
+    if (this.replay.fa) {
+      const { battleStartMs, conquest, fa } = this.replay;
+      if (battleStartMs && battleStartMs < dur) marks.push({ t: battleStartMs, label: "开局" });
+      if (conquest && battleStartMs !== undefined) {
+        const rules = fa.conquest;
+        const scoring = battleStartMs + rules.openingDelaySeconds * 1000;
+        const destruction = battleStartMs + (conquest.durationSeconds - rules.destructionWindowSeconds) * 1000;
+        if (scoring > battleStartMs && scoring < dur) marks.push({ t: scoring, label: "征服" });
+        if (rules.destructionRate > 0 && rules.destructionWindowSeconds > 0 && destruction > scoring && destruction < dur) {
+          marks.push({ t: destruction, label: "摧毁" });
+        }
+      }
+    } else if (dur > 120000) marks.push({ t: 60000, label: "P1" });
     this.replay.phaseEndsMs.forEach((t, i) => {
       if (t > 60000 && t < dur - 5000) marks.push({ t, label: `P${i + 2}` });
     });
@@ -944,6 +1007,7 @@ export class ReplayPlayer {
   exit(silent = false, fromRemote = false) {
     if (!fromRemote && this.store.watchingLecture) return;
     if (!silent) this.cancelLoad();
+    this.leaveFaReplayMode();
     const hadSynced = Boolean(this.loadedFileId);
     this.stopLoop();
     if (this.scrubRaf) {
@@ -963,6 +1027,8 @@ export class ReplayPlayer {
     this.followSelected = false;
     this.filterPlayerId = null;
     this.teamView = "all";
+    $("rpFowNote").textContent = "";
+    this.lastFaVisionMs = -1;
     this.spottedUnits.clear();
     this.spottedSupplies.clear();
     this.fog.hide();
@@ -1042,6 +1108,7 @@ export class ReplayPlayer {
     if (!this.replay) return;
     this.lastPerf = performance.now();
     this.fog.invalidate();
+    this.lastFaVisionMs = -1;
     this.tMs = Math.max(0, Math.min(this.replay.header.durationMs, tMs));
     this.frame = sampleReplayFrame(this.replay, this.tMs);
     this.sync3D(true);
@@ -1174,7 +1241,13 @@ export class ReplayPlayer {
     const col = new THREE.Color();
 
     // 0. 同步占领点实时归属颜色与实时拆楼坍塌状态
-    this.overlay.setCapOwners(f.capOwners);
+    if (r.faZones) {
+      const owners = new Array<-1 | 0 | 1>(this.overlay.caps.length).fill(-1);
+      r.faZones.forEach(({ mapIndex }, i) => {
+        if (mapIndex !== undefined) owners[mapIndex] = f.capOwners[i];
+      });
+      this.overlay.setCapOwners(owners);
+    } else this.overlay.setCapOwners(f.capOwners);
     let bCount = 0;
     for (const b of this.resolvedBuildings) {
       if (b.t > f.tMs) break;
@@ -1464,6 +1537,10 @@ export class ReplayPlayer {
     const flareTier = def && (def.type === "Helicopter" || def.type === "Plane") ? u.flareTier : 0;
     applyPlateStatus(entry.el, u.hpPct, u.stressPct, u.crit, entry.cache, allowCrits, {
       inForest,
+      forestCover: this.replay?.fa?.detection.forestCover,
+      radarActive: !!this.replay?.fa && !!activeRadar(this.replay.fa, u.track.fa, this.tMs),
+      sprintActive: u.track.fa && lastAt(u.track.fa.sprint, this.tMs)?.active,
+      holdFire: u.track.fa && lastAt(u.track.fa.holdFire, this.tMs)?.active,
       ifvSupplyTier: u.ifvSupplyTier,
       flareTier,
       ammoTier: u.ammoTier,
@@ -1880,6 +1957,8 @@ export class ReplayPlayer {
     const pHex = this.colors.player(track.clientId, track.team);
     this.overlay.showReplayUnit(def, [sample.x, sample.y], eye, inBuilding, pHex, {
       ...this.inspectOpts,
+      fa: this.replay.fa,
+      radar: this.replay.fa && activeRadar(this.replay.fa, track.fa, this.tMs),
       fast,
       ignoreFootprints: footprints,
     });
@@ -1907,10 +1986,27 @@ export class ReplayPlayer {
     const def = trackUnitDef(track);
     const eyeInfo = this.resolveUnitEye({ track, ...sample, firing: false, ...st });
     const chips: string[] = [];
+    if (track.fa) {
+      const state = track.fa;
+      const aps = lastAt(state.aps, this.tMs)?.count ?? state.equipment.aps;
+      const smoke = lastAt(state.smoke, this.tMs)?.count ?? state.equipment.smokeCount;
+      const fuel = lastAt(state.fuel, this.tMs);
+      const decoy = lastAt(state.decoy, this.tMs);
+      const altitude = lastAt(state.altitudeCommand, this.tMs);
+      if (aps !== undefined) chips.push(`<span class="rc-live-chip">APS 余量 ${aps}</span>`);
+      if (smoke !== undefined) chips.push(`<span class="rc-live-chip">烟幕余量 ${smoke}</span>`);
+      if (fuel) chips.push(`<span class="rc-live-chip">燃油 ${Math.round(fuel.seconds)} s</span>`);
+      if (decoy?.active && this.tMs - decoy.t < (state.equipment.flareDurationMs ?? Infinity)) {
+        chips.push(`<span class="rc-live-chip">释放热诱</span>`);
+      }
+      if (altitude) chips.push(`<span class="rc-live-chip">${altitude.active ? "低空" : "高空"}指令</span>`);
+      if (lastAt(state.afterburner, this.tMs)?.active) chips.push(`<span class="rc-live-chip">加力开启</span>`);
+      if (lastAt(state.resupply, this.tMs)?.active) chips.push(`<span class="rc-live-chip">补给开启</span>`);
+    }
     const men = squadAliveMen(def, st.hp, track.maxHp);
     if (men) {
       const cls = men[0] < men[1] ? (st.hpPct <= 35 ? " danger" : " warn") : "";
-      chips.push(`<span class="rc-live-chip${cls}">兵力 ${men[0]}/${men[1]} 人</span>`);
+      chips.push(`<span class="rc-live-chip${cls}">兵力 ${track.fa ? "约 " : ""}${men[0]}/${men[1]} 人</span>`);
     } else if (track.maxHp > 0) {
       const cls = st.hpPct <= 30 ? " danger" : st.hpPct < 99.5 ? " warn" : "";
       chips.push(`<span class="rc-live-chip${cls}">生命 ${Math.max(0, Math.round(st.hp))}/${Math.round(track.maxHp)}</span>`);
@@ -1919,8 +2015,14 @@ export class ReplayPlayer {
       const cls = st.stressPct >= 80 ? " danger" : st.stressPct >= 50 ? " warn" : "";
       chips.push(`<span class="rc-live-chip${cls}">压力 ${Math.round(st.stressPct)}%</span>`);
     }
+    if (track.fa?.equipment.radar && this.replay.fa) {
+      const active = !!activeRadar(this.replay.fa, track.fa, this.tMs);
+      if (box.dataset.radar !== String(active)) return this.renderUnitCard();
+      chips.push(`<span class="rc-live-chip">雷达${active ? "开启" : "关闭"}</span>`);
+    }
     if (this.isUnitInForest(sample, def)) {
-      chips.push(`<span class="rc-live-chip ok">林中隐蔽</span>`);
+      const suffix = this.replay.fa ? ` ×${this.replay.fa.detection.forestCover}` : "";
+      chips.push(`<span class="rc-live-chip ok">林中隐蔽${suffix}</span>`);
     }
     if (st.ifvSupplyTier > 0 && track.ifvSupplyMax) {
       const cls = st.ifvSupplyTier === 3 ? " danger" : st.ifvSupplyTier === 2 ? " warn" : " ok";
@@ -1963,14 +2065,19 @@ export class ReplayPlayer {
     const teamTag = this.colors.name(track.team);
     const colKey = this.colors.key(track.team);
     const km = (v: number) => (v > 0 ? formatDist(v) : "—");
-    const presetOpts = VIEWSHED_PRESETS
+    const fa = this.replay.fa;
+    const radar = fa && activeRadar(fa, track.fa, this.tMs);
+    const optics = fa && faOptics(fa, def, radar);
+    const cap = fa?.detection.groundOpticsCaps[def.vision[0]];
+    const presetOpts = (fa ? FA_VIEWSHED_PRESETS : VIEWSHED_PRESETS)
       .map((p) => `<option value="${p.id}" title="${esc(p.desc)}"${this.inspectOpts.preset === p.id ? " selected" : ""}>${esc(p.label)}</option>`)
       .join("");
     const lifeTxt = track.deathReason === 2
-      ? `阵亡 @ ${fmtTime(track.despawnMs)}`
+      ? `阵亡 @ ${fmtTime(track.fa?.deathMs ?? track.despawnMs)}`
       : track.deathReason === 1
-        ? track.despawnMs === this.replay.header.durationMs ? "终场已退还" : `离场约 ${fmtTime(track.despawnMs)}`
-        : "存活至终局";
+        ? track.fa?.refundMs !== undefined ? `退还 @ ${fmtTime(track.fa.refundMs)}`
+          : track.despawnMs === this.replay.header.durationMs ? "终场已退还" : `离场约 ${fmtTime(track.despawnMs)}`
+        : this.replay.header.partialRecording ? "片段结束时在场" : "存活至终局";
     const modSum = unitModSummary(baseDef, track.mods);
     const modsHtml = modSum.length
       ? `<div class="rc-mods"><div class="rc-mods-h">实际改装配置</div><div class="rc-mods-list">${modSum.map((x) => `<span class="rc-mod-chip"><small>${esc(x.slot)}</small>${esc(x.name)}</span>`).join("")}</div></div>`
@@ -1982,9 +2089,10 @@ export class ReplayPlayer {
       : "";
     const weaponsHtml = def.weapons.length
       ? `<div class="uc-sec"><table class="uc-wpn-tbl">${def.weapons.map((w) => {
-          const air = Math.max(w.r[1], w.r[2]);
+          const range = fa && faWeaponRange(fa, w, radar);
+          const air = range ? Math.max(range.low, range.high) : Math.max(w.r[1], w.r[2]);
           return `<tr><td>${esc(w.n)}<br><span class="sub">${esc(w.a ?? "")}${w.g ? " · 制导" : ""}${w.at ? " · 攻顶" : ""}${w.pen ? ` · 穿深&nbsp;${w.pen}` : ""}</span></td>
-            <td class="r">${w.r[0] ? `对地 ${km(w.r[0])}` : ""}${air ? `<br>对空 ${km(air)}` : ""}${w.min ? `<br>最小 ${km(w.min)}` : ""}</td></tr>`;
+            <td class="r">${w.r[0] ? `对地 ${km(w.r[0])}` : ""}${air ? `<br>对空 ${km(air)}` : ""}${range?.heli ? `<br>对直 ${km(range.heli)}` : ""}${w.min ? `<br>最小 ${km(w.min)}` : ""}</td></tr>`;
         }).join("")}</table></div>`
       : "";
 
@@ -1993,23 +2101,23 @@ export class ReplayPlayer {
         <span class="ms">${unitIcon(def, colKey, 18, pHex)}</span>
         <div class="uc-title">
           <div class="uc-title-top"><h3>${esc(def.name)}</h3><span class="uc-cost-pill">${track.cost || def.cost} 点</span></div>
-          <div class="sub"><i class="pdot" style="background:${pHex}"></i>${teamTag} · <span style="color:color-mix(in srgb, ${pHex}, white 48%)">${esc(pl?.name ?? "未知玩家")}</span> · ${lifeTxt}</div>
+          <div class="sub"><i class="pdot" style="background:${pHex}"></i>${teamTag} · <span style="color:color-mix(in srgb, ${pHex}, white 48%)">${esc(pl?.name ?? (track.fa?.scenario || track.clientId < 0 ? "场景单位" : "未知玩家"))}</span> · ${lifeTxt}</div>
         </div>
         <button type="button" class="icon uc-close" data-act="close" aria-label="关闭">${UI_ICONS.close}</button>
       </div>
       <div class="uc-stats">
-        <div class="uc-stat"><span>隐蔽</span><b>${def.stealth}</b>${def.type === "Helicopter" || def.type === "Plane" ? "" : "<small>林楼×2</small>"}</div>
-        <div class="uc-stat"><span>视野</span><b>${km(def.vision[0])}</b><small>低 ${km(def.vision[1])}</small></div>
+        <div class="uc-stat"><span>隐蔽</span><b>${fa && def.stealth > 0 ? +((1 / def.stealth).toFixed(2)) : def.stealth}</b>${def.type === "Helicopter" || def.type === "Plane" ? "" : `<small>${fa ? `林×${fa.detection.forestCover} / 楼×${fa.detection.buildingCover}` : "林楼×2"}</small>`}</div>
+        <div class="uc-stat"><span>视野</span><b>${km(Math.min(def.vision[0], cap ?? Infinity))}</b><small>低 ${km(optics?.low ?? def.vision[1])}${optics ? ` · 直 ${km(optics.heli)}` : ""}</small></div>
         <div class="uc-stat"><span>生命</span><b>${hpVal ?? "—"}</b><small>#${track.netId}</small></div>
       </div>
       ${armHtml}
-      <div class="uc-eye" id="rcEyeBox"></div>
+      <div class="uc-eye" id="rcEyeBox" data-radar="${!!radar}"></div>
       ${modsHtml}
       ${weaponsHtml}
       <div class="uc-foot">
         <div class="opts">
           <label class="chk"><input type="checkbox" data-opt="rings" ${this.inspectOpts.rings ? "checked" : ""}/>射程圈</label>
-          <label class="chk"><input type="checkbox" data-opt="viewshed" ${this.inspectOpts.viewshed ? "checked" : ""}/>真实视野</label>
+          <label class="chk"><input type="checkbox" data-opt="viewshed" ${this.inspectOpts.viewshed ? "checked" : ""}/>${fa ? "推算视野" : "真实视野"}</label>
         </div>
         ${this.inspectOpts.viewshed ? `<div class="vsrow"><span>目标</span><select data-opt="preset">${presetOpts}</select></div>` : ""}
         <div class="btns">
@@ -2090,14 +2198,22 @@ export class ReplayPlayer {
       scrub.value = this.tMs === this.replay?.header.durationMs ? scrub.max : String(Math.round(this.tMs));
     }
     const vp = this.frame.vp;
+    const score = $("rpScore");
+    const conquest = this.replay?.conquest;
+    const recorded = conquest?.finalRecorded && this.tMs >= this.replay!.header.durationMs;
+    const label = conquest ? (recorded ? "FA 结算" : "FA 推算") : "VP";
+    const unknown = conquest && !recorded && !conquest.canEstimate;
+    score.title = conquest
+      ? recorded ? "FA 征服积分，取自录像结算" : unknown ? "录像缺少开局时钟或对应剧本权重" : "FA 征服积分推算，争夺状态与摧毁奖励可能有偏差"
+      : "大比分（阶段占点结算 Victory Points）与当前阶段占点读条";
     const pt = this.frame.phaseTick;
-    const diff = pt.alpha - pt.bravo;
+    const diff = conquest ? 0 : pt.alpha - pt.bravo;
     const ptHtml = diff > 0
       ? `<small class="pt t0" title="当前阶段 Alpha 占点领先值">+${diff}</small>`
       : diff < 0
         ? `<small class="pt t1" title="当前阶段 Bravo 占点领先值">+${-diff}</small>`
         : "";
-    $("rpScore").innerHTML = `<span class="vp-k">VP</span><span class="t0">${vp.alpha}</span><em>:</em><span class="t1">${vp.bravo}</span>${ptHtml}`;
+    score.innerHTML = `<span class="vp-k">${label}</span><span class="t0">${unknown ? "—" : vp.alpha}</span><em>:</em><span class="t1">${unknown ? "—" : vp.bravo}</span>${ptHtml}`;
     if (this.activeTab === "overview") this.updateLiveStatsUI(forceKd);
     else if (this.activeTab === "sorties" && this.kdScope === "live" && (forceKd || performance.now() - this.lastKdSync > 700)) {
       this.lastKdSync = performance.now();
@@ -2117,7 +2233,9 @@ export class ReplayPlayer {
     const [a, b] = kd.byTeam;
     const total = a.killPts + b.killPts;
     const alpha = total ? Math.round(a.killPts / total * 100) : 50;
-    $("rpKdMeta").textContent = isLive ? `${phaseLabel(queryT)} · ${fmtTime(queryT)}` : `终场 · ${fmtTime(queryT)}`;
+    const scope = isLive ? phaseLabel(queryT, r) : r.header.partialRecording ? "片段结束" : "终场";
+    const result = r.conquest && !isLive && r.conquest.finalRecorded ? r.vpScores.at(-1) : undefined;
+    $("rpKdMeta").textContent = result ? `FA 结算 ${result.alpha}∶${result.bravo}` : `${scope} · ${fmtTime(queryT)}`;
     $("rpTotals").textContent = `双方合计　出动 ${a.spawned + b.spawned} · 在场 ${a.alive + b.alive} · 击毁 ${a.kills + b.kills}`;
     $("rpKdTrack").classList.toggle("empty", !total);
     $("rpKdBarA").style.width = `${alpha}%`;
@@ -2182,11 +2300,13 @@ export class ReplayPlayer {
       b.classList.toggle("on", b.dataset.tab === this.activeTab);
     }
     const r = this.replay;
+    const fullLabel = r.header.partialRecording ? "整段" : "全场";
 
     if (this.activeTab === "overview") {
       const alphas = [...r.players.values()].filter((p) => p.team === 0).sort((a, b) => a.slotIdx - b.slotIdx);
       const bravos = [...r.players.values()].filter((p) => p.team === 1).sort((a, b) => a.slotIdx - b.slotIdx);
-      const scopeHint = this.kdScope === "live" ? "实时点数 K/D" : "全场点数 K/D";
+      const source = replaySourceLabel(r.header);
+      const scopeHint = this.kdScope === "live" ? "实时点数 K/D" : fullLabel + "点数 K/D";
       const renderTeam = (title: string, cls: string, list: typeof alphas) => `
         <div class="rp-sec-h ${cls}"><b>${title}</b><span>${scopeHint}</span></div>
         <div class="rp-plist">${list.map((p) => {
@@ -2213,8 +2333,9 @@ export class ReplayPlayer {
       const smTip = r.stats.artySmokes > 0 ? `含炮击烟幕弹 ${r.stats.artySmokes} 发 + 载具/步兵自烟 ${r.smokes.length - r.stats.artySmokes} 次` : "";
       body.innerHTML = `
         <div class="rp-meta">
-          <div><b>#${r.header.fightId}</b> · ${esc(r.header.lobbyType || "对局")}${r.header.eloLow ? ` · Elo ${r.header.eloLow}–${r.header.eloHigh}` : ""}</div>
-          <div class="sub" title="${esc(smTip)}">全场 · 补给${r.supplies.length} · 烟幕${r.smokes.length} · 拆楼${r.stats.buildingDestroys}</div>
+          <div><b>#${r.header.fightId}</b> · ${esc(r.header.lobbyType || "对局")}${source ? ` · <span title="录制器版本">${esc(source)}</span>` : ""}${r.header.eloLow ? ` · Elo ${r.header.eloLow}–${r.header.eloHigh}` : ""}</div>
+          <div class="sub" title="${esc(smTip)}">${r.header.partialRecording ? "片段 · 仅统计已录事件" : "全场"} · 补给${r.supplies.length} · 烟幕${r.smokes.length} · 拆楼${r.stats.buildingDestroys}</div>
+          ${r.fa ? `<div class="sub">FA 配置 ${esc(r.fa.detection.version)}${r.header.faMatch?.fa ? ` · 录制版本 ${esc(r.header.faMatch.fa)}` : ""}${r.conquest ? (r.conquest.finalRecorded ? " · 有结算记录" : " · 无终场记录") : ""}</div>` : ""}
         </div>
         <div class="rp-kd-card">
           <div class="rp-kd-head">
@@ -2224,7 +2345,7 @@ export class ReplayPlayer {
             </div>
             <div class="rp-kd-seg" role="group" aria-label="统计区间">
               <button type="button" class="${this.kdScope === "live" ? "on" : ""}" data-scope="live">实时</button>
-              <button type="button" class="${this.kdScope === "full" ? "on" : ""}" data-scope="full">全场</button>
+              <button type="button" class="${this.kdScope === "full" ? "on" : ""}" data-scope="full">${fullLabel}</button>
             </div>
           </div>
           <div class="rp-totals" id="rpTotals"></div>
@@ -2232,9 +2353,9 @@ export class ReplayPlayer {
             <thead><tr><th class="t0">${this.colors.name(0)}</th><th>数量 / 点</th><th class="t1">${this.colors.name(1)}</th></tr></thead>
             <tbody>
               ${[
-                ["Alive", "AlivePts", "在场", "出动后仍在场的单位，含搭载中的单位。点数按出动时的价值计算。"],
+                ["Alive", "AlivePts", "在场", r.fa ? "出动后仍在场的单位，含搭载中的单位。FA 班组人数由 HP 比例估算。" : "出动后仍在场的单位，含搭载中的单位。点数按出动时的价值计算。"],
                 ["Kills", "KillPts", "击毁", "可归属本方的对敌击毁，按目标价值计点。"],
-                ["Losses", "LossPts", "损失", "包含误伤和击毁者不明的损失。"],
+                ["Losses", "LossPts", "损失", r.fa ? "按 FA 结算口径计入参赛双方的敌对击毁，含跳伞机组。" : "包含误伤和击毁者不明的损失。"],
               ].map(([key, points, label, tip]) => `<tr title="${tip}">
                 <td><b id="rpTeam0${key}"></b> / <span id="rpTeam0${points}"></span></td>
                 <th scope="row">${label}</th>
@@ -2256,7 +2377,7 @@ export class ReplayPlayer {
         ${(this.teamView === "all" ? this.colors.own : this.teamView) === 1
           ? `${renderTeam(this.colors.name(1), "t1", bravos)}${renderTeam(this.colors.name(0), "t0", alphas)}`
           : `${renderTeam(this.colors.name(0), "t0", alphas)}${renderTeam(this.colors.name(1), "t1", bravos)}`}
-        <div class="rp-tip">已排除返航退场（RTB），并同步还原单位武器改型、炮击烟幕与实时拆楼。快捷键：Space 播/停 · ←/→ 跳 10s · [/] 变速。</div>`;
+      <div class="rp-tip">已排除返航退场（RTB），并同步还原单位武器改型、FA 能力状态、炮击烟幕与实时拆楼。快捷键：Space 播/停 · ←/→ 跳 10s · [/] 变速。</div>`;
 
       this.updateLiveStatsUI(true);
 
@@ -2309,16 +2430,18 @@ export class ReplayPlayer {
         const vu = r.unitByNetId.get(k.victimNetId);
         const kd = trackUnitDef(ku);
         const vd = trackUnitDef(vu);
+        const killerName = kd?.name ?? (ku?.fa && FA_CREW[ku.unitId]) ?? (k.killerNetId ? `#${k.killerNetId}` : "未知");
+        const victimName = vd?.name ?? (vu?.fa && FA_CREW[vu.unitId]) ?? `#${k.victimNetId}`;
         const kp = ku && r.players.get(ku.clientId);
         const vp = vu && r.players.get(vu.clientId);
         const kc = ku ? this.colors.player(ku.clientId, ku.team) : "#a3a198";
         const vc = vu ? this.colors.player(vu.clientId, vu.team) : "#a3a198";
         const highCls = k.victimCost >= 200 ? " hi" : "";
-        const cause = k.killerTeam === null ? "来源不明" : k.killerTeam === k.victimTeam ? "误伤" : "";
+        const cause = k.killerTeam === null ? "来源不明" : k.unscored && (!kp || !vp) ? "场景单位" : k.killerTeam === k.victimTeam ? "误伤" : "";
         return `<button type="button" class="rp-krow${highCls}" data-kidx="${idx}">
           <span class="kt">${fmtTime(k.t)}</span>
           <span class="km">
-            <span class="kline"><b style="color:color-mix(in srgb, ${kc}, white 48%)">${esc(kd?.name ?? (k.killerNetId ? `#${k.killerNetId}` : "未知"))}</b><em>→</em><b style="color:color-mix(in srgb, ${vc}, white 48%)">${esc(vd?.name ?? `#${k.victimNetId}`)}</b></span>
+            <span class="kline"><b style="color:color-mix(in srgb, ${kc}, white 48%)">${esc(killerName)}</b><em>→</em><b style="color:color-mix(in srgb, ${vc}, white 48%)">${esc(victimName)}</b></span>
             <span class="ksub"><small>${cause ? cause + " · " : ""}${esc(kp?.name ?? "")}${kp && vp ? " → " : ""}${esc(vp?.name ?? "")}</small>${k.victimCost ? `<span class="kcost${highCls}">${k.victimCost}点</span>` : ""}</span>
           </span>
         </button>`;
@@ -2397,7 +2520,7 @@ export class ReplayPlayer {
             </span>
             <span class="sbot">
               <span>${row.cost}点</span>
-              ${row.alive > 0 ? `<span class="salive">${isLive ? "在场" : "终场"}${row.alive}</span>` : ""}
+              ${row.alive > 0 ? `<span class="salive">${isLive ? "在场" : r.header.partialRecording ? "片段结束" : "终场"}${row.alive}</span>` : ""}
               <span>杀${row.kills}/损${row.losses}</span>
               <span class="skd ${kd.cls}">${kd.text}</span>
             </span>
@@ -2409,7 +2532,7 @@ export class ReplayPlayer {
           <span class="rp-stot">${totHtml}${fPl ? ` · ${esc(fPl.name)}` : ""}</span>
           <div class="rp-kd-seg" role="group" aria-label="统计区间">
             <button type="button" class="${isLive ? "on" : ""}" data-scope="live">实时</button>
-            <button type="button" class="${!isLive ? "on" : ""}" data-scope="full">全场</button>
+            <button type="button" class="${!isLive ? "on" : ""}" data-scope="full">${fullLabel}</button>
           </div>
         </div>
         <div class="rp-catgrid">${catCells}</div>
@@ -2544,6 +2667,7 @@ export class ReplayPlayer {
       const v = b.dataset.pov === "0" ? 0 : b.dataset.pov === "1" ? 1 : "all";
       if (v === this.teamView) return;
       this.fog.invalidate();
+      this.lastFaVisionMs = -1;
       this.teamView = v;
       // 切到固定阵营视角时，若此前单人筛选属于另一阵营则自动解除，以免挡住本方视角
       if (this.teamView !== "all" && this.filterPlayerId !== null && this.replay) {
