@@ -359,3 +359,43 @@ test("旧服务清理公共大厅与上传目录后，恢复有效复盘和公�
   assert.deepEqual(await lobby(), []);
   for (const file of [zip, pin]) await assert.rejects(readFile(file), { code: "ENOENT" });
 });
+
+test("归档超过保留期后撤掉配置切回默认代次，重启也保留原规划、共享批注和录像", timeout, async t => {
+  const f = await fixture(t);
+  const { room, data } = f;
+  const a = await negotiateRoom(room, envA);
+  (await f.connect(a)).marks.set("plan", "A");
+  const url = "/ws/replays/" + room.id;
+  const body = "PK" + "0".repeat(60);
+  const upload = await fetch(f.origin + url, { method: "POST", headers: headers(room), body });
+  const { fileId } = await upload.json();
+  const replay = { replayId: randomUUID(), fileId, envId: envB, mapSlug: "black-coast", mapRevision: "a".repeat(16) };
+  const opts = { instanceId: a.instanceId, replay };
+  const b = await negotiateRoom(room, envA, { ...opts, create: true });
+  (await f.connect(b)).marks.set("annotation", "A");
+  assert.equal((await f.connect(a)).marks.get("plan"), "A");
+  assert.equal((await f.connect(b)).marks.get("annotation"), "A");
+  await f.stop();
+  await f.policy({ generation: "second", envId: envB });
+  await f.start();
+  assert.notEqual((await negotiateRoom(room, envB)).instanceId, a.instanceId);
+  await f.stop();
+  const past = new Date(Date.now() - 40 * 86400_000);
+  for (const doc of [a, b]) {
+    const file = join(data, "scenes", `v2-${doc.instanceId}-${doc.documentId}.ydoc`);
+    await utimes(file, past, past);
+  }
+  await utimes(join(data, "replays", fileId + ".replay.zip"), past, past);
+  await rm(join(data, "room-policy.json"));
+  await f.start();
+  await f.stop();
+  const activation = join(data, "active-generation");
+  const first = await readFile(activation, "utf8");
+  await f.start();
+  assert.equal(await readFile(activation, "utf8"), first);
+  assert.equal((await negotiateRoom(room, envA)).instanceId, a.instanceId);
+  assert.equal((await negotiateRoom(room, envA, opts)).documentId, b.documentId);
+  assert.equal((await f.disk(a)).marks.plan, "A");
+  assert.equal((await f.disk(b)).marks.annotation, "A");
+  assert.equal(await (await fetch(f.origin + url + "/" + fileId, { headers: headers(room) })).text(), body);
+});
