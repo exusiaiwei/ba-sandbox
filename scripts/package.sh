@@ -10,13 +10,14 @@ if [ ! -f public/game/labels/index.json ]; then
   echo "提示：没有游戏标牌（public/game/labels），这个包只带北约军标。" >&2
 fi
 
+source scripts/server-files.sh
 npm run build
 name="ba-sandbox-$(date +%Y%m%d)-$(git rev-parse --short HEAD)"
 out="release/$name"
 rm -rf "release/$name" "release/$name.tar.gz"
 mkdir -p "$out/server"
 cp -r dist "$out/site"
-cp server/Dockerfile server/package.json server/package-lock.json server/server.mjs "$out/server/"
+cp "${server_files[@]}" "$out/server/"
 cp deploy/docker-compose.yml deploy/nginx.conf deploy/.env.example "$out/"
 echo "$name" > "$out/VERSION"
 tar -C release -czf "release/$name.tar.gz" "$name"

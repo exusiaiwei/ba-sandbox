@@ -12,12 +12,14 @@ if [ ! -f public/game/labels/index.json ]; then
   echo "提示：没有游戏标牌（public/game/labels），这次部署会只用北约军标。" >&2
 fi
 
+source scripts/server-files.sh
 npm run build
 ssh "$DEPLOY_HOST" "mkdir -p '$DEPLOY_DIR/site' '$DEPLOY_DIR/server' '$DEPLOY_DIR/data'"
-# 静态文件：只传有变化的，删掉远端多余的旧文件
-rsync -az --delete --info=stats1 dist/ "$DEPLOY_HOST:$DEPLOY_DIR/site/"
-rsync -az server/Dockerfile server/package.json server/package-lock.json server/server.mjs "$DEPLOY_HOST:$DEPLOY_DIR/server/"
+rsync -az "${server_files[@]}" "$DEPLOY_HOST:$DEPLOY_DIR/server/"
 rsync -az deploy/docker-compose.yml deploy/nginx.conf deploy/.env.example "$DEPLOY_HOST:$DEPLOY_DIR/"
 # 同步服务以 uid 1000 运行；data 目录归属不对时修一下
-ssh "$DEPLOY_HOST" "cd '$DEPLOY_DIR' && { [ \"\$(stat -c %u data)\" = 1000 ] || chown 1000:1000 data || sudo -n chown 1000:1000 data || echo '请手动 chown 1000:1000 data'; } && docker compose up -d --build && docker compose ps"
+ssh "$DEPLOY_HOST" "cd '$DEPLOY_DIR' && { [ \"\$(stat -c %u data)\" = 1000 ] || chown 1000:1000 data || sudo -n chown 1000:1000 data || echo '请手动 chown 1000:1000 data'; } && docker compose up -d --build --wait sync"
+# 新服务已兼容旧客户端。构建或健康检查未通过时保留旧站静态文件。
+rsync -az --delay-updates --delete-delay --info=stats1 dist/ "$DEPLOY_HOST:$DEPLOY_DIR/site/"
+ssh "$DEPLOY_HOST" "cd '$DEPLOY_DIR' && docker compose up -d --no-build && docker compose ps"
 echo "完成：$DEPLOY_HOST:$DEPLOY_DIR（默认 127.0.0.1:8080，网关需转发 /ws/ WebSocket）"

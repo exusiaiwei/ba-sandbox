@@ -39,7 +39,7 @@ Press <kbd>L</kbd> to measure distance and direct line of sight, with single-sho
 
 ### Shared Rooms & Synchronized Replays
 
-Collaborate in public lobby rooms or link-authenticated private rooms with live shared annotations, north-up keypad grid callouts (such as `H5-6`; press <kbd>Y</kbd> to ping everyone), camera summon/follow, and room chat. Drop a `.replay.zip` file to review matches locally in your browser or share playback across a room; Lecture mode lets one presenter drive timeline and camera while teammates freely pan away and snap back at any time, backed by a kill/capture activity timeline and per-player faction colors.
+Collaborate in public lobby rooms or link-authenticated private rooms with live shared annotations, north-up keypad grid callouts (such as `H5-6`; press <kbd>Y</kbd> to ping everyone), camera summon/follow, and room chat. Drop a `.replay.zip` file to review a match in your browser. In a room, choosing to share uploads the replay and invites teammates to join playback. Lecture mode lets one presenter drive timeline and camera while teammates freely pan away and snap back at any time, backed by a kill/capture activity timeline and per-player faction colors.
 
 ![3D replay on Black Coast in a synced room with Lecture mode, grid ping highlight, tactical annotations, and battle timeline](docs/images/replay-briefing.jpg)
 
