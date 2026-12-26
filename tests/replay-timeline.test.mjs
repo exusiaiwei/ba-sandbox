@@ -149,13 +149,13 @@ test("同一张底图上两组烟幕事件的时间轴可反复交替", () => {
   }
 });
 
-test("地图名或场景子串必须能唯一确认地图，精确匹配优先", () => {
+test("只接受能唯一匹配的完整地图名或场景名", () => {
   const maps = Object.freeze([
     { name: "Tallinn Fortress", slug: "tallinn-fortress", scene: "TallinnFortress" },
     { name: "Cold Harbor", slug: "cold-harbor", scene: "TallinnHarbour" },
   ]);
   assert.equal(matchReplayMap({ mapName: "Tallinn" }, maps), null);
   assert.equal(matchReplayMap({ mapName: "Tallinn", mapSceneName: "TallinnHarbour" }, maps), maps[1]);
-  assert.equal(matchReplayMap({ mapName: "Cold" }, maps), maps[1]);
+  assert.equal(matchReplayMap({ mapName: "Cold" }, maps), null);
   assert.equal(matchReplayMap({ mapName: "Cold", mapSceneName: "Fortress" }, maps), null);
 });

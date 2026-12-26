@@ -1,4 +1,5 @@
 // 绑定只解释一份录像。单位表切换不重读 ZIP，也不能改变地图几何或控制房间。
+import { sameVisionRules } from "./vision-rules.ts";
 import type { Environment } from "./environment.ts";
 import type { ReplayScope } from "./room-protocol.ts";
 import type { MapInfo } from "./maps.ts";
@@ -51,6 +52,7 @@ export function rebindReplayUnits(current: ReplayBinding, next: Environment) {
   const { raw, map, environment } = current;
   if (!raw) throw new Error("请在本机复盘中切换单位表");
   if (environment.mapRevisions[map.slug] !== next.mapRevisions[map.slug]
+    || !sameVisionRules(environment.rules, next.rules)
     || environment.rulesRevision !== next.rulesRevision || environment.decoderRevision !== next.decoderRevision
     || environment.decoderId !== next.decoderId || environment.rulesId !== next.rulesId) {
     throw new Error("切换单位表时不能更换地图、规则或录像协议");
