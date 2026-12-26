@@ -1,5 +1,4 @@
 // 标注存储（本地方案 / 房间），见 Store 注释。
-import type { RoutePlan } from "./route";
 import * as Y from "yjs";
 import type { WebsocketProvider } from "y-websocket";
 import type { Environment } from "./environment.ts";
@@ -7,38 +6,8 @@ import { RoomSession, readInvitation, type ReplayInvitation } from "./room-sessi
 import { LocalPlans, type LocalPlan } from "./local-plans.ts";
 import { assertPlanCompatible, makePlan, parsePlan, serializePlan, type PlanDocument } from "./plan-document.ts";
 
-export type MarkType = "pen" | "arrow" | "area" | "ring" | "mark" | "unit" | "smoke" | "supply" | "rubble";
-export type MarkColor = "own" | "enemy" | "warn" | "route" | "neutral";
-
-export interface Mark {
-  id: string;
-  map: string;
-  type: MarkType;
-  color: MarkColor;
-  /** 米，原点地图左上，y 向南 */
-  pts: [number, number][];
-  /** area / ring / smoke 的半径（米） */
-  r?: number;
-  label?: string;
-  /** 机动路线沿用箭头，保存采样结果与速度，旧客户端仍可显示折线。 */
-  route?: RoutePlan;
-  /** type = unit 时的单位 id（对应 public/units.json） */
-  unitId?: number;
-  /** 单位武器/装备改装（modId -> optionId，仅存非默认覆盖项，Yjs 房间同步） */
-  mods?: Record<number, number>;
-  /** 单位朝向（弧度，0 = 面朝北，顺时针为负——与 three.js 绕 +Y 一致） */
-  yaw?: number;
-  /** 直升机/飞机的飞行高度档 */
-  alt?: "low" | "high";
-  /** 步兵在建筑上时是否站楼顶观察（默认是） */
-  garrison?: boolean;
-  /** 步兵吸附进楼时记录的楼顶离地高度（米）；没在楼里则没有 */
-  roof?: number;
-  /** type = rubble 时的建筑实例序号（对应 buildings.bin） */
-  bldIdx?: number;
-  by?: string;
-  at: number;
-}
+import type { Mark, MarkColor } from "./scene-contract.ts";
+export type { Mark, MarkColor, MarkType } from "./scene-contract.ts";
 
 export const COLORS: Record<MarkColor, { hex: string; name: string }> = {
   own: { hex: "#3b8bf6", name: "我方" },
