@@ -89,3 +89,25 @@ test("私看取消排队的镜头与光标，屏蔽草稿、地图、跟随与�
   room.mapChanged();
   assert.deepEqual(writes, [["map", "plan"], ["cursor", null]]);
 });
+
+test("房间内携带本机表的录像只允许私看，拒绝共享发生在读文件之前", async () => {
+  const { replay, file, calls } = player();
+  const table = new File(["{}"], "units.json");
+  await assert.rejects(replay.loadFile(file, "room", table), /仅限本机/);
+  assert.deepEqual(calls, []);
+  replay.loadArrayBuffer = async (_, name, id, remote, signal, source) => {
+    calls.push(name, id, remote, signal.aborted, source);
+  };
+  await replay.loadFile(file, "private", table);
+  assert.deepEqual(calls, ["read", file.name, "", false, false, table]);
+});
+
+test("取消读取本机表后，迟到的文件不再解析或覆盖目录", async () => {
+  const { readUnitTable } = await vite.ssrLoadModule("/src/replay-catalog-ui.ts");
+  const controller = new AbortController();
+  const pending = Promise.withResolvers();
+  const result = readUnitTable({ arrayBuffer: () => pending.promise }, {}, controller.signal);
+  controller.abort();
+  pending.resolve(new ArrayBuffer(8));
+  await assert.rejects(result, { name: "AbortError" });
+});

@@ -1,10 +1,9 @@
 import "./style.css";
-import { HeightField, RUBBLE_HEIGHT } from "./heightfield";
-import { COVER_NAMES, loadIndex, loadMap, type MapEntry } from "./maps";
+import { HeightField } from "./heightfield";
+import { COVER_NAMES, loadMap, type MapEntry } from "./maps";
 import { SceneSession } from "./scene-session";
 import { EditorSession } from "./editor-session";
-import { assetUrl } from "./assets";
-import { loadUnitCatalog, type UnitCatalog } from "./units";
+import { loadSiteEnvironment, type Environment } from "./environment";
 import { Scenery, loadScenery } from "./scenery";
 import { Backdrop } from "./backdrop";
 import { UnitUI } from "./unitui";
@@ -65,10 +64,11 @@ const minis = new Minis(view);
 view.onBeforeRender(() => scenery.update(view.camera.position, view.mode, view.metersPerPixel()));
 const store = new Store();
 const editor = new EditorSession(store);
-let catalog: UnitCatalog;
+let site: Environment;
+let setFlightCatalog: ReturnType<typeof initFlight>;
 minis.marks = editor;
 overlay.unitTop = (m) => minis.topOf(m);
-let maps: MapEntry[] = [];
+let maps: readonly MapEntry[] = [];
 let slug = "";
 let hf: HeightField | null = null;
 let mapRequest: AbortController | undefined;
@@ -167,10 +167,10 @@ function syncRubble(ids: number[]) {
   hf.setRubble(r.footprints, r.sig);
 }
 
-const scenes = new SceneSession(loadMap, loadScenery, ({ data, scenery: source }) => {
+const scenes = new SceneSession(loadMap, loadScenery, ({ data, scenery: source, rules }) => {
   const info = data.info;
   slug = info.slug;
-  hf = new HeightField(data);
+  hf = new HeightField(data, rules);
   view.setMap(hf, data);
   backdrop.build(hf, info, view.exag);
   scenery.install(info, hf, view.exag, source);
@@ -185,36 +185,49 @@ const scenes = new SceneSession(loadMap, loadScenery, ({ data, scenery: source }
   document.title = `${info.nameZh} · 断箭战术沙盘`;
 });
 
-function bindScene(source: UnitCatalog) {
-  overlay.bindScene(source);
-  minis.bindScene(source);
+function prepareScene(map: string, env: Environment, signal: AbortSignal) {
+  return scenes.prepare(map, signal, {
+    mapRevision: env.mapRevisions[map],
+    rulesRevision: env.rulesRevision,
+    rules: env.rules,
+  });
+}
+
+function bindScene(env: Environment) {
+  overlay.bindScene(env.catalog);
+  minis.bindScene(env.catalog);
+  setFlightCatalog(env.catalog);
 }
 
 const replay = new ReplayPlayer(view, overlay, scenery, store, {
-  maps: () => maps,
+  siteEnvironment: () => site,
   currentSlug: () => slug,
   author: () => room?.name || "我",
   onLocalCamera: () => room.stopFollow(),
-  async prepareMap(target, signal) {
+  async prepareMap(target, env, signal) {
     await loadingMap;
     signal.throwIfAborted();
     if (!readySlug) throw new Error("规划地图尚未就绪");
-    const stage = await scenes.prepare(target ?? slug, signal);
+    const stage = await prepareScene(target, env, signal);
     return {
-      info: stage.info, catalog,
+      info: stage.info,
       release: stage.release,
       activate(privateOnly) {
         const bookmark = { camera: view.getCam(), selected: overlay.selectedId };
         stage.activate(bookmark);
         if (privateOnly) room.setPrivate(true);
         view.stopFlight();
-        bindScene(catalog);
+        bindScene(env);
       },
     };
   },
   onModeChange: switchReplay,
-  onSmokesChanged: () => hf?.setSmokes(replay.activeSmokes()),
-  onRubbleChanged: () => syncRubble(replay.activeDestroyedBuildings()),
+  onCatalogChange(env) {
+    // 换表保留当前录像的批注和撤销栈，取消上个目录留下的临时手势和量测。
+    editor.invalidate();
+    bindScene(env);
+    redrawMarks();
+  },
   setLoading: (text) => {
     $("loading").hidden = text === null;
     if (text !== null) $("loading").textContent = text;
@@ -296,8 +309,8 @@ function showStatus(p: [number, number] | null, cell: GridCell | null) {
   const b = hf.building(x, y);
   const cov = hf.cover(x, y);
   const tags: string[] = [COVER_NAMES[cov] ?? "未知"];
-  if (hf.isRubble(x, y)) tags.push(b > RUBBLE_HEIGHT ? `残骸高 ${b.toFixed(1)} m` : "废墟（已摧毁）");
-  else if (b > RUBBLE_HEIGHT) tags.push(`${cov === 4 ? "建筑" : "障碍"}高 ${b.toFixed(1)} m`);
+  if (hf.isRubble(x, y)) tags.push(b > hf.rules.rubbleHeight ? `残骸高 ${b.toFixed(1)} m` : "废墟（已摧毁）");
+  else if (b > hf.rules.rubbleHeight) tags.push(`${cov === 4 ? "建筑" : "障碍"}高 ${b.toFixed(1)} m`);
   if (hf.smokeAt(x, y)) tags.push("烟幕覆盖");
   $("stCover").textContent = tags.join(" · ");
 }
@@ -345,7 +358,7 @@ function switchReplay(active: boolean) {
   setTool("pan");
   tools.clearMeasure();
   const back = active ? undefined : scenes.restore();
-  if (!active) bindScene(catalog);
+  if (!active) bindScene(site);
   // 共享回放暂沿用原房间的协作标绘；私看只编辑当前录像的临时批注。
   if (replay.isPrivate) editor.enterReplay(slug);
   else if (editor.inReplay) editor.leaveReplay();
@@ -399,7 +412,7 @@ async function loadScene(s: string, byFollow: boolean, signal: AbortSignal) {
   $("loading").hidden = false;
   $("loading").textContent = `加载 ${entry.nameZh}…`;
   try {
-    const stage = await scenes.prepare(entry.slug, signal);
+    const stage = await prepareScene(entry.slug, site, signal);
     try {
       signal.throwIfAborted();
       stage.activate();
@@ -768,10 +781,19 @@ $<HTMLInputElement>("importFile").onchange = async (e) => {
 
 // ---------- 回放加载与拖拽投放 ----------
 const replayScope = $<HTMLDialogElement>("replayScope");
-function chooseReplay(file: File) {
+function chooseReplay(files: FileList) {
+  if (!files.length || replayScope.open) return;
+  const list = Array.from(files);
+  const archives = list.filter(f => /\.zip$/i.test(f.name));
+  const tables = list.filter(f => /\.json$/i.test(f.name));
+  if (archives.length !== 1 || tables.length > 1 || list.length !== 1 + tables.length) {
+    alert("请选择一份 .replay.zip 录像，可同时选择一份 units.json 供本机复盘使用。");
+    return;
+  }
+  const [file] = archives;
+  if (tables.length) return void replay.loadFile(file, "private", tables[0]);
   const room = store.room;
   if (!room) return void replay.loadFile(file);
-  if (replayScope.open) return;
   replayScope.returnValue = "";
   replayScope.onclose = () => {
     replayScope.onclose = null;
@@ -786,8 +808,8 @@ $("replayBtn").onclick = () => {
   $("replayFile").click();
 };
 $<HTMLInputElement>("replayFile").onchange = (e) => {
-  const f = (e.target as HTMLInputElement).files?.[0];
-  if (f) chooseReplay(f);
+  const files = (e.target as HTMLInputElement).files;
+  if (files) chooseReplay(files);
   (e.target as HTMLInputElement).value = "";
 };
 let dragDepth = 0;
@@ -813,14 +835,13 @@ addEventListener("drop", (e) => {
   const files = e.dataTransfer?.files;
   if (!files || !files.length) return;
   e.preventDefault();
-  const f = Array.from(files).find((x) => /\.zip$/i.test(x.name)) ?? files[0];
-  if (/\.zip$/i.test(f.name)) chooseReplay(f);
-  else alert("请拖入《断箭》导出的 .replay.zip 回放文件");
+  chooseReplay(files);
 });
 
 // ---------- 快捷键 ----------
 addEventListener("keydown", (e) => {
   if (replayScope.open || (e.target as HTMLElement | null)?.closest?.("input, select, textarea")) return;
+  if (e.key === " " && (e.target as HTMLElement)?.closest?.("#rpEnvironment")) return;
   const k = e.key.toLowerCase();
   if (tools.tool === "route" && !e.isComposing && !e.altKey) {
     if ((k === "enter" && !(e.target instanceof HTMLButtonElement)) || k === "backspace" || k === "delete" ||
@@ -928,13 +949,13 @@ async function start() {
   }
 
   $("loading").hidden = false;
-  const [idx, , initial, hasLabels] = await Promise.all([loadIndex(), store.ready, loadUnitCatalog(assetUrl("units.json")), initIcons()]);
-  catalog = initial;
-  bindScene(catalog);
-  unitUI.init(catalog);
-  route.init(catalog);
-  initFlight(overlay, () => tools.redrawMeasure(), catalog);
-  maps = idx;
+  const [initial, , hasLabels] = await Promise.all([loadSiteEnvironment(), store.ready, initIcons()]);
+  site = initial;
+  maps = site.maps;
+  unitUI.init(site.catalog);
+  route.init(site.catalog);
+  setFlightCatalog = initFlight(overlay, () => tools.redrawMeasure(), site.catalog);
+  bindScene(site);
   // 有游戏标牌（自己部署的版本）才显示切换；公开版本只有军标
   const iconSel = $<HTMLSelectElement>("iconSel");
   iconSel.hidden = !hasLabels;

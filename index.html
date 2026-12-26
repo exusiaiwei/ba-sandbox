@@ -101,7 +101,7 @@
           </svg>
           <span>回放</span>
         </button>
-        <input type="file" id="replayFile" accept=".zip,.replay.zip" hidden />
+        <input type="file" id="replayFile" accept=".zip,.replay.zip,.json" multiple hidden />
         <button type="button" id="planBtn" class="pill-btn" aria-expanded="false" aria-controls="planPanel" title="导出、导入或清空当前地图标注">
           <svg class="ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" /><polyline points="14 3 14 8 19 8" />
@@ -304,6 +304,19 @@
         <label class="chk" title="按所选阵营全队真实 3D 视野（含烟幕、林地、建筑与改装观瞄）渲染战争迷雾"><input type="checkbox" id="rpFowMesh" checked />阵营迷雾</label>
         <label class="chk" title="勾选后隐藏未被发现的敌军与敌方补给；取消则以低透明虚影对比显示"><input type="checkbox" id="rpFowHide" checked />隐匿未发现敌军</label>
       </div>
+      <details id="rpEnvironment">
+        <summary><span>单位表</span><b id="rpTableName"></b><small id="rpRecorded"></small></summary>
+        <div id="rpRevisions"></div>
+        <div id="rpTableNote"></div>
+        <div id="rpTableControls">
+          <button type="button" id="rpUseSite" hidden>站点</button>
+          <button type="button" id="rpUseLocal" hidden>本机</button>
+          <button type="button" id="rpPickTable" title="仅用于本次复盘，不上传、不改方案">选择本机 units.json</button>
+          <button type="button" id="rpCancelTable" hidden>取消</button>
+          <input type="file" id="rpUnitFile" accept=".json,application/json" hidden />
+        </div>
+        <div id="rpTableError" role="alert"></div>
+      </details>
       <div class="rp-tabs" id="rpTabs" role="tablist">
         <button type="button" role="tab" data-tab="overview" class="on">战报</button>
         <button type="button" role="tab" data-tab="kills">击杀</button>
@@ -391,7 +404,7 @@
           <circle cx="12" cy="12" r="9" /><polygon points="10 8.5 16 12 10 15.5 10 8.5" fill="currentColor" stroke="none" />
         </svg>
         <b>松开即可加载《断箭》对局回放</b>
-        <span>支持 .replay.zip 文件。加入房间后，回放会上传并与房间成员共享</span>
+        <span>可同时拖入 units.json 进行本机复盘。仅选择共享时上传录像</span>
       </div>
     </div>
 
