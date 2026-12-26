@@ -52,8 +52,9 @@ try {
     const plans = new test.LocalPlans(test.site);
     const handle = await plans.restore();
     await handle.close();
+    const pending = await plans.takeLegacyOffer(handle.plan.documentId);
     const dbs = await indexedDB.databases();
-    return !plans.pendingLegacy && !plans.legacyError && !dbs.some(d => d.name === "ba-sandbox:local-default");
+    return !pending && !dbs.some(d => d.name === "ba-sandbox:local-default");
   }), true);
   await clean.close();
 
@@ -74,13 +75,20 @@ try {
   const opened = await Promise.all([a, b].map(p => p.evaluate(async () => {
     const plans = test.plans = new test.LocalPlans(test.site);
     const handle = await plans.restore();
-    const out = { id: handle.plan.documentId, pending: plans.pendingLegacy?.marks.length ?? 0,
+    const out = { id: handle.plan.documentId,
       size: handle.plan.marks.length, total: (await plans.list()).length };
     await handle.close();
     return out;
   })));
   assert.equal(opened[0].id, opened[1].id);
-  assert.equal(opened[0].pending + opened[1].pending, 1);
+  // 房间链接先创建本机空档。即使中途关页，再次回到本机时仍能且只能提示一次。
+  const offers = await Promise.all([a, b].map(p => p.evaluate(async id => {
+    const plans = new test.LocalPlans(test.site);
+    const handle = await plans.restore();
+    await handle.close();
+    return (await plans.takeLegacyOffer(id))?.marks.length ?? 0;
+  }, opened[0].id)));
+  assert.equal(offers[0] + offers[1], 1);
   assert.ok(opened.every(o => o.size === 0 && o.total === 1));
   assert.equal(await count(), before);
   const original = opened[0].id;
@@ -109,7 +117,7 @@ try {
     const plans = new test.LocalPlans(test.site);
     const handle = await plans.restore();
     const result = { current: handle.snapshot(), count: (await plans.list()).length,
-      legacy: (await plans.legacy()).marks.length, pending: plans.pendingLegacy };
+      legacy: (await plans.legacy()).marks.length, pending: await plans.takeLegacyOffer(handle.plan.documentId) };
     await handle.close();
     return result;
   });

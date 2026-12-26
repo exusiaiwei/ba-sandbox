@@ -221,6 +221,7 @@ room.onRoomChange = () => {
   tools.clearMeasure();
   writeHash();
   redrawMarks();
+  if (!store.room) plans?.offerLegacy();
   view.requestRender(); // 渲染一帧，把自己的镜头广播出去，别人才能跟随
 };
 
@@ -412,7 +413,7 @@ async function start() {
   restoreExaggeration();
   const mode = h.view ?? prefs.view ?? "2d";
   if (mode === "3d" && room.following === null) setMode("3d");
-  if (!h.room) plans.offerLegacy();
+  plans.offerLegacy();
 }
 
 addEventListener("hashchange", () => {
