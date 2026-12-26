@@ -1,9 +1,11 @@
 // 叠加层：标注、占领点、部署区、测距/通视线、烟幕、拆楼预览与双圈视野范围。线条按渲染网格贴地，文字是 HTML 标签。
 import * as THREE from "three";
+import { DEFAULT_SMOKE_R, smokePuffs } from "./scene-inputs";
+export { DEFAULT_SMOKE_R, smokePuffs } from "./scene-inputs";
 import { Line2 } from "three/examples/jsm/lines/Line2.js";
 import { LineGeometry } from "three/examples/jsm/lines/LineGeometry.js";
 import { LineMaterial } from "three/examples/jsm/lines/LineMaterial.js";
-import { FOREST, type HeightField, type LosResult, type RubbleFootprint, type SmokePuff, type ViewshedOptions } from "./heightfield";
+import { FOREST, type HeightField, type LosResult, type RubbleFootprint, type ViewshedOptions } from "./heightfield";
 import type { Cap, MapInfo } from "./maps";
 import type { BuildingHit } from "./scenery";
 import { coversMap, estimateRoute, routeTime } from "./route";
@@ -31,8 +33,6 @@ const LIFT = 3;
 const RING_LABEL_ANGLES = [-0.52, 0.52, -2.58, 2.58, -1.05, 1.05];
 const UNIT_GLYPH: Record<string, string> = { ground: "地", helicopter: "直", aircraft: "空" };
 
-/** 默认单团烟幕半径（引擎 m，界面直径 180 m） */
-export const DEFAULT_SMOKE_R = 45;
 /** 默认补给点半径（引擎 m，对应游戏 database.json ResupplyRadius = 50 m，界面 100 m） */
 export const DEFAULT_SUPPLY_R = 50;
 
@@ -110,25 +110,6 @@ export function circlePts(c: [number, number], r: number, n = 96): [number, numb
   for (let i = 0; i <= n; i++) {
     const a = (i / n) * Math.PI * 2;
     out.push([c[0] + Math.cos(a) * r, c[1] + Math.sin(a) * r]);
-  }
-  return out;
-}
-
-/** 把烟幕标注（单点或拖拽烟墙线段）展开成若干重叠烟团 */
-export function smokePuffs(pts: [number, number][], r = DEFAULT_SMOKE_R): SmokePuff[] {
-  if (!pts.length) return [];
-  if (pts.length === 1) return [{ x: pts[0][0], y: pts[0][1], r }];
-  const out: SmokePuff[] = [];
-  const step = Math.max(r * 0.85, 10);
-  for (let i = 1; i < pts.length; i++) {
-    const [x0, y0] = pts[i - 1], [x1, y1] = pts[i];
-    const len = Math.hypot(x1 - x0, y1 - y0);
-    const n = Math.max(1, Math.ceil(len / step));
-    const start = i === 1 ? 0 : 1;
-    for (let k = start; k <= n; k++) {
-      const t = k / n;
-      out.push({ x: x0 + (x1 - x0) * t, y: y0 + (y1 - y0) * t, r });
-    }
   }
   return out;
 }
