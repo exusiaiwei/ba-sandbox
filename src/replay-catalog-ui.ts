@@ -61,7 +61,7 @@ export class ReplayCatalogUI {
 
   show({ environment: env, parsed, raw, map, missingUnits, unmatchedLoadouts }: ReplayBinding) {
     const local = env.source === "local";
-    if (local) this.local = env;
+    if (local && raw) this.local = env;
     const version = env.gameVersion || "版本未知";
     const recorded = parsed.header.clientVersion;
     const mismatch = recorded && recorded !== env.gameVersion;
@@ -78,7 +78,7 @@ export class ReplayCatalogUI {
     if (local && !Object.keys(env.catalog.replaySmokeAmmo(recorded)).length) notes.push("此表缺少炮击烟幕数据。");
     if (missingUnits) notes.push(`${missingUnits} 种单位在表中缺失。`);
     if (unmatchedLoadouts) notes.push(`${unmatchedLoadouts} 个单位的部分挂载无法核对。`);
-    if (!raw) notes.push("共享回放使用站点单位表。");
+    if (!raw) notes.push(local ? "已核对共享复盘所用的本机表。" : "共享回放使用站点单位表。");
     el("rpTableNote").textContent = notes.join("");
     el("rpTableControls").hidden = !raw;
     el("rpUseSite").hidden = !this.local;

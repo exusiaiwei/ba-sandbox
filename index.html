@@ -161,14 +161,23 @@
         <b>战术方案</b>
         <button type="button" class="icon pop-close" data-close="planPanel" aria-label="关闭">×</button>
       </div>
+      <div id="planLibrary" hidden>
+        <select id="planSelect" aria-label="本机方案"></select>
+        <small id="planHint"></small>
+        <div>
+          <button type="button" id="openPlan">打开</button>
+          <button type="button" id="downloadPlan" hidden>导出原档</button>
+          <button type="button" id="copyPlan">复制当前方案</button>
+        </div>
+      </div>
       <div class="menu-list">
         <button type="button" id="exportBtn" title="把全部标注存成 .json 文件">
           <span>导出方案 JSON</span>
           <small>含所有地图标注</small>
         </button>
-        <button type="button" id="importBtn" title="从 .json 文件合并导入标注">
-          <span>合并导入 JSON</span>
-          <small>保留现有标注</small>
+        <button type="button" id="importBtn" title="导入或预览旧方案">
+          <span>导入方案 JSON</span>
+          <small>同版合并，跨版本先预览</small>
         </button>
         <div class="pop-divider"></div>
         <button type="button" id="clearBtn" class="danger" title="删除当前地图的全部标注（可撤销）">
@@ -474,7 +483,12 @@
           <div><b>讲解式</b><small id="lectureHint">讲解师控制回放，其他人自动跟随镜头</small></div>
           <button type="button" id="lectureToggle" disabled>开始讲解</button>
         </div>
-        <div class="rpm">在线 <span id="roomCount">1</span> 人 · 全员可标绘 · 回放进度同步</div>
+        <div id="roomReplay" hidden>
+          <div><span id="roomReplayName"></span><small id="roomReplayHint" hidden></small></div>
+          <input type="file" id="joinUnitFile" accept=".json,application/json" hidden />
+          <button type="button" id="roomReplayJoin">加入复盘</button>
+        </div>
+        <div class="rpm">在线 <span id="roomCount">1</span> 人 · <span id="roomContext">规划成员 · 共享标绘</span></div>
         <ul id="roomMembers"></ul>
         <button type="button" id="roomSummon" title="其他人会收到提示，可以一键过来或跟随你的画面">召集大家到我这里</button>
         <button type="button" id="roomLeave" class="danger">离开房间</button>
@@ -484,7 +498,9 @@
     <dialog id="replayScope" aria-label="回放方式">
       <form method="dialog" class="menu-list">
         <button value="private" autofocus><span>仅本机复盘</span><small>不上传录像，临时批注在退出时清除</small></button>
-        <button value="room" id="shareReplay"><span>共享到房间</span><small>上传录像并同步进度，标绘写入房间方案</small></button>
+        <button value="room" id="shareReplay"><span>共享到房间</span><small>上传录像并发出邀请，加入的成员同步进度和批注</small></button>
+        <button type="button" id="shareWithTable"><span>指定单位表共享</span><small>只上传录像，队友需自备相同的单位表</small></button>
+        <input type="file" id="shareUnitFile" accept=".json,application/json" hidden />
         <button value="cancel"><span>取消</span></button>
       </form>
     </dialog>

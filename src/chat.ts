@@ -186,7 +186,11 @@ export class RoomChat {
     this.updateButtons();
   }
 
+  private detach?: () => void;
+
   private attach() {
+    this.detach?.();
+    this.detach = undefined;
     this.offline();
     this.editor.hidden = true;
     this.input.value = "";
@@ -230,13 +234,19 @@ export class RoomChat {
       }
       this.updateButtons();
     };
-    p.on("sync", synced => {
+    const sync = (synced: boolean) => {
       if (!synced || this.store.provider !== p) return;
       subscribeChat(p);
       this.handshakeTimer = window.setTimeout(() => {
         if (!this.ready) $("chatStatus").textContent = "聊天暂不可用";
       }, 5000);
-    });
+    };
+    this.detach = () => {
+      p.off("sync", sync);
+      p.messageHandlers[CHAT] = () => {};
+    };
+    p.on("sync", sync);
+    sync(p.synced);
   }
 
   private restore(history: Message[]) {

@@ -1,5 +1,6 @@
 // 绑定只解释一份录像。单位表切换不重读 ZIP，也不能改变地图几何或控制房间。
 import type { Environment } from "./environment.ts";
+import type { ReplayScope } from "./room-protocol.ts";
 import type { MapInfo } from "./maps.ts";
 import { bindReplay, matchReplayMap, trackBaseDef, type ParsedReplay, type RawReplay, type ReplayHeader } from "./replay.ts";
 
@@ -22,8 +23,11 @@ export function replayMap(header: ReplayHeader, env: Environment) {
   return entry;
 }
 
-export function bindReplayScene(raw: RawReplay, environment: Environment, map: MapInfo, privateOnly: boolean): ReplayBinding {
-  if (!privateOnly && environment.source !== "site") throw new Error("共享回放只能使用站点单位表");
+export function bindReplayScene(raw: RawReplay, environment: Environment, map: MapInfo, privateOnly: boolean,
+  scope?: ReplayScope): ReplayBinding {
+  if (!privateOnly && !scope && environment.source !== "site") throw new Error("共享回放缺少已确认的环境");
+  if (scope && (privateOnly || scope.envId !== environment.envId || scope.mapSlug !== map.slug ||
+      scope.mapRevision !== environment.mapRevisions[map.slug])) throw new Error("共享回放环境或地图修订不匹配");
   const entry = replayMap(raw.header, environment);
   if (map.slug !== entry.slug || entry.size.some((n, i) => n !== map.size[i])) {
     throw new Error("录像与地图坐标不匹配");

@@ -208,8 +208,9 @@ class Room {
   receiveChat(ws, dec, size) {
     // 0 订阅，1 发言。旧客户端不会收到不认识的扩展帧。
     const action = decoding.readVarUint(dec);
-    if (action === 0 && !ws.chatTimes) {
-      ws.chatTimes = [];
+    if (action === 0) {
+      // 从复盘切回同一个规划连接时重新订阅，保留这条连接的发言限频记录。
+      ws.chatTimes ??= [];
       send(ws, chatFrame({ history: this.chat }));
       return;
     }

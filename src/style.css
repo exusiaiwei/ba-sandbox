@@ -543,7 +543,7 @@ button:disabled { opacity: 0.36; cursor: default; }
   border-radius: 12px;
 }
 #replayScope::backdrop { background: rgb(0 0 0 / 40%); }
-#planPanel { top: 58px; right: var(--sp-3); width: 224px; }
+#planPanel { top: 58px; right: var(--sp-3); width: min(272px, calc(100vw - 24px)); max-height: calc(100dvh - 82px); overflow-y: auto; }
 .menu-list { display: grid; gap: 4px; }
 .menu-list button {
   height: auto;
@@ -2345,3 +2345,18 @@ body.replay-mode #gridNotice { bottom: 80px; }
 }
 #gridPad button:disabled { opacity: .6; }
 #gridPanel { max-height: calc(100dvh - 120px); overflow-y: auto; }
+
+/* 方案与共享复盘 */
+#planLibrary { display: grid; gap: 7px; padding: 2px 6px 12px; border-bottom: 1px solid var(--line); margin-bottom: 5px; }
+#planLibrary select { min-width: 0; width: 100%; }
+#planLibrary small { font-size: 11px; color: var(--muted); line-height: 1.5; }
+#planLibrary div, #roomReplay { display: flex; align-items: center; gap: 6px; }
+#planLibrary button, #roomReplay button { padding: 4px 8px; height: auto; font-size: 12px; }
+#planLibrary button { flex: 1 0 auto; }
+#roomReplay { background: var(--accent-soft); padding: 6px 8px; border-radius: 6px; }
+#roomReplay > div { display: grid; flex: 1; min-width: 0; gap: 3px; }
+#roomReplayHint { font-size: 11px; color: var(--muted); }
+#roomReplayName { font-size: 12px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+#roomReplay button, #roomBtn.invited { color: var(--accent); }
+#roomBtn.invited::after { content: "· 复盘"; font-size: 11px; }
+#roomBtn[data-status="obsolete"]::before { background: var(--danger); opacity: 1; }

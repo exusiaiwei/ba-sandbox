@@ -3,20 +3,7 @@ import type { Environment } from "./environment.ts";
 import { estimateRoute } from "./route.ts";
 import type { Mark } from "./store.ts";
 import { resolveUnit, type UnitDef, type UnitModOpt, type Weapon } from "./units.ts";
-
-export interface UnresolvedMark {
-  mark: Mark;
-  reason: string;
-  envId: string | null;
-  mapRevision: string | null;
-}
-
-interface Origin {
-  documentId: string;
-  envId: string | null;
-  unitsRevision?: string;
-  mapRevisions: Record<string, string>;
-}
+import { unresolvedReference, type PlanOrigin as Origin, type UnresolvedMark } from "./plan-document.ts";
 
 export interface MigrationDocument extends Origin {
   marks: readonly Mark[];
@@ -162,13 +149,8 @@ export function previewPlan(doc: MigrationDocument, target: Environment, options
       report.unresolved.push({ mark: structuredClone(mark), envId: doc.envId, mapRevision: oldRevision, reason });
     };
     if (!entry || !target.mapRevisions[map]) { reject("站点缺少此地图"); continue; }
-    // 当前规划没有运输/占点实体。保留带外部引用的原记录，不能把乘员直接当作地面单位。
-    if (["carrierId", "transportId", "passengers", "cargo", "transport", "cargoIds"].some(k => Object.hasOwn(mark, k))) {
-      reject("运输关系需重新核对"); continue;
-    }
-    if (["capId", "captureId", "capIndex", "objectiveId"].some(k => Object.hasOwn(mark, k))) {
-      reject("占点引用需重新核对"); continue;
-    }
+    const reason = unresolvedReference(mark);
+    if (reason) { reject(reason); continue; }
     const notes: string[] = [];
     if (oldRevision !== target.mapRevisions[map]) {
       if (mark.type === "rubble" || mark.bldIdx !== undefined || mark.roof !== undefined || mark.garrison) {

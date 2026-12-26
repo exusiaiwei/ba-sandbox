@@ -1,3 +1,4 @@
+import { setupPlans } from "./plan-ui";
 import "./style.css";
 import { HeightField } from "./heightfield";
 import { COVER_NAMES, loadMap, type MapEntry } from "./maps";
@@ -65,6 +66,7 @@ view.onBeforeRender(() => scenery.update(view.camera.position, view.mode, view.m
 const store = new Store();
 const editor = new EditorSession(store);
 let site: Environment;
+let plans: ReturnType<typeof setupPlans> | undefined;
 let setFlightCatalog: ReturnType<typeof initFlight>;
 minis.marks = editor;
 overlay.unitTop = (m) => minis.topOf(m);
@@ -212,10 +214,11 @@ const replay = new ReplayPlayer(view, overlay, scenery, store, {
     return {
       info: stage.info,
       release: stage.release,
-      activate(privateOnly) {
+      activate() {
         const bookmark = { camera: view.getCam(), selected: overlay.selectedId };
         stage.activate(bookmark);
-        if (privateOnly) room.setPrivate(true);
+        // 暂停镜头广播，直到新地图和对应文档一起就绪。
+        room.setPrivate(true);
         view.stopFlight();
         bindScene(env);
       },
@@ -242,12 +245,15 @@ const grid = new GridUI(view, chat, () => !!store.room && !editor.inReplay, () =
 }, closePopovers, showStatus);
 room.onPeers = (peers) => overlay.setRemote(peers);
 overlay.onDraft = (m) => room.draft(m);
+room.planningSlug = () => scenes.planningMap ?? slug;
 room.mapName = (s) => maps.find((m) => m.slug === s)?.nameZh ?? s;
 room.onFollow = (p) => goToPeer(p.id);
 room.onStopFollow = () => view.stopFlight();
 function updateLectureControls() {
   $<HTMLSelectElement>("mapSel").disabled = replay.locked;
-  $<HTMLButtonElement>("shareReplay").disabled = store.watchingLecture;
+  for (const id of ["shareReplay", "shareWithTable"]) {
+    $<HTMLButtonElement>(id).disabled = store.watchingLecture || store.readOnly;
+  }
   view.requestRender();
 }
 store.onLecture(updateLectureControls);
@@ -258,9 +264,10 @@ view.onUserMove(() => {
 });
 /** 跳到某人的地图和镜头（跟随 / 召集时"过去看看"） */
 async function goToPeer(id: number) {
+  const provider = store.provider;
   const following = room.following === id;
   if (!readySlug) await loadingMap;
-  const stillHere = () => !editor.inReplay && (!following || room.following === id);
+  const stillHere = () => provider === store.provider && !editor.inReplay && (!following || room.following === id);
   let v = room.peer(id)?.view;
   if (!v || !v.map || !stillHere()) return;
   replay.stopFollow();
@@ -345,8 +352,8 @@ function redrawMarks() {
   updateUndoButtons();
 }
 function updateUndoButtons() {
-  $<HTMLButtonElement>("undoBtn").disabled = !route.last && !editor.undo.canUndo();
-  $<HTMLButtonElement>("redoBtn").disabled = !editor.undo.canRedo();
+  $<HTMLButtonElement>("undoBtn").disabled = (store.readOnly && !editor.inReplay) || !route.last && !editor.undo.canUndo();
+  $<HTMLButtonElement>("redoBtn").disabled = (store.readOnly && !editor.inReplay) || !editor.undo.canRedo();
 }
 editor.onChange(redrawMarks);
 
@@ -358,8 +365,12 @@ function switchReplay(active: boolean) {
   setTool("pan");
   tools.clearMeasure();
   const back = active ? undefined : scenes.restore();
-  if (!active) bindScene(site);
-  // 共享回放暂沿用原房间的协作标绘；私看只编辑当前录像的临时批注。
+  plans?.cancel();
+  if (!active) {
+    bindScene(site);
+    store.leaveShared();
+  }
+  // 共享批注绑定独立的复盘文档，私看则只在本机保留。
   if (replay.isPrivate) editor.enterReplay(slug);
   else if (editor.inReplay) editor.leaveReplay();
   else {
@@ -378,14 +389,8 @@ function switchReplay(active: boolean) {
   }
   room.setPrivate(replay.isPrivate);
   if (!replay.isPrivate) room.mapChanged();
-  $("planBtn").title = editor.inReplay ? "本机批注仅在本次复盘期间保留" : "导出、导入或清空当前地图标注";
-  for (const id of ["importBtn", "exportBtn"]) $<HTMLButtonElement>(id).disabled = editor.inReplay;
-  for (const b of $("toolBtns").querySelectorAll<HTMLButtonElement>("button")) {
-    b.disabled = blockedTool(b.dataset.t as Tool);
-    if (b.disabled) b.title = b.dataset.t === "demolish" ? "复盘中的建筑按录像变化" : "退出本机复盘后可在规划图使用";
-    else b.title = b.dataset.normalTitle ?? "";
-  }
-  updateLectureControls();
+  updateEditingControls();
+  plans?.refresh();
   writeHash();
 }
 
@@ -548,8 +553,55 @@ addEventListener("pointerdown", (e) => {
 
 // ---------- 工具栏 ----------
 function blockedTool(t: Tool) {
-  return (replay.active && t === "demolish") || (editor.inReplay && (t === "unit" || t === "route"));
+  return (store.readOnly && !editor.inReplay && t !== "pan" && t !== "measure") ||
+    (replay.active && (t === "demolish" || t === "unit" || t === "route"));
 }
+
+function updateEditingControls() {
+  const viewOnly = store.readOnly && !editor.inReplay;
+  if (blockedTool(tools.tool)) setTool("pan");
+  $("planBtn").title = editor.inReplay ? "本机批注仅在本次复盘期间保留" : replay.active ? "批注仅在本次共享复盘中同步" : "管理战术方案";
+  $<HTMLButtonElement>("clearBtn").disabled = viewOnly;
+  for (const b of $("toolBtns").querySelectorAll<HTMLButtonElement>("button")) {
+    b.disabled = blockedTool(b.dataset.t as Tool);
+    b.title = !b.disabled ? b.dataset.normalTitle ?? "" : viewOnly ? "房间只读" : "退出复盘后可在规划图使用";
+  }
+  updateUndoButtons();
+  updateLectureControls();
+}
+
+store.onStatus(updateEditingControls);
+store.onDocChange(() => { setTool("pan"); unitUI.select(null); tools.clearMeasure(); });
+function inviteChanged() {
+  const invite = store.invitation;
+  const available = !!invite && invite.replayId !== store.shared?.replayId;
+  $("roomReplay").hidden = !available;
+  $("roomBtn").classList.toggle("invited", available);
+  $("roomContext").textContent = store.shared ? "复盘成员 · 批注和进度同步" : "规划成员 · 共享标绘";
+  if (invite) {
+    $("roomReplayName").textContent = invite.fileName;
+    $("roomReplayJoin").textContent = invite.unitsRevision ? "选表加入" : "加入复盘";
+    $("roomReplayHint").hidden = !invite.unitsRevision;
+    $("roomReplayHint").textContent = invite.unitsRevision ? "需本机单位表 " + invite.unitsRevision.slice(0, 8) : "";
+  }
+}
+store.onInvitation(inviteChanged);
+$("roomReplayJoin").onclick = () => {
+  const invite = store.invitation;
+  if (!invite) return;
+  if (editor.inReplay && !confirm("加入共享复盘将清除本机临时批注。继续？")) return;
+  closePopovers();
+  if (!invite.unitsRevision) return void replay.joinShared();
+  const picker = $<HTMLInputElement>("joinUnitFile");
+  const owner = store.room;
+  picker.value = "";
+  picker.onchange = () => {
+    const file = picker.files?.[0];
+    picker.value = "";
+    if (file && store.room === owner && store.invitation?.replayId === invite.replayId) void replay.joinShared(file);
+  };
+  picker.click();
+};
 function setTool(t: Tool) {
   if (blockedTool(t)) return;
   closePopovers();
@@ -747,38 +799,6 @@ $("clearBtn").onclick = () => {
   const n = editor.forMap(slug).length;
   if (n && confirm(`删除当前地图的 ${n} 条标注？可以用撤销恢复。`)) editor.clearMap(slug);
 };
-$("exportBtn").onclick = () => {
-  if (editor.inReplay) return;
-  closePopovers();
-  const blob = new Blob([store.exportJSON()], { type: "application/json" });
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(blob);
-  a.download = `断箭沙盘-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, "")}.json`;
-  a.click();
-  URL.revokeObjectURL(a.href);
-};
-$("importBtn").onclick = () => {
-  if (editor.inReplay) return;
-  closePopovers();
-  $("importFile").click();
-};
-$<HTMLInputElement>("importFile").onchange = async (e) => {
-  const f = (e.target as HTMLInputElement).files?.[0];
-  if (!f) return;
-  try {
-    if (editor.inReplay) return;
-    const valid = editor.capture();
-    const text = await f.text();
-    if (!valid()) return;
-    const n = store.importJSON(text);
-    alert(`已导入 ${n} 条标注`);
-  } catch (err) {
-    alert(`导入失败：${(err as Error).message}`);
-  } finally {
-    (e.target as HTMLInputElement).value = "";
-  }
-};
-
 // ---------- 回放加载与拖拽投放 ----------
 const replayScope = $<HTMLDialogElement>("replayScope");
 function chooseReplay(files: FileList) {
@@ -794,11 +814,20 @@ function chooseReplay(files: FileList) {
   if (tables.length) return void replay.loadFile(file, "private", tables[0]);
   const room = store.room;
   if (!room) return void replay.loadFile(file);
+  const unitPicker = $<HTMLInputElement>("shareUnitFile");
+  unitPicker.value = "";
+  $("shareWithTable").onclick = () => unitPicker.click();
+  unitPicker.onchange = () => {
+    if (unitPicker.files?.length && replayScope.open) replayScope.close("reference");
+  };
   replayScope.returnValue = "";
   replayScope.onclose = () => {
     replayScope.onclose = null;
     if (store.room !== room) return;
     const scope = replayScope.returnValue;
+    const table = unitPicker.files?.[0];
+    unitPicker.value = "";
+    if (scope === "reference" && table) void replay.loadFile(file, scope, table);
     if (scope === "private" || scope === "room") void replay.loadFile(file, scope);
   };
   replayScope.showModal();
@@ -840,7 +869,7 @@ addEventListener("drop", (e) => {
 
 // ---------- 快捷键 ----------
 addEventListener("keydown", (e) => {
-  if (replayScope.open || (e.target as HTMLElement | null)?.closest?.("input, select, textarea")) return;
+  if (document.querySelector("dialog[open]") || (e.target as HTMLElement | null)?.closest?.("input, select, textarea")) return;
   if (e.key === " " && (e.target as HTMLElement)?.closest?.("#rpEnvironment")) return;
   const k = e.key.toLowerCase();
   if (tools.tool === "route" && !e.isComposing && !e.altKey) {
@@ -876,6 +905,7 @@ addEventListener("keydown", (e) => {
       return;
     }
   }
+  if (store.readOnly && !editor.inReplay && (e.ctrlKey || e.metaKey) && ["z", "y", "d"].includes(k)) return;
   if ((e.ctrlKey || e.metaKey) && k === "z") {
     e.preventDefault();
     if (e.shiftKey) editor.undo.redo();
@@ -949,13 +979,15 @@ async function start() {
   }
 
   $("loading").hidden = false;
-  const [initial, , hasLabels] = await Promise.all([loadSiteEnvironment(), store.ready, initIcons()]);
+  const [initial, hasLabels] = await Promise.all([loadSiteEnvironment(), initIcons()]);
   site = initial;
   maps = site.maps;
   unitUI.init(site.catalog);
   route.init(site.catalog);
   setFlightCatalog = initFlight(overlay, () => tools.redrawMeasure(), site.catalog);
   bindScene(site);
+  await store.initialize(site);
+  plans = setupPlans(store, site, () => replay.active, closePopovers);
   // 有游戏标牌（自己部署的版本）才显示切换；公开版本只有军标
   const iconSel = $<HTMLSelectElement>("iconSel");
   iconSel.hidden = !hasLabels;
@@ -991,6 +1023,7 @@ async function start() {
   }
   const mode = h.view ?? prefs.view ?? "2d";
   if (mode === "3d" && room.following === null) setMode("3d");
+  if (!h.room) plans.offerLegacy();
 }
 
 addEventListener("hashchange", () => {

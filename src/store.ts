@@ -1,9 +1,11 @@
 // 标注存储（本地方案 / 房间），见 Store 注释。
 import type { RoutePlan } from "./route";
 import * as Y from "yjs";
-import { readVarUint } from "lib0/decoding";
-import { IndexeddbPersistence } from "y-indexeddb";
-import { WebsocketProvider } from "y-websocket";
+import type { WebsocketProvider } from "y-websocket";
+import type { Environment } from "./environment.ts";
+import { RoomSession, readInvitation, type ReplayInvitation } from "./room-session.ts";
+import { LocalPlans, type LocalPlan } from "./local-plans.ts";
+import { assertPlanCompatible, makePlan, parsePlan, serializePlan, type PlanDocument } from "./plan-document.ts";
 
 export type MarkType = "pen" | "arrow" | "area" | "ring" | "mark" | "unit" | "smoke" | "supply" | "rubble";
 export type MarkColor = "own" | "enemy" | "warn" | "route" | "neutral";
@@ -52,7 +54,7 @@ export interface RoomInfo {
   id: string;
 }
 
-export type SyncStatus = "local" | "connecting" | "connected" | "disconnected";
+export type SyncStatus = "local" | "connecting" | "connected" | "disconnected" | "obsolete";
 
 export async function roomId(key: string): Promise<string> {
   const h = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(key));
@@ -63,124 +65,195 @@ export function newRoomKey(): string {
   return [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-/**
- * 标注存储：一个 Yjs 文档 = 一份方案。
- * 本地方案只存在本机 IndexedDB；进房间时换成房间文档：接到同步服务（y-websocket），同时在本机缓存一份。
- * 切换文档后 doc / marks / undo 都会换成新的，界面代码统一通过 Store 访问，onChange 照常触发。
- */
+function target(doc: Y.Doc, connection?: RoomSession) {
+  const marks = doc.getMap<Mark>("marks");
+  // Yjs 默认只追踪当前标签页发起的编辑。切去复盘时规划撤销栈保留在原对象上。
+  const undo = new Y.UndoManager(marks, { captureTimeout: 300 });
+  return { doc, marks, undo, connection };
+}
+type Target = ReturnType<typeof target>;
+
+/** 本地方案、房间规划、共享复盘各自有独立的文档和撤销栈。私看只在 EditorSession 中写批注。 */
 export class Store {
-  doc!: Y.Doc;
-  marks!: Y.Map<Mark>;
-  /** 房间共享回放状态（fileId / playing / baseTMs / speed / updatedAt / by） */
-  replayState!: Y.Map<unknown>;
-  undo!: Y.UndoManager;
-  ready: Promise<void> = Promise.resolve();
-  room: RoomInfo | null = null;
+  private local = target(new Y.Doc());
+  private plan = this.local;
+  private active = this.plan;
+  private current?: LocalPlan;
+  private site!: Environment;
+  plans!: LocalPlans;
+  private joining?: AbortController;
+  private changing = false;
+  doc = this.active.doc;
+  marks = this.active.marks;
+  undo = this.active.undo;
+  replayState = this.doc.getMap<unknown>("replay");
   provider: WebsocketProvider | null = null;
   status: SyncStatus = "local";
   lecturer: number | null = null;
   lectureReady = false;
   private lectureListeners: (() => void)[] = [];
-  private idb: IndexeddbPersistence | null = null;
   private listeners: (() => void)[] = [];
   private docListeners: (() => void)[] = [];
   private statusListeners: ((s: SyncStatus) => void)[] = [];
+  private inviteListeners: (() => void)[] = [];
+  beforePlanChange?: () => void;
 
   constructor() {
-    this.open("local-default", null);
-  }
-
-  private fire = () => {
-    for (const f of this.listeners) f();
-  };
-
-  get isLecturer() {
-    return this.lecturer !== null && this.lecturer === this.provider?.awareness.clientID;
-  }
-
-  get watchingLecture() {
-    return this.lecturer !== null && !this.isLecturer;
-  }
-
-  onLecture(fn: () => void) {
-    this.lectureListeners.push(fn);
-  }
-
-  toggleLecture() {
-    if (!this.lectureReady || this.watchingLecture || !this.provider?.synced) return;
-    this.provider.ws?.send(new Uint8Array([4, this.isLecturer ? 2 : 1]));
-  }
-
-  private setLecture(id: number | null, ready: boolean) {
-    if (this.lecturer === id && this.lectureReady === ready) return;
-    this.lecturer = id;
-    this.lectureReady = ready;
-    for (const fn of this.lectureListeners) fn();
-  }
-
-  private open(name: string, room: RoomInfo | null) {
-    this.provider?.destroy();
-    this.idb?.destroy();
-    this.undo?.destroy();
-    this.marks?.unobserve(this.fire);
-    this.doc?.destroy();
-    this.doc = new Y.Doc();
-    this.marks = this.doc.getMap<Mark>("marks");
-    this.replayState = this.doc.getMap<unknown>("replay");
-    // 只追踪本地改动：远端同步来的更新不会进撤销栈
-    this.undo = new Y.UndoManager(this.marks, { captureTimeout: 300 });
     this.marks.observe(this.fire);
     this.undo.on("stack-item-added", this.fire);
     this.undo.on("stack-item-popped", this.fire);
-    this.idb = new IndexeddbPersistence(`ba-sandbox:${name}`, this.doc);
-    this.ready = this.idb.whenSynced.then(() => undefined);
-    this.room = room;
-    this.provider = null;
-    this.setLecture(null, false);
-    if (room) {
-      const url = new URL("ws", location.href);
-      url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-      // 密钥放在子协议里，不进网址（访问日志里只有 room id）
-      // 同一浏览器的其他标签页也经服务器同步，遵循同一个讲解席位。
-      const p = this.provider = new WebsocketProvider(url.href.replace(/\/$/, ""), room.id, this.doc, {
-        protocols: ["ba-sandbox", `k${room.key}`], disableBc: true,
-      });
-      p.messageHandlers[4] = (_, decoder) => {
-        if (this.provider !== p) return;
-        const id = readVarUint(decoder);
-        this.setLecture(id === 0 ? null : id - 1, true);
-      };
-      this.setStatus("connecting");
-      p.on("status", ({ status }) => {
-        if (this.provider !== p) return;
-        if (status === "connected") p.ws?.send(new Uint8Array([4, 0]));
-        else this.setLecture(null, false);
-        this.setStatus(status);
-      });
-    } else this.setStatus("local");
+  }
+
+  get room() { return this.plan.connection?.room ?? null; }
+  get localPlan() { return this.current?.plan; }
+  get shared() { return this.active.connection?.binding.replay; }
+  get readOnly() { return this.active?.connection?.binding.permission === "read" || this.status === "obsolete"; }
+  get invitation() { return readInvitation(this.plan.connection?.invitations.get("latest")); }
+  get isLecturer() { return this.lecturer !== null && this.lecturer === this.provider?.awareness.clientID; }
+  get watchingLecture() { return this.lecturer !== null && !this.isLecturer; }
+
+  onLecture(fn: () => void) { this.lectureListeners.push(fn); }
+  onInvitation(fn: () => void) { this.inviteListeners.push(fn); }
+  private inviteChanged = () => { for (const fn of this.inviteListeners) fn(); };
+  private fire = () => { for (const fn of this.listeners) fn(); };
+
+  toggleLecture() {
+    if (this.readOnly || !this.lectureReady || this.watchingLecture || !this.provider?.synced) return;
+    this.provider.ws?.send(new Uint8Array([4, this.isLecturer ? 2 : 1]));
+  }
+
+  private state = (changed = false) => {
+    const link = this.active.connection;
+    const status = link?.status ?? "local";
+    const lecturer = link?.lecturer ?? null;
+    const ready = !!link?.lectureReady;
+    const notify = changed || this.status !== status;
+    const lecture = changed || this.lecturer !== lecturer || this.lectureReady !== ready;
+    this.status = status;
+    this.lecturer = lecturer;
+    this.lectureReady = ready;
+    if (notify) for (const f of this.statusListeners) f(status);
+    if (lecture) for (const f of this.lectureListeners) f();
+  };
+
+  private show(next: Target) {
+    if (this.active === next) return;
+    if (this.active.connection) this.active.connection.onState = undefined;
+    this.marks.unobserve(this.fire);
+    this.undo.off("stack-item-added", this.fire);
+    this.undo.off("stack-item-popped", this.fire);
+    this.active = next;
+    this.doc = next.doc;
+    this.marks = next.marks;
+    this.undo = next.undo;
+    this.replayState = next.doc.getMap("replay");
+    this.provider = next.connection?.provider ?? null;
+    if (next.connection) next.connection.onState = this.state;
+    this.marks.observe(this.fire);
+    this.undo.on("stack-item-added", this.fire);
+    this.undo.on("stack-item-popped", this.fire);
     for (const f of this.docListeners) f();
+    this.state(true);
+    this.inviteChanged();
     this.fire();
   }
 
-  private setStatus(s: SyncStatus) {
-    this.status = s;
-    for (const f of this.statusListeners) f(s);
+  async initialize(site: Environment) {
+    this.site = site;
+    this.plans = new LocalPlans(site);
+    this.activateLocal(await this.plans.restore());
   }
 
-  /** 进入房间；carry = 带进房间的标注（新建房间时把当前地图的标注带进去） */
+  private activateLocal(plan: LocalPlan) {
+    const previous = this.current;
+    const last = this.local;
+    this.beforePlanChange?.();
+    this.current = plan;
+    this.local = this.plan = target(plan.doc);
+    this.show(this.local);
+    last.undo.destroy();
+    if (previous) void previous.close();
+    else last.doc.destroy();
+  }
+
+  async changeLocal(open: () => Promise<LocalPlan>) {
+    if (this.room || this.joining || this.changing) throw new Error("请先完成当前的方案切换或退出房间");
+    this.changing = true;
+    try { this.activateLocal(await open()); }
+    finally { this.changing = false; }
+  }
+
   async joinRoom(key: string, carry: Mark[] = []) {
-    const room = { key, id: await roomId(key) };
-    this.open(`room:${room.id}`, room);
-    if (carry.length) {
-      const p = this.provider!;
-      const put = () => this.doc.transact(() => carry.forEach((m) => this.marks.has(m.id) || this.marks.set(m.id, m)));
-      if (p.synced) put();
-      else p.once("sync", put);
-    }
+    if (this.changing) throw new Error("正在打开本机方案");
+    this.joining?.abort();
+    const request = this.joining = new AbortController();
+    try {
+      const room = { key, id: await roomId(key) };
+      const link = await RoomSession.connect(room, this.site.envId, request.signal);
+      if (request.signal.aborted) { link.close(); request.signal.throwIfAborted(); }
+      this.replacePlan(target(link.doc, link));
+      if (carry.length && !this.readOnly) {
+        this.doc.transact(() => carry.forEach(m => { if (!this.marks.has(m.id)) this.marks.set(m.id, m); }));
+      }
+    } finally { if (this.joining === request) this.joining = undefined; }
   }
 
   leaveRoom() {
-    this.open("local-default", null);
+    this.joining?.abort();
+    if (this.plan !== this.local) this.replacePlan(this.local);
+  }
+
+  private replacePlan(next: Target) {
+    this.beforePlanChange?.();
+    this.leaveShared();
+    const old = this.plan;
+    old.connection?.invitations.unobserve(this.inviteChanged);
+    this.plan = next;
+    next.connection?.invitations.observe(this.inviteChanged);
+    this.show(next);
+    if (old !== this.local) {
+      old.undo.destroy();
+      old.connection?.close();
+    }
+  }
+
+  async prepareShared(invite: ReplayInvitation, create: boolean, signal: AbortSignal, env: Environment) {
+    const link = this.plan.connection;
+    if (!link?.provider.synced) throw new Error("等待规划房间连接");
+    if (create && (link.binding.permission !== "write" || this.readOnly)) throw new Error("当前房间只读");
+    if (invite.envId !== env.envId || invite.mapRevision !== env.mapRevisions[invite.mapSlug] ||
+        (invite.unitsRevision && invite.unitsRevision !== env.unitsRevision)) {
+      throw new Error("缺少该复盘的单位、地图或规则版本，已保留当前场景");
+    }
+    const { replayId, envId, mapSlug, mapRevision, fileId } = invite;
+    const session = await RoomSession.connect(link.room, this.site.envId, signal, {
+      instanceId: link.binding.instanceId, replay: { replayId, envId, mapSlug, mapRevision, fileId }, create,
+    });
+    if (this.plan.connection !== link || !link.provider.synced || (!create && this.invitation?.replayId !== replayId)) {
+      session.close();
+      throw new Error("房间或复盘邀请已变更，请重试");
+    }
+    return session;
+  }
+
+  enterShared(session: RoomSession) {
+    const link = this.plan.connection!;
+    if (link.lecturer === link.provider.awareness.clientID) link.provider.ws?.send(new Uint8Array([4, 2]));
+    link.provider.awareness.setLocalState(null);
+    this.show(target(session.doc, session));
+  }
+
+  announce(invite: ReplayInvitation) {
+    if (this.shared?.replayId !== invite.replayId || this.readOnly) return;
+    this.plan.connection?.invitations.set("latest", invite);
+  }
+
+  leaveShared() {
+    const old = this.active;
+    if (old === this.plan) return;
+    this.show(this.plan);
+    old.undo.destroy();
+    old.connection?.close();
   }
 
   /** 文档切换（进出房间）后回调，用来重新挂在线状态等 */
@@ -200,6 +273,7 @@ export class Store {
 
   /** 新增、删除这类一次性操作各自成为单独的撤销步骤；只有 update（拖动单位）在 300 ms 内连续时会合并 */
   private discrete(fn: () => void) {
+    if (this.readOnly) return;
     this.undo.stopCapturing();
     fn();
     this.undo.stopCapturing();
@@ -212,6 +286,7 @@ export class Store {
   }
 
   update(id: string, patch: Partial<Mark>) {
+    if (this.readOnly) return;
     const m = this.marks.get(id);
     if (m) this.marks.set(id, { ...m, ...patch });
   }
@@ -230,23 +305,20 @@ export class Store {
   }
 
   exportJSON(): string {
-    const marks: Mark[] = [];
-    this.marks.forEach((m) => marks.push(m));
-    return JSON.stringify({ format: "ba-sandbox", version: 1, exportedAt: new Date().toISOString(), marks }, null, 1);
+    if (this.shared) throw new Error("请先退出共享复盘");
+    if (!this.room && this.current) return serializePlan(this.current.snapshot());
+    return serializePlan(makePlan(this.site, Array.from(this.marks.values()), this.plan.connection?.binding.documentId));
   }
 
-  /** 合并导入：同 id 覆盖，返回导入条数 */
-  importJSON(text: string): number {
-    const d = JSON.parse(text);
-    const list: Mark[] = Array.isArray(d) ? d : d.marks;
-    if (!Array.isArray(list)) throw new Error("不是沙盘方案文件");
-    this.doc.transact(() => {
-      for (const m of list) {
-        if (!m || typeof m.map !== "string" || !Array.isArray(m.pts)) continue;
-        const id = typeof m.id === "string" ? m.id : crypto.randomUUID();
-        this.marks.set(id, { ...m, id, at: m.at ?? Date.now() });
-      }
-    });
-    return list.length;
+  importJSON(text: string) { return this.mergePlan(parsePlan(text)); }
+
+  mergePlan(plan: PlanDocument) {
+    if (this.readOnly || this.shared) throw new Error("当前文档不能合并规划");
+    assertPlanCompatible(plan, this.site);
+    if (plan.unresolved?.length) throw new Error("此档仍含未确认条目，请另存副本");
+    this.discrete(() => this.doc.transact(() => {
+      for (const m of plan.marks) this.marks.set(m.id, m);
+    }));
+    return plan.marks.length;
   }
 }
