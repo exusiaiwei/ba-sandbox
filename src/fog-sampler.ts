@@ -1,5 +1,5 @@
 import type { HeightField, SmokePuff, ViewshedResult } from "./heightfield";
-import { groundScan, type FogGrid, type FogScan, type GroundObserver } from "./fog-scan";
+import { groundScan, type FogGrid, type FogScan, type GroundObserver } from "./fog-scan.ts";
 
 type Task = {
   scan: FogScan;
@@ -10,6 +10,7 @@ type Task = {
 // many times. A canceled result must never repaint a newer frame or POV.
 export class FogSampler {
   private worker?: Worker;
+  private terrain?: HeightField;
   private disabled = false;
   private primed = false;
   private running = false;
@@ -26,6 +27,8 @@ export class FogSampler {
     this.cancel();
     this.worker?.terminate();
     this.worker = undefined;
+    this.terrain = undefined;
+    this.disabled = false;
     this.running = false;
     this.sig = "";
     this.primed = false;
@@ -34,6 +37,11 @@ export class FogSampler {
 
   sample(hf: HeightField, observers: GroundObserver[], extra: readonly SmokePuff[] | undefined,
     finish: Task["finish"]) {
+    // A replacement field may share raw map data but use different sight rules.
+    if (this.terrain !== hf) {
+      this.stop();
+      this.terrain = hf;
+    }
     this.cancel();
     // A stationary deployment only needs one scan. Show it immediately, and
     // pay for a second terrain grid only if a large batch recurs.
@@ -46,6 +54,7 @@ export class FogSampler {
     const fail = () => {
       const latest = this.waiting ?? this.current;
       this.stop();
+      this.terrain = hf;
       this.disabled = true;
       if (latest) latest.finish(latest.scan.observers.map(u => groundScan(hf, u, latest.scan.smoke)));
     };
@@ -83,7 +92,7 @@ export class FogSampler {
         };
         const { info, height, building, landcover } = hf.data;
         const grid: FogGrid = {
-          info, height: height.slice(), building: building.slice(), landcover: landcover.slice(),
+          info, rules: hf.rules, height: height.slice(), building: building.slice(), landcover: landcover.slice(),
         };
         worker.postMessage(grid, [grid.height.buffer, grid.building.buffer, grid.landcover.buffer]);
       }

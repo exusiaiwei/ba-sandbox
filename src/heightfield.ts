@@ -2,35 +2,10 @@
 // 坐标单位米（引擎单位，界面显示距离 × 2），x 向东，y 向南（原点地图左上角）。
 import type { MapData } from "./maps";
 import { helicopterAltitude, helicopterEye, type HelicopterMode } from "./helicopter.ts";
+import { createVisionRules, DEFAULT_VISION_RULES, forestTotalCost, sightCost, type VisionRules } from "./vision-rules.ts";
+export * from "./vision-rules.ts";
 
 export const WATER = 1, FOREST = 2, BUILDING = 4;
-
-// ---------- 游戏实测视野参数（FowOfWarConfig & FogOfWarFilter.FilterCore） ----------
-/** 林地基础阻光值：前 21 引擎米（界面 42 m）无额外衰减，之后每米递增 +0.75 */
-export const FOREST_OPACITY = -15.0;
-export const FOREST_MULTIPLAY = 0.75;
-/** 林地树冠高度（米）：射线在地面 +15 m 以上可越过林线 */
-export const FOREST_HEIGHT = 15.0;
-export const FOREST_COVER = 2.0;
-export const BUILDING_COVER = 2.0;
-/** 烟幕阻光：每米成本 1 + 3n，高度 20 m */
-export const SMOKE_OPACITY = 1.0;
-export const SMOKE_MULTIPLAY = 3.0;
-export const SMOKE_HEIGHT = 20.0;
-/** 极近距强行发现阈值（引擎 m，界面 90 m）：此距离内跳过林地额外衰减、烟幕只计物理距离 */
-export const MIN_DETECT_DIST = 45.0;
-/** 队友点亮后允许“隔林射击”的最大穿林厚度（引擎 m，界面 90 m） */
-export const MAX_SHOOTABLE_FOREST = 45.0;
-/** 驻楼观察时自身建筑周围豁免遮挡的距离（米，FOWToolService.Filter） */
-export const SELF_CLEARANCE = 30.0;
-/** 非驻楼单位贴近障碍的微小容差（米），避免图标边缘误挡自身 */
-export const OPEN_CLEARANCE = 8.0;
-/** 地形微起伏遮挡容差（米，FowOfWarConfig.TerrainOcclusionHeightThreshold） */
-export const TERRAIN_OCCLUSION_THRESH = 1.0;
-/** 反隐蔽倍率上限（FowOfWarConfig.MaxAntiVisible） */
-export const MAX_ANTI_VISIBLE = 1.5;
-/** 建筑被摧毁后的废墟残骸高度（米）：不再遮挡地面 2 m 视线 */
-export const RUBBLE_HEIGHT = 1.5;
 
 export interface SmokePuff {
   x: number;
@@ -56,7 +31,7 @@ export interface ViewshedOptions {
   targetH?: number;
   /** 直升机的目标高度随落点处的林区和屋顶变化，优先于固定 targetH。 */
   helicopter?: HelicopterMode;
-  /** 观察者是否驻楼：无精确足迹时退回 30 m 球形豁免，有 ignoreFootprints 时按本栋建筑精确外廓豁免 */
+  /** 观察者是否驻楼：无精确足迹时退回默认 30 m 球形豁免，有 ignoreFootprints 时按本栋建筑精确外廓豁免 */
   inBuilding?: boolean;
   /** 驻楼观察者所在建筑的精确足迹（含多体块/旋转朝向），优先替代固定 30 m 豁免以彻底消除大型/高层建筑自遮挡 */
   ignoreFootprints?: readonly RubbleFootprint[];
@@ -96,36 +71,16 @@ export interface LosResult {
   /** 第一个遮挡点离起点的距离（引擎 m） */
   blockedAt: number | null;
   blockedBy: "地形" | "建筑" | "烟幕" | null;
-  /** 视线在 15 m 林冠内的累计采样步数（每步 1 引擎 m，含起点） */
+  /** 视线在林冠内的累计采样步数（每步 1 引擎 m，含起点） */
   forestMeters: number;
   /** 穿林产生的额外视野消耗（引擎 m，不含林地本身的物理距离） */
   forestExtraCost: number;
-  /** 视线低于 20 m 穿过烟幕的累计厚度（引擎 m） */
+  /** 视线在烟幕高度内穿过烟幕的累计厚度（引擎 m） */
   smokeMeters: number;
   /** 看穿该路径发现开阔隐蔽 1 目标所需的最低对地视野（引擎 m）；物理阻挡为 Infinity */
   requiredOptics: number;
-  /** 若目标由队友点亮，是否满足隔林/隔烟射击条件（无烟且穿林 <= 45 引擎 m） */
+  /** 若目标由队友点亮，是否满足隔林/隔烟射击条件（无烟且穿林不超过规则阈值） */
   shootableWhenSpotted: boolean;
-}
-
-/** 精确等价于 FilterCore 逐 1 m 累加 sum_{n=1..m} max(1, -15 + 0.75n) */
-export function forestTotalCost(m: number): number {
-  if (m <= 21) return Math.max(0, m);
-  return 21 + 0.375 * ((m + 0.5) * (m + 0.5) - 21.5 * 21.5) - 15 * (m - 21);
-}
-
-/** 近距豁免由起终点三维距离一次判定。远处目标从观察点第 0 步算到 floor(距离)。 */
-function sightCost(distance: number, forestSteps: number, smokeMeters: number): number {
-  if (distance <= MIN_DETECT_DIST) return distance;
-  return Math.floor(distance) + 1
-    + (forestTotalCost(forestSteps) - forestSteps)
-    + (smokeTotalCost(smokeMeters) - smokeMeters);
-}
-
-/** 烟幕的累计视野成本，按每米 1 + 3n 估算。 */
-export function smokeTotalCost(m: number): number {
-  if (m <= 0) return 0;
-  return m + 1.5 * m * (m + 1);
 }
 
 /** 预计算一组旋转足迹外扩 pad 米后的世界 AABB，用于视野热循环快速剔除 */
@@ -164,6 +119,8 @@ function insideFootprints(x: number, y: number, fps: readonly RubbleFootprint[],
 }
 
 export class HeightField {
+  readonly data: MapData;
+  readonly rules: VisionRules;
   readonly W: number;
   readonly H: number;
   readonly w: number;
@@ -189,7 +146,9 @@ export class HeightField {
   meshH = 1;
   private mesh: Float32Array = new Float32Array(1);
 
-  constructor(readonly data: MapData) {
+  constructor(data: MapData, rules: VisionRules = DEFAULT_VISION_RULES) {
+    this.data = data;
+    this.rules = rules === DEFAULT_VISION_RULES ? rules : createVisionRules(rules);
     const { info } = data;
     [this.W, this.H] = info.size;
     this.w = info.height.w;
@@ -217,7 +176,7 @@ export class HeightField {
     this.rubbleMask.fill(0);
     const pad = this.px * 0.65;
     for (const f of footprints) {
-      const targetH = f.ruinH ?? RUBBLE_HEIGHT;
+      const targetH = f.ruinH ?? this.rules.rubbleHeight;
       const ex = Math.abs(f.c) * f.hx + Math.abs(f.s) * f.hz + pad;
       const ez = Math.abs(f.s) * f.hx + Math.abs(f.c) * f.hz + pad;
       const ix0 = Math.max(0, Math.floor((f.wx - ex) / this.px));
@@ -361,7 +320,7 @@ export class HeightField {
   }
 
   /**
-   * 真实断箭视野范围：
+   * 视野范围（以下数值为默认规则）：
    * - 地形与实心建筑/油罐/集装箱作为硬遮挡（已被摧毁为废墟的建筑不遮挡）
    * - 林地采用游戏精确的累进衰减：前 21 引擎米（界面 42 m）无额外衰减，之后按 -15 + 0.75n 二次增长
    * - 烟幕按 1 + 3n 强衰减，高度 20 m
@@ -373,11 +332,11 @@ export class HeightField {
     const targetH = opts.targetH ?? 2;
     const inBuilding = opts.inBuilding ?? false;
     const ignoreForest = opts.ignoreForest ?? false;
-    const outerMul = Math.max(1 / MAX_ANTI_VISIBLE, opts.outerMul ?? 1);
+    const outerMul = Math.max(1 / this.rules.maxAntiVisible, opts.outerMul ?? 1);
     const innerMul = opts.innerMul ?? 0;
 
-    const outerBudget = Math.max(MIN_DETECT_DIST, optics / outerMul);
-    const innerBudget = innerMul > 0 ? Math.max(MIN_DETECT_DIST, optics / innerMul) : 0;
+    const outerBudget = Math.max(this.rules.minDetectDist, optics / outerMul);
+    const innerBudget = innerMul > 0 ? Math.max(this.rules.minDetectDist, optics / innerMul) : 0;
     const scanR = outerBudget;
 
     const ringStep = Math.max(opts.ringStep ?? this.px * 2, scanR / 180);
@@ -389,7 +348,7 @@ export class HeightField {
 
     const z0 = this.ground(p[0], p[1]) + eye;
     const ignoreFp = opts.ignoreFootprints && opts.ignoreFootprints.length > 0 ? opts.ignoreFootprints : null;
-    const bldClear = ignoreFp ? OPEN_CLEARANCE : inBuilding ? SELF_CLEARANCE : OPEN_CLEARANCE;
+    const bldClear = ignoreFp ? this.rules.openClearance : inBuilding ? this.rules.selfClearance : this.rules.openClearance;
     const px = this.px;
     const igPad = Math.max(px * 1.5, 4.5);
     let igMinX = 0, igMaxX = -1, igMinY = 0, igMaxY = -1;
@@ -403,7 +362,7 @@ export class HeightField {
     const lcw = this.lcw, lch = this.lch, invLcPx = 1 / this.lcpx;
 
     // 分别记录每个采样点的顶部斜率。斜穿树冠时，合并相近斜率会多算已越过的林段。
-    const startForest = !ignoreForest && eye <= FOREST_HEIGHT && this.cover(...p) === FOREST ? 1 : 0;
+    const startForest = !ignoreForest && eye <= this.rules.forestHeight && this.cover(...p) === FOREST ? 1 : 0;
     const forestSlopes = new Float64Array(ignoreForest ? 0 : rings * sub);
     const smokeSlopes = new Float64Array(hasSmokes ? rings * sub : 0);
 
@@ -434,7 +393,7 @@ export class HeightField {
 
           // 近环本身可能免衰减，仍需为更远的目标保留从起点到当前环的全部林段和烟段。
           if (hasSmokes && this.smokeAt(x, y, smokes)) {
-            const cs = (g + SMOKE_HEIGHT - z0) / d;
+            const cs = (g + this.rules.smokeHeight - z0) / d;
             smokeSlopes[nSmoke++] = cs;
             if (cs < minTopSlope) minTopSlope = cs;
             if (cs > maxTopSlope) maxTopSlope = cs;
@@ -444,7 +403,7 @@ export class HeightField {
             if (lix < 0) lix = 0; else if (lix >= lcw) lix = lcw - 1;
             if (liy < 0) liy = 0; else if (liy >= lch) liy = lch - 1;
             if (LC[liy * lcw + lix] === FOREST) {
-              const cs = (g + FOREST_HEIGHT - z0) / d;
+              const cs = (g + this.rules.forestHeight - z0) / d;
               forestSlopes[nForest++] = cs;
               if (cs < minTopSlope) minTopSlope = cs;
               if (cs > maxTopSlope) maxTopSlope = cs;
@@ -458,7 +417,7 @@ export class HeightField {
             if (st >= maxSlope) {
               const distance = Math.sqrt(d * d + dz * dz);
               let forest = 0, smoke = 0;
-              if (distance > MIN_DETECT_DIST && st <= maxTopSlope) {
+              if (distance > this.rules.minDetectDist && st <= maxTopSlope) {
                 if (st <= minTopSlope) {
                   forest = nForest;
                   smoke = nSmoke;
@@ -471,7 +430,7 @@ export class HeightField {
               // 环形网格按地面距离采样，将累计长度折回该目标的三维射线。
               const step3D = ds * distance / d;
               const forestSteps = startForest + Math.min(Math.floor(distance), Math.round(forest * step3D));
-              const opacityDist = sightCost(distance, forestSteps, smoke * step3D);
+              const opacityDist = sightCost(this.rules, distance, forestSteps, smoke * step3D);
               if (innerBudget > 0 && opacityDist <= innerBudget) seen = 2;
               else if (opacityDist <= outerBudget) seen = 1;
             }
@@ -479,7 +438,7 @@ export class HeightField {
 
           // 更新硬遮挡最大仰角（地形 + 未摧毁的建筑/大型障碍）
           if (d > 6) {
-            const stG = (g - TERRAIN_OCCLUSION_THRESH - z0) / d;
+            const stG = (g - this.rules.terrainOcclusionThresh - z0) / d;
             if (stG > maxSlope) maxSlope = stG;
           }
           if (d > bldClear) {
@@ -487,7 +446,7 @@ export class HeightField {
             if (bix < 0) bix = 0; else if (bix >= w) bix = w - 1;
             if (biy < 0) biy = 0; else if (biy >= h) biy = h - 1;
             const bh = B[biy * w + bix];
-            if (bh > RUBBLE_HEIGHT) {
+            if (bh > this.rules.rubbleHeight) {
               let skip = false;
               if (ignoreFp) {
                 const pxX = (bix + 0.5) * px;
@@ -526,8 +485,8 @@ export class HeightField {
     }
     const ignoreA = opts.ignoreA && opts.ignoreA.length > 0 ? opts.ignoreA : null;
     const ignoreB = opts.ignoreB && opts.ignoreB.length > 0 ? opts.ignoreB : null;
-    const clearA = ignoreA ? OPEN_CLEARANCE : (opts.clearA ?? OPEN_CLEARANCE);
-    const clearB = ignoreB ? OPEN_CLEARANCE : (opts.clearB ?? OPEN_CLEARANCE);
+    const clearA = ignoreA ? this.rules.openClearance : (opts.clearA ?? this.rules.openClearance);
+    const clearB = ignoreB ? this.rules.openClearance : (opts.clearB ?? this.rules.openClearance);
     const px = this.px;
     const igPad = Math.max(px * 1.5, 4.5);
     let aMinX = 0, aMaxX = -1, aMinY = 0, aMaxY = -1;
@@ -548,7 +507,7 @@ export class HeightField {
       const t = k / n, x = a[0] + dx * t, y = a[1] + dy * t, s = dist * t;
       const ray = za + (zb - za) * t;
       const g = this.ground(x, y);
-      if (s > 6 && dist - s > 6 && g - TERRAIN_OCCLUSION_THRESH > ray) {
+      if (s > 6 && dist - s > 6 && g - this.rules.terrainOcclusionThresh > ray) {
         blockedAt = s;
         blockedBy = "地形";
         break;
@@ -557,7 +516,7 @@ export class HeightField {
         const bix = Math.min(Math.max((x / px) | 0, 0), this.w - 1);
         const biy = Math.min(Math.max((y / px) | 0, 0), this.h - 1);
         const bh = this.activeBuilding[biy * this.w + bix];
-        if (bh > RUBBLE_HEIGHT && g + bh > ray) {
+        if (bh > this.rules.rubbleHeight && g + bh > ray) {
           let skip = false;
           if (ignoreA || ignoreB) {
             const pxX = (bix + 0.5) * px;
@@ -575,7 +534,7 @@ export class HeightField {
           }
         }
       }
-      if (hasSmokes && this.smokeAt(x, y) && g + SMOKE_HEIGHT > ray) {
+      if (hasSmokes && this.smokeAt(x, y) && g + this.rules.smokeHeight > ray) {
         smokeMeters += ds;
         if (firstSmokeAt === null && smokeMeters > 0.5) firstSmokeAt = s;
       }
@@ -589,17 +548,17 @@ export class HeightField {
       const ux = dx / distance, uy = dy / distance, uz = (zb - za) / distance;
       for (let k = 0; k <= steps; k++) {
         const x = a[0] + ux * k, y = a[1] + uy * k;
-        if (this.cover(x, y) === FOREST && za + uz * k <= this.ground(x, y) + FOREST_HEIGHT) {
+        if (this.cover(x, y) === FOREST && za + uz * k <= this.ground(x, y) + this.rules.forestHeight) {
           forestMeters++;
         }
       }
     }
 
-    const near = distance <= MIN_DETECT_DIST;
-    const forestExtraCost = near ? 0 : forestTotalCost(forestMeters) - forestMeters;
+    const near = distance <= this.rules.minDetectDist;
+    const forestExtraCost = near ? 0 : forestTotalCost(forestMeters, this.rules) - forestMeters;
     const physicalVisible = blockedBy === null;
-    const requiredOptics = physicalVisible ? sightCost(distance, forestMeters, smokeMeters) : Infinity;
-    const shootableWhenSpotted = physicalVisible && smokeMeters <= 0.5 && forestMeters <= MAX_SHOOTABLE_FOREST;
+    const requiredOptics = physicalVisible ? sightCost(this.rules, distance, forestMeters, smokeMeters) : Infinity;
+    const shootableWhenSpotted = physicalVisible && smokeMeters <= 0.5 && forestMeters <= this.rules.maxShootableForest;
     if (physicalVisible && smokeMeters > 0.5 && !near) {
       blockedBy = "烟幕";
       blockedAt = firstSmokeAt;

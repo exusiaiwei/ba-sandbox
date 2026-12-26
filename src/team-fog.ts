@@ -1,10 +1,10 @@
 import * as THREE from "three";
-import { MIN_DETECT_DIST, type HeightField, type SmokePuff, type ViewshedResult } from "./heightfield";
-import { FOG_RAYS as rays, type GroundObserver } from "./fog-scan";
-import { FogSampler } from "./fog-sampler";
+import type { HeightField, SmokePuff, ViewshedResult } from "./heightfield";
+import { FOG_RAYS as rays, type GroundObserver } from "./fog-scan.ts";
+import { FogSampler } from "./fog-sampler.ts";
 import type { View } from "./view";
 
-export type { GroundObserver } from "./fog-scan";
+export type { GroundObserver } from "./fog-scan.ts";
 
 type Mask = { outer: Path2D; inner: Path2D };
 
@@ -24,6 +24,7 @@ for (let i = 0; i < rays; i++) {
 
 // Ground coverage is a visual aid. Unit detection uses the individual sight lines.
 export class TeamFog {
+  private terrain?: HeightField;
   private fogMesh: THREE.Mesh | null = null;
   private fogCanvas: HTMLCanvasElement;
   private fogCtx: CanvasRenderingContext2D;
@@ -37,7 +38,12 @@ export class TeamFog {
   private sampler = new FogSampler();
   private requested?: Set<string>;
 
-  constructor(private view: View, private group: THREE.Group) {
+  private readonly view: View;
+  private readonly group: THREE.Group;
+
+  constructor(view: View, group: THREE.Group) {
+    this.view = view;
+    this.group = group;
     // 阵营固定视角战争迷雾离屏画布（512×384，双掩码合成避免多单位叠透伪影）
     const makeCanvas = () => {
       const c = document.createElement("canvas");
@@ -74,6 +80,7 @@ export class TeamFog {
   private clearMesh() {
     this.hide();
     this.masks.clear();
+    this.terrain = undefined;
     if (this.fogMesh) {
       this.group.remove(this.fogMesh);
       this.fogMesh.geometry.dispose();
@@ -98,6 +105,7 @@ export class TeamFog {
     this.clearMesh();
     const hf = this.view.hf;
     if (!hf) return;
+    this.terrain = hf;
     // Never call hf.buildMesh here: that replaces the terrain used by map labels.
     const step = Math.max(hf.W, hf.H) / 160;
     const nw = Math.round(hf.W / step) + 1, nh = Math.round(hf.H / step) + 1;
@@ -187,6 +195,8 @@ export class TeamFog {
 
   paint(observers: GroundObserver[], extraSmokes?: readonly SmokePuff[]) {
     const hf = this.view.hf;
+    // Even identical observer positions need new masks after a scene/rules switch.
+    if (this.terrain !== hf) this.build();
     if (!hf || !this.fogMesh) return;
     if (this.rubbleSignature !== hf.rubbleSignature) {
       this.masks.clear();
@@ -201,7 +211,7 @@ export class TeamFog {
       if (u.optics <= 0 || !hf.inside(u.x, u.y)) continue;
       // Smoke is mutable. Only its geometry within the outer visibility budget
       // can affect this observer, even when the replay updates distant smokes.
-      const range = Math.max(MIN_DETECT_DIST, u.optics);
+      const range = Math.max(hf.rules.minDetectDist, u.optics);
       const smoke = hf.smokesInRange(u.x, u.y, range, extraSmokes);
       const key = JSON.stringify([u.x, u.y, u.eye, u.optics, u.inBuilding, u.footprints,
         smoke.map(s => [s.x, s.y, s.r])]);
@@ -214,6 +224,7 @@ export class TeamFog {
     const missing = keys.filter(k => !this.masks.has(k));
 
     this.sampler.sample(hf, missing.map(k => points.get(k)!), extraSmokes, fields => {
+      if (this.view.hf !== hf) return;
       const updated = new Map<string, Mask>();
       for (let i = 0; i < missing.length; i++) {
         const key = missing[i];

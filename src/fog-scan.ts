@@ -1,4 +1,4 @@
-import type { HeightField, RubbleFootprint, SmokePuff, ViewshedResult } from "./heightfield";
+import type { HeightField, RubbleFootprint, SmokePuff, ViewshedResult, VisionRules } from "./heightfield";
 import type { MapData } from "./maps";
 
 export type GroundObserver = {
@@ -11,7 +11,7 @@ export type GroundObserver = {
 };
 
 export const FOG_RAYS = 96;
-export type FogGrid = Pick<MapData, "info" | "height" | "building" | "landcover">;
+export type FogGrid = Pick<MapData, "info" | "height" | "building" | "landcover"> & { rules: VisionRules };
 export type FogScan = {
   observers: GroundObserver[];
   smoke: SmokePuff[];
