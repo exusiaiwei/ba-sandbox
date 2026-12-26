@@ -4,7 +4,6 @@ import type { HeightField, RubbleFootprint } from "./heightfield.ts";
 import { detectionRange, targetVisibility } from "./detection.ts";
 import { helicopterEye } from "./helicopter.ts";
 import type { Cap, MapEntry } from "./maps.ts";
-import type { Scenery } from "./scenery.ts";
 import {
   CAT_ORDER, optionIdsToMods, replaySmokeAmmo, resolveUnit, SPEC_SHORT, unitDef,
   type Spec, type UnitCatalog, type UnitDef,
@@ -243,7 +242,7 @@ const SCENE_TO_SLUG: Record<string, string> = {
 };
 
 /** 根据 metadata.json 匹配沙盘里的地图 slug */
-export function matchReplayMap(header: Pick<ReplayHeader, "mapSceneName" | "mapName">, maps: MapEntry[]): MapEntry | null {
+export function matchReplayMap(header: Pick<ReplayHeader, "mapSceneName" | "mapName">, maps: readonly MapEntry[]): MapEntry | null {
   const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
   const qScene = norm(header.mapSceneName || "");
   const qName = norm(header.mapName || "");
@@ -269,17 +268,14 @@ export function matchReplayMap(header: Pick<ReplayHeader, "mapSceneName" | "mapN
     if (exact) return exact;
   }
 
-  // 3. 安全子串兜底（禁止空串参与 includes，防止 scene 缺失时误命中 maps[0]）
-  for (const q of queries) {
-    if (q.length < 3) continue;
-    const partial = maps.find((m) => {
-      const nm = norm(m.name);
-      const sc = norm(m.scene ?? "");
-      return nm.includes(q) || (sc.length >= 3 && (sc.includes(q) || q.includes(sc)));
-    });
-    if (partial) return partial;
-  }
-  return null;
+  // 两个字段的子串线索合并后仍须指向同一张图，避免按目录顺序猜测坐标系。
+  const partial = maps.filter((m) => {
+    const nm = norm(m.name);
+    const sc = norm(m.scene ?? "");
+    return queries.some(q => q.length >= 3 && (nm.includes(q) ||
+      (sc.length >= 3 && (sc.includes(q) || q.includes(sc)))));
+  });
+  return partial.length === 1 ? partial[0] : null;
 }
 
 function pointInPoly(x: number, y: number, poly: [number, number][]): boolean {
@@ -1020,6 +1016,15 @@ export function computeSorties(
 
 // ---------- 固定阵营视角：全队真实 3D 探测判定 ----------
 
+/** 点亮查询只依赖驻楼观察位置和建筑轮廓，不依赖渲染对象。 */
+export interface ReplayGarrisons {
+  garrisonAt(x: number, y: number): {
+    canEnterNow: boolean;
+    eye: number;
+    footprints: readonly RubbleFootprint[];
+  } | null;
+}
+
 export interface TeamSpottingResult {
   spottedUnits: Set<number>;
   spottedSupplies: Set<number>;
@@ -1030,7 +1035,7 @@ export function computeTeamSpotted(
   frame: ReplayFrame,
   team: 0 | 1,
   hf: HeightField,
-  scenery: Scenery,
+  scenery: ReplayGarrisons,
 ): TeamSpottingResult {
   const spottedUnits = new Set<number>();
   const spottedSupplies = new Set<number>();
