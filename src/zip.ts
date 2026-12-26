@@ -9,10 +9,12 @@ export interface ZipEntry {
 }
 
 export class ZipReader {
+  private readonly buf: Uint8Array;
   private readonly view: DataView;
   readonly entries = new Map<string, ZipEntry>();
 
-  constructor(private readonly buf: Uint8Array) {
+  constructor(buf: Uint8Array) {
+    this.buf = buf;
     this.view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
     this.parseCentralDir();
   }
