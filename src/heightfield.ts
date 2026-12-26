@@ -131,7 +131,7 @@ export class HeightField {
   private lcpx: number;
   private readonly baseBuilding: Float32Array;
   private activeBuilding: Float32Array;
-  private rubbleMask: Uint8Array;
+  private rubbleMask?: Uint8Array;
   private rubbleSig = "";
   private ruins: RubbleFootprint[] = [];
   private smokes: SmokePuff[] = [];
@@ -158,8 +158,8 @@ export class HeightField {
     this.lch = info.landcover.h;
     this.lcpx = info.landcover.px;
     this.baseBuilding = data.building;
-    this.activeBuilding = new Float32Array(data.building);
-    this.rubbleMask = new Uint8Array(data.building.length);
+    // 同图副本共用原始栅格，第一次拆楼时才复制。
+    this.activeBuilding = this.baseBuilding;
   }
 
   /** 更新场上的烟幕球列表（由主程序从标注同步） */
@@ -172,8 +172,18 @@ export class HeightField {
     if (sig === this.rubbleSig) return false;
     this.rubbleSig = sig;
     this.ruins = footprints;
-    this.activeBuilding.set(this.baseBuilding);
-    this.rubbleMask.fill(0);
+    if (!footprints.length) {
+      this.activeBuilding = this.baseBuilding;
+      this.rubbleMask = undefined;
+      return true;
+    }
+    if (!this.rubbleMask) {
+      this.activeBuilding = this.baseBuilding.slice();
+      this.rubbleMask = new Uint8Array(this.baseBuilding.length);
+    } else {
+      this.activeBuilding.set(this.baseBuilding);
+      this.rubbleMask.fill(0);
+    }
     const pad = this.px * 0.65;
     for (const f of footprints) {
       const targetH = f.ruinH ?? this.rules.rubbleHeight;
@@ -227,7 +237,7 @@ export class HeightField {
   isRubble(x: number, y: number): boolean {
     const ix = Math.min(Math.max((x / this.px) | 0, 0), this.w - 1);
     const iy = Math.min(Math.max((y / this.px) | 0, 0), this.h - 1);
-    return this.rubbleMask[iy * this.w + ix] === 1;
+    return this.rubbleMask?.[iy * this.w + ix] === 1;
   }
 
   cover(x: number, y: number): number {

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { HeightField } from "../src/heightfield.ts";
 import { createScenario } from "../src/scenario.ts";
 import { planningInputs } from "../src/scene-inputs.ts";
 import { decodeMapGrids } from "../src/maps.ts";
@@ -37,4 +38,26 @@ test("地形高度和建筑使用不同通道，地物允许独立分辨率", ()
   assert.deepEqual([...data.building], [2, 0]);
   assert.deepEqual([...data.landcover], [2]);
   assert.throws(() => decodeMapGrids(info, lp, hp), /尺寸/);
+});
+
+test("共用建筑底图的两个高度场，仅拆楼场景变化，复原后可再次拆除", () => {
+  const grid = { w: 80, h: 12, px: 1 };
+  const n = grid.w * grid.h;
+  const map = {
+    info: { size: [grid.w, grid.h], height: grid, landcover: grid },
+    height: new Float32Array(n), building: new Float32Array(n), landcover: new Uint8Array(n),
+  };
+  map.building[6 * grid.w + 40] = 15;
+  const a = new HeightField(map), b = new HeightField(map);
+  const ruin = { wx: 40.5, wz: 6.5, hx: 1, hz: 1, s: 0, c: 1, shape: "box" };
+  for (let i = 0; i < 2; i++) {
+    a.setRubble([ruin], "ruin");
+    assert.equal(a.isRubble(40, 6), true);
+    assert.equal(a.building(40, 6), 1.5);
+    assert.equal(b.isRubble(40, 6), false);
+    assert.equal(b.building(40, 6), 15);
+    a.setRubble([], "");
+    assert.equal(a.building(40, 6), 15);
+    assert.equal(a.isRubble(40, 6), false);
+  }
 });
