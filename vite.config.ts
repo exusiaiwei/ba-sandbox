@@ -6,6 +6,7 @@ import { defineConfig } from "vite";
 import { SITE_PROFILE, type SiteManifest } from "./src/environment.ts";
 import type { MapEntry, MapInfo } from "./src/maps.ts";
 import { DEFAULT_VISION_RULES } from "./src/vision-rules.ts";
+import { isMapArt } from "./src/map-revision.ts";
 import { validateUnitData } from "./src/catalog-validation.ts";
 
 const root = dirname(fileURLToPath(import.meta.url));
@@ -49,7 +50,7 @@ function siteData() {
     if (info.tactical) required(path + "tactical.png");
     if (info.buildings?.count) required(path + "buildings.bin");
     if (info.trees?.count) required(path + "trees.bin");
-    mapRevisions[slug] = revision(JSON.stringify(resources(path)));
+    mapRevisions[slug] = revision(JSON.stringify(resources(path).filter(([file]) => !isMapArt(file))));
   }
   for (const model of Object.values(json("models/index.json") as Record<string, { file: string }>)) {
     required("models/" + model.file);
@@ -59,6 +60,7 @@ function siteData() {
     ...SITE_PROFILE,
     unitsRevision: versions["units.json"], mapIndexRevision: versions["maps/index.json"], mapRevisions,
     mapSetRevision: revision(JSON.stringify([versions["maps/index.json"], Object.entries(mapRevisions).sort()])),
+    mapArtRevision: revision(JSON.stringify(resources("maps/").filter(([file]) => isMapArt(file)))),
     modelsRevision: revision(JSON.stringify(resources("models/"))),
     iconsRevision: revision(JSON.stringify([implementation("icons.ts", "milsym.ts", "label-mask.ts"), resources("game/labels/")])),
     rules: DEFAULT_VISION_RULES,

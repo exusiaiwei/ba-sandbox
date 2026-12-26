@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { after, test } from "node:test";
 import { createServer } from "vite";
-import { bindLocalUnits, loadSiteEnvironment, SITE_PROFILE } from "../src/environment.ts";
+import { bindLocalUnits, environmentIds, loadSiteEnvironment, SITE_PROFILE } from "../src/environment.ts";
 import { validateUnitData } from "../src/catalog-validation.ts";
 
 // 真实 Vite 清单和随仓库发布的数据。只在内存中模拟 HTTP，不启动服务或下载资源。
@@ -134,4 +134,52 @@ test("本机换表不继承上一份目录绑定的战斗卡", async t => {
   const b = await bindLocalUnits(armed, bytes(sample()));
   assert.deepEqual(b.capabilities, { planning: true, replay: true, combat: false });
   assert.equal(armed.capabilities.combat, true);
+});
+
+test("规划按游戏数据和参数兼容，共享复盘锁定实现，显示更新只换资源修订", async t => {
+  online(t);
+  const original = await site.loadSiteEnvironment();
+  const load = async patch => ({ ...original, ...patch, ...await environmentIds({ ...manifest, ...patch }) });
+  const changed = "1234567890abcdef";
+  const { makePlan, assertPlanCompatible } = await import("../src/plan-document.ts");
+  const plan = makePlan(original, []);
+  assert.notEqual(original.envId, original.replayEnvId);
+  for (const key of ["modelsRevision", "iconsRevision", "mapArtRevision"]) {
+    const shown = await load({ [key]: changed });
+    assert.notEqual(shown.displayRevision, original.displayRevision);
+    assert.equal(shown.envId, original.envId);
+    assert.equal(shown.replayEnvId, original.replayEnvId);
+    assertPlanCompatible(plan, shown);
+  }
+  for (const key of ["rulesRevision", "decoderRevision"]) {
+    const fixed = await load({ [key]: changed });
+    assert.equal(fixed.envId, original.envId);
+    assert.notEqual(fixed.replayEnvId, original.replayEnvId);
+    assert.equal(fixed.displayRevision, original.displayRevision);
+    assertPlanCompatible(plan, fixed);
+    const local = await bindLocalUnits(fixed, bytes(sample()));
+    const other = await bindLocalUnits(original, bytes(sample()));
+    assert.equal(local.envId, other.envId);
+    assert.notEqual(local.replayEnvId, other.replayEnvId);
+  }
+  const next = await load({ rules: { ...manifest.rules, forestCover: 4 } });
+  assert.notEqual(next.envId, original.envId);
+  assert.notEqual(next.replayEnvId, original.replayEnvId);
+  assert.throws(() => assertPlanCompatible(plan, next), /迁移/);
+  const mapRevisions = { ...manifest.mapRevisions, "black-coast": changed };
+  const input = JSON.stringify([manifest.mapIndexRevision, Object.entries(mapRevisions).sort()]);
+  const { createHash } = await import("node:crypto");
+  const mapSetRevision = createHash("sha256").update(input).digest("hex").slice(0, 16);
+  const moved = await load({ mapRevisions, mapSetRevision });
+  assert.notEqual(moved.envId, original.envId);
+  assert.notEqual(moved.replayEnvId, original.replayEnvId);
+  assert.throws(() => assertPlanCompatible(plan, moved), /迁移/);
+});
+
+test("纯绘制资源不改变地图兼容性，未知文件保守处理", async () => {
+  const { isMapArt } = await import("../src/map-revision.ts");
+  for (const f of ["tactical.png", "trees.bin"]) assert.ok(isMapArt("maps/x/" + f));
+  for (const f of ["map.json", "height.png", "landcover.png", "buildings.bin", "roads.bin", "navigation.bin", "new.bin"]) {
+    assert.equal(isMapArt("maps/x/" + f), false);
+  }
 });

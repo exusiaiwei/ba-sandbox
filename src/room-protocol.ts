@@ -1,6 +1,7 @@
 // 协商成功后再创建独立的 Y.Doc 和 IndexedDB。重连只能使用同一份绑定。
 export interface ReplayScope {
   replayId: string;
+  /** 线上的 replay.envId 使用 Environment.replayEnvId，独立于房间的规划 envId。 */
   envId: string;
   fileId: string;
   mapSlug: string;

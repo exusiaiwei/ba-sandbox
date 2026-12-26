@@ -576,7 +576,7 @@ export class ReplayPlayer {
     try {
       signal.throwIfAborted();
       const invite = joining?.invite ?? (fileId ? {
-        replayId: crypto.randomUUID(), fileId, fileName, envId: env.envId,
+        replayId: crypto.randomUUID(), fileId, fileName, envId: env.replayEnvId,
         mapSlug: matched.slug, mapRevision: env.mapRevisions[matched.slug],
         ...(env.source === "local" ? { unitsRevision: env.unitsRevision } : {}),
       } : undefined);
@@ -604,7 +604,7 @@ export class ReplayPlayer {
   private rebind(next: Environment) {
     const previous = this.binding;
     if (this.pending || !this.isPrivate || !previous) throw new Error("正在切换录像，请稍后重试");
-    if (next.envId === previous.environment.envId) return;
+    if (next.replayEnvId === previous.environment.replayEnvId) return;
     const binding = rebindReplayUnits(previous, next);
     try {
       this.applyBinding(binding);

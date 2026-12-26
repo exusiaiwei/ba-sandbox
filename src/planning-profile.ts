@@ -53,10 +53,10 @@ export async function bindPlanningProfile(
   // 不可摆放的脚本实体可能缺少可用观瞄/机动属性，保留排除数量，不为其编造属性。
   const units = pkg.units.filter((u: unknown) => (u as { hidden?: boolean })?.hidden !== true);
   const catalog = createUnitCatalog(validateUnitData({ ...pkg, units }, allowed));
-  const signature = [name, version, unitsRevision, rulesId, rulesRevision,
+  const signature = [name, version, gameVersion, unitsRevision, rulesId,
     Object.entries(rules).sort()];
   const id = "planning-" + await digest(new TextEncoder().encode(JSON.stringify(signature)).buffer);
-  const environment: PlanningEnvironment = Object.freeze({ id, catalog, rules });
+  const environment: PlanningEnvironment = Object.freeze({ id, catalog, rules, rulesRevision });
   return Object.freeze({
     environment, excluded: pkg.units.length - units.length, unitsRevision, rulesRevision,
     capabilities: Object.freeze({ planning: true, replay: false, combat: false }),

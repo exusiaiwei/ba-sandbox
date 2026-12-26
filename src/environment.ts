@@ -16,6 +16,7 @@ export type SiteManifest = typeof SITE_PROFILE & {
   readonly mapIndexRevision: string;
   readonly mapRevisions: Readonly<Record<string, string>>;
   readonly mapSetRevision: string;
+  readonly mapArtRevision: string;
   readonly modelsRevision: string;
   readonly iconsRevision: string;
   readonly rulesRevision: string;
@@ -27,7 +28,12 @@ declare const __SITE_ENVIRONMENT__: SiteManifest;
 
 export interface Environment extends Omit<SiteManifest, "channel" | "gameVersion"> {
   readonly gameVersion: string;
+  /** 方案与规划房间的兼容身份。修正算法实现时保留同一套部署。 */
   readonly envId: string;
+  /** 共享复盘需同时锁定规则实现和解码器。 */
+  readonly replayEnvId: string;
+  /** 随构建发布的显示资源，单独用于追溯和刷新。 */
+  readonly displayRevision: string;
   readonly source: "site" | "local";
   readonly channel: "release" | "local";
   readonly catalog: UnitCatalog;
@@ -63,15 +69,26 @@ async function siteFile(path: string, expected: string, signal?: AbortSignal) {
   return decode(data, path);
 }
 
-async function assemble(binding: Omit<Environment, "envId">, signal?: AbortSignal): Promise<Environment> {
-  const e = binding;
-  const identity = [
-    e.schema, e.channel, e.gameVersion, e.unitsRevision, e.mapSetRevision, e.modelsRevision, e.iconsRevision,
-    e.rulesId, e.rulesRevision, Object.entries(e.rules).sort(), e.decoderId, e.decoderRevision,
-  ];
-  const envId = "ba-" + await revision(new TextEncoder().encode(JSON.stringify(identity)).buffer);
+type Binding = Omit<Environment, "envId" | "replayEnvId" | "displayRevision">;
+
+/** 站点构建、房间部署检查和运行时共用的身份算法。 */
+export async function environmentIds(e: Omit<Binding, "maps" | "source" | "catalog" | "capabilities">) {
+  const hash = (fields: unknown[]) => revision(new TextEncoder().encode(JSON.stringify(fields)).buffer);
+  // 规则语义或参数变化必须换环境。实现修正只使旧的计算结果失效。
+  const plan = [e.schema, e.channel, e.gameVersion, e.unitsRevision, e.mapSetRevision,
+    e.rulesId, Object.entries(e.rules).sort()];
+  const [planning, replay, displayRevision] = await Promise.all([
+    hash(["plan", ...plan]),
+    hash(["replay", ...plan, e.rulesRevision, e.decoderId, e.decoderRevision]),
+    hash([e.iconsRevision, e.modelsRevision, e.mapArtRevision]),
+  ]);
+  return { envId: "ba-" + planning, replayEnvId: "ba-" + replay, displayRevision };
+}
+
+async function assemble(binding: Binding, signal?: AbortSignal): Promise<Environment> {
+  const ids = await environmentIds(binding);
   signal?.throwIfAborted();
-  return Object.freeze({ ...binding, envId });
+  return Object.freeze({ ...binding, ...ids });
 }
 
 export async function loadSiteEnvironment(signal?: AbortSignal): Promise<Environment> {
@@ -86,7 +103,7 @@ export async function loadSiteEnvironment(signal?: AbortSignal): Promise<Environ
   if (!m.rules || Object.keys(DEFAULT_VISION_RULES).some(key => !Object.hasOwn(m.rules, key))) {
     throw new Error("站点环境缺少视野参数");
   }
-  if (![m.unitsRevision, m.mapIndexRevision, m.mapSetRevision, m.modelsRevision, m.iconsRevision,
+  if (![m.unitsRevision, m.mapIndexRevision, m.mapSetRevision, m.mapArtRevision, m.modelsRevision, m.iconsRevision,
     m.rulesRevision, m.decoderRevision].every(v => revisionPattern.test(v))) throw new Error("站点环境缺少有效的资源修订");
   const rules = createVisionRules(m.rules);
   const [table, index] = await Promise.all([

@@ -113,7 +113,7 @@ export type SnapQuery = { type: "snap"; unitId: number; point: [number, number] 
 export type SnapResult = { p: [number, number]; roof?: number };
 
 export interface PlanningSession extends Scenario {
-  observe(): ScenarioSnapshot & { readonly environmentId: string; readonly mapRevision: string };
+  observe(): ScenarioSnapshot & { readonly environmentId: string; readonly mapRevision: string; readonly rulesRevision?: string };
   execute(command: PlanningCommand): boolean;
   query(request: { type: "unit"; id: string }): UnitDef;
   query(request: ObserverQuery): PlanningObserver;

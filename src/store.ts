@@ -179,7 +179,7 @@ export class Store {
     const link = this.plan.connection;
     if (!link?.provider.synced) throw new Error("等待规划房间连接");
     if (create && (link.binding.permission !== "write" || this.readOnly)) throw new Error("当前房间只读");
-    if (invite.envId !== env.envId || invite.mapRevision !== env.mapRevisions[invite.mapSlug] ||
+    if (!env.replayEnvId || invite.envId !== env.replayEnvId || invite.mapRevision !== env.mapRevisions[invite.mapSlug] ||
         (invite.unitsRevision && invite.unitsRevision !== env.unitsRevision)) {
       throw new Error("缺少该复盘的单位、地图或规则版本，已保留当前场景");
     }

@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isMapArt } from "../src/map-revision.ts";
 import { validateUnitData } from "../src/catalog-validation.ts";
 import { serializePlan } from "../src/plan-document.ts";
 
@@ -25,7 +26,7 @@ export function historySample() {
   const files = git("ls-tree", "-r", "-z", "--name-only", commit + ":public", "--", "maps/" + slug + "/")
     .toString().split("\0").filter(Boolean).sort();
   if (!files.includes("maps/" + slug + "/map.json")) throw new Error("缺少原始地图");
-  const mapRevisions = { [slug]: revision(JSON.stringify(files.map(file => [file, revision(blob(file))]))) };
+  const mapRevisions = { [slug]: revision(JSON.stringify(files.filter(file => !isMapArt(file)).map(file => [file, revision(blob(file))]))) };
   const unitsRevision = revision(bytes);
   const manifest = {
     commit, path: "public/units.json", unitsRevision, count: table.units.length,

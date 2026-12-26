@@ -18,7 +18,7 @@ const recording = {
     elev: Float32Array.of(0), garrison: [], team: 0 }],
 };
 function env(source, units) {
-  return { envId: source, source, maps: [map, { ...map, slug: "coast", name: "Coast" }], mapRevisions: { delta: "D", coast: "C" },
+  return { envId: source, replayEnvId: source + "-replay", source, maps: [map, { ...map, slug: "coast", name: "Coast" }], mapRevisions: { delta: "D", coast: "C" },
     capabilities: { replay: true, planning: true }, rules: DEFAULT_VISION_RULES, rulesRevision: "R",
     decoderId: "ba-replay/1", decoderRevision: "D", catalog: createUnitCatalog({ units, specs: [] }) };
 }
@@ -65,7 +65,10 @@ test("错误地图、错配修订、共享换表均被拒绝，缺失单位不�
 });
 
 test("指定表共享需要完全匹配协商环境与地图，加入后不能单独换表", () => {
-  const grant = { replayId: "session", envId: local.envId, mapSlug: map.slug, mapRevision: "D", fileId: "recording" };
+  const grant = { replayId: "session", envId: local.replayEnvId, mapSlug: map.slug, mapRevision: "D", fileId: "recording" };
+  for (const envId of [local.envId, "another-calculation"]) {
+    assert.throws(() => bindReplayScene(recording, local, map, false, { ...grant, envId }), /不匹配/);
+  }
   const shared = bindReplayScene(recording, local, map, false, grant);
   assert.equal(trackUnitDef(shared.parsed.units[0]).name, "B");
   assert.equal(shared.raw, null);
