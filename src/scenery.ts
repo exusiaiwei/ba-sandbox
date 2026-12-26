@@ -3,12 +3,11 @@
 import * as THREE from "three";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import type { HeightField, RubbleFootprint } from "./heightfield";
-import { assetUrl } from "./assets";
 import { detailedCrown } from "./canopy";
 import { grassTexture } from "./grass";
 import { facadeStyle, wallBase, FACADE_VERTEX, FACADE_FRAG } from "./facade";
 import type { Layers } from "./view";
-import type { MapInfo } from "./maps";
+import { mapAsset, type MapInfo, type MapSource } from "./maps";
 
 export type BuildingShape = "box" | "cyl" | "sphere";
 
@@ -204,10 +203,10 @@ interface ShapeBucket {
 }
 
 /** 只读取地图资源。调用者可在所有地图数据就绪后一次切换，也可以留存待回放结束时复用。 */
-export async function loadScenery(info: MapInfo, signal?: AbortSignal) {
+export async function loadScenery(info: MapInfo, signal?: AbortSignal, source?: MapSource) {
   signal?.throwIfAborted();
   const read = async (file: string, bytes: number) => {
-    const r = await fetch(assetUrl(`maps/${info.slug}/${file}`), { signal });
+    const r = await fetch(mapAsset(info.slug, file, source), { signal });
     if (!r.ok) throw new Error(`${file} 加载失败（HTTP ${r.status}）`);
     const buf = await r.arrayBuffer();
     if (buf.byteLength !== bytes) throw new Error(`${file} 与地图清单不匹配`);
@@ -268,12 +267,12 @@ export class Scenery {
     this.destroyedFootprints = [];
   }
 
-  async load(info: MapInfo, hf: HeightField, exag: number, signal?: AbortSignal) {
+  async load(info: MapInfo, hf: HeightField, exag: number, signal?: AbortSignal, source?: MapSource) {
     signal?.throwIfAborted();
     this.pending?.abort();
     const request = this.pending = new AbortController();
     try {
-      const data = await loadScenery(info, signal ? AbortSignal.any([signal, request.signal]) : request.signal);
+      const data = await loadScenery(info, signal ? AbortSignal.any([signal, request.signal]) : request.signal, source);
       if (request.signal.aborted) return;
       signal?.throwIfAborted();
       this.pending = undefined;
