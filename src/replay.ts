@@ -1,108 +1,55 @@
 // 《断箭》1.3+ .replay.zip 二进制流解析器、时间轴采样与战报统计。
 // 协议由 GameAssembly.dll / GalaxyCoreCommon + fight_*.replay.zip 实测验证。
-import type { HeightField, RubbleFootprint } from "./heightfield";
-import { detectionRange, targetVisibility } from "./detection";
-import { helicopterEye } from "./helicopter";
-import type { Cap, MapEntry } from "./maps";
-import type { Scenery } from "./scenery";
-import { CAT_ORDER, optionIdsToMods, replaySmokeAmmo, resolveUnit, SPEC_SHORT, unitDef, type UnitDef } from "./units";
-import { ZipReader } from "./zip";
+import type { HeightField, RubbleFootprint } from "./heightfield.ts";
+import { detectionRange, targetVisibility } from "./detection.ts";
+import { helicopterEye } from "./helicopter.ts";
+import type { Cap, MapEntry } from "./maps.ts";
+import type { Scenery } from "./scenery.ts";
+import {
+  CAT_ORDER, optionIdsToMods, replaySmokeAmmo, resolveUnit, SPEC_SHORT, unitDef,
+  type Spec, type UnitCatalog, type UnitDef,
+} from "./units.ts";
+import type { ZipReader } from "./zip.ts";
+import {
+  decodeReplayRaw,
+  type RawReplay, type RawMissile, type RawPlayer, type RawSupply,
+  type ReplayHeader, type ReplayPlayerEcon, type ReplayScore, type ReplayUnitData,
+} from "./replay-raw.ts";
+import type { IfvSupplyTier, DepletionTier } from "./unit-status.ts";
 
-export interface ReplayHeader {
-  clientVersion?: string;
-  fightId: number;
-  mapSceneName: string;
-  mapName: string;
-  mapId: number;
-  durationMs: number;
-  savedUtc: string;
-  lobbyType: string;
-  winnerTeam: number;
-  eloLow: number;
-  eloHigh: number;
-}
+export {
+  decodeReplayRaw, peekReplayZip, type RawReplay,
+  type GarrisonEvent, type ReplayHeader, type ReplayPlayerEcon, type ReplayScore,
+} from "./replay-raw.ts";
+export { packCrit, unpackCrit, type CritLevel, type CritParts, type IfvSupplyTier, type DepletionTier } from "./unit-status.ts";
 
 /** 游戏内全部可玩专精 ID → 规范中文简写（统一复用 units.ts 的 SPEC_SHORT） */
 export const SPEC_ZH: Record<number, string> = SPEC_SHORT;
 
-export interface ReplayPlayer {
-  id: number;
-  name: string;
-  /** 0 = Alpha, 1 = Bravo */
-  team: 0 | 1;
-  country: string;
-  slotIdx: number;
-  elo: number;
+export interface ReplayPlayer extends Omit<RawPlayer, "specIds"> {
   specs: string[];
-  unitsSpawned: number;
   kills: number;
   losses: number;
   killPts: number;
   lossPts: number;
 }
 
-export interface GarrisonEvent {
-  t: number;
-  inBuilding: boolean;
-  inTransport: boolean;
-}
+const boundDefinitions = Symbol("replayUnitDefinitions");
 
-export interface ReplayUnitTrack {
-  netId: number;
-  unitId: number;
-  /** 回放原始武器/装备改装选项 ID 列表（来自 replay_model.json Details.UnitInfos.Options 或 0xd2 cdata） */
-  optionIds: number[];
+export interface ReplayUnitTrack extends ReplayUnitData {
+  /** 缺失单位也记录已绑定，禁止在另一版本的默认目录里重新查找。 */
+  readonly [boundDefinitions]?: { base?: UnitDef; resolved?: UnitDef };
   /** 已映射成沙盘 units.json 的改装覆盖表（modId -> optionId），供 resolveUnit 还原真实改型名/武器/观瞄/装甲 */
   mods?: Record<number, number>;
-  clientId: number;
-  team: 0 | 1;
-  cost: number;
-  maxHp: number;
-  spawnMs: number;
   despawnMs: number;
   /** 0 = 存活至终局, 1 = 离场且未记战损（含退还）, 2 = 阵亡 */
   deathReason: number;
-  killerNetId: number;
-  /** 紧凑关键帧（沙盘坐标：x 向东, y = H - z 向南, elev = 世界高度, yaw = 沙盘绕 Y 朝向） */
-  t: Uint32Array;
-  x: Float32Array;
+  /** 沙盘纵坐标，向南为正。 */
   y: Float32Array;
-  elev: Float32Array;
-  yaw: Float32Array;
-  garrison: GarrisonEvent[];
-  /** 实时生命值关键帧（来自 0xdd 属性块 key=1 float32） */
-  hpT?: Uint32Array;
-  hpV?: Float32Array;
-  /** 实时压力值关键帧（来自 0xdd 属性块 key=5 float32，满值 1000） */
-  stressT?: Uint32Array;
-  stressV?: Float32Array;
-  /** 四部件损伤关键帧（来自 0x02 0x18 JSON，按 2-bit 打包：火控 | 装填<<2 | 观瞄<<4 | 机动<<6） */
-  critT?: Uint32Array;
-  critV?: Uint8Array;
-  /** 步战车/装甲车随车步兵补给池容量与实时余量关键帧（来自 0xdd 属性块 key=8 float32） */
-  ifvSupplyMax?: number;
-  ifvSupplyT?: Uint32Array;
-  ifvSupplyV?: Float32Array;
-  /** 飞机/直升机热诱满载发数与实时余量关键帧（来自 0x02 0xaa ability=2） */
-  flareMax?: number;
-  flareT?: Uint32Array;
-  flareV?: Uint16Array;
-  /** 武器弹药槽总数与实时打空种数关键帧（来自开火 fn9 与 0xd1 code=181 补给回弹） */
-  ammoSlots?: number;
-  ammoT?: Uint32Array;
-  ammoV?: Uint8Array;
 }
 
-export interface ReplayMissileTrack {
-  netId: number;
-  clientId: number;
-  team: 0 | 1;
-  spawnMs: number;
-  despawnMs: number;
-  t: Uint32Array;
-  x: Float32Array;
+export interface ReplayMissileTrack extends Omit<RawMissile, "z"> {
   y: Float32Array;
-  elev: Float32Array;
 }
 
 export interface ReplayShot {
@@ -127,21 +74,8 @@ export interface ReplaySmoke {
   source: "unit" | "arty";
 }
 
-export interface ReplaySupply {
-  netId: number;
-  clientId: number;
-  team: 0 | 1;
-  spawnMs: number;
-  despawnMs: number;
-  /** 2 = 被摧毁, 其它 = 耗尽/收回或存至终局 */
-  despawnReason: number;
-  x: number;
+export interface ReplaySupply extends Omit<RawSupply, "z"> {
   y: number;
-  elev: number;
-  initialPoints: number;
-  /** 实时剩余补给点变化关键帧（来自 0xdd 同步包） */
-  ptT: Uint32Array;
-  ptV: Float32Array;
 }
 
 export interface SampledSupply {
@@ -169,12 +103,6 @@ export interface ReplayCapEvent {
   owner: -1 | 0 | 1;
 }
 
-export interface ReplayScore {
-  t: number;
-  alpha: number;
-  bravo: number;
-}
-
 export interface ReplayBuildingDestroy {
   t: number;
   bldHash: number;
@@ -182,21 +110,6 @@ export interface ReplayBuildingDestroy {
   x: number;
   y: number;
 }
-
-export interface ReplayPlayerEcon {
-  t: Uint32Array;
-  /** 可用部署点数 */
-  pts: Float32Array;
-  /** 每秒净收入 */
-  inc: Float32Array;
-}
-
-export type CritLevel = 0 | 1 | 2;
-export type CritParts = [CritLevel, CritLevel, CritLevel, CritLevel];
-/** 随车步兵补给档位：0 无随车补给 / 1 绿(充足) / 2 黄(快吃完 ≤30%) / 3 红(吃空) */
-export type IfvSupplyTier = 0 | 1 | 2 | 3;
-/** 热诱 / 弹药预警档位：0 充足(隐藏) / 1 黄(偏低或部分打光) / 2 红(打光) */
-export type DepletionTier = 0 | 1 | 2;
 
 export interface SampledUnitStatus {
   hp: number;
@@ -285,89 +198,19 @@ export interface ParsedReplay {
   };
 }
 
-const resolvedTrackCache = new WeakMap<ReplayUnitTrack, UnitDef>();
+/** 已绑定的轨迹直接持有目录快照。只有旧调用方手工构造的轨迹没有绑定信息。 */
+export function trackBaseDef(track: ReplayUnitTrack | undefined): UnitDef | undefined {
+  if (!track) return undefined;
+  const defs = track[boundDefinitions];
+  return defs ? defs.base : unitDef(track.unitId);
+}
 
-/** 解析回放单位的真实改装后属性（带 WeakMap 缓存，60fps 零额外分配） */
 export function trackUnitDef(track: ReplayUnitTrack | undefined): UnitDef | undefined {
   if (!track) return undefined;
-  const cached = resolvedTrackCache.get(track);
-  if (cached) return cached;
+  const defs = track[boundDefinitions];
+  if (defs) return defs.resolved;
   const base = unitDef(track.unitId);
-  if (!base) return undefined;
-  const res = resolveUnit(base, track.mods);
-  resolvedTrackCache.set(track, res);
-  return res;
-}
-
-// ---------- 二进制 & Protobuf 工具 ----------
-
-function readVarint(buf: Uint8Array, pos: number): [number, number] {
-  let val = 0;
-  let mult = 1;
-  while (pos < buf.length) {
-    const b = buf[pos++];
-    val += (b & 0x7f) * mult;
-    if ((b & 0x80) === 0) return [val, pos];
-    mult *= 128;
-    if (mult > 2 ** 53) {
-      // 跳过超高位 64-bit varint（如负 int64 建筑 ID）
-      while (pos < buf.length && (buf[pos++] & 0x80) !== 0) { /* skip */ }
-      return [val, pos];
-    }
-  }
-  return [val, pos];
-}
-
-function zigzag(v: number): number {
-  return (v >>> 1) ^ -(v & 1);
-}
-
-interface ProtoField {
-  fn: number;
-  wt: number;
-  v?: number;
-  f?: number;
-  b?: Uint8Array;
-}
-
-function parseProto(buf: Uint8Array, start = 0, end = buf.length): ProtoField[] {
-  const out: ProtoField[] = [];
-  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-  let pos = start;
-  while (pos < end) {
-    const [tag, p1] = readVarint(buf, pos);
-    pos = p1;
-    const fn = tag >>> 3;
-    const wt = tag & 7;
-    if (wt === 0) {
-      const [v, p2] = readVarint(buf, pos);
-      pos = p2;
-      out.push({ fn, wt, v });
-    } else if (wt === 2) {
-      const [ln, p2] = readVarint(buf, pos);
-      pos = p2;
-      if (pos + ln > end) break;
-      out.push({ fn, wt, b: buf.subarray(pos, pos + ln) });
-      pos += ln;
-    } else if (wt === 5) {
-      if (pos + 4 > end) break;
-      out.push({ fn, wt, f: dv.getFloat32(pos, true) });
-      pos += 4;
-    } else if (wt === 1) {
-      if (pos + 8 > end) break;
-      pos += 8;
-    } else {
-      break;
-    }
-  }
-  return out;
-}
-
-function quatYaw(qx: number, qy: number, qz: number, qw: number): number {
-  const siny = 2 * (qw * qy + qx * qz);
-  const cosy = 1 - 2 * (qy * qy + qz * qz);
-  // 游戏左手系绕 Y 的旋转镜像到沙盘坐标系方向相反
-  return -Math.atan2(siny, cosy);
+  return base && resolveUnit(base, track.mods);
 }
 
 /** 地图清单缺少 scene 时，按 Unity 场景名或地图别名匹配。 */
@@ -439,161 +282,6 @@ export function matchReplayMap(header: Pick<ReplayHeader, "mapSceneName" | "mapN
   return null;
 }
 
-interface RawMeta {
-  fightId?: number;
-  mapId?: number;
-  mapName?: string;
-  mapSceneName?: string;
-  matchDurationSeconds?: number;
-  savedUtc?: string;
-  lobbyType?: string;
-}
-
-interface RawPlayers {
-  players?: { id: number; name: string; teamSide: string; slotIdx: number; country: string }[];
-}
-
-interface RawModel {
-  ClientVersion?: string;
-  Id?: number;
-  MapId?: number;
-  Duration?: number;
-  WinnerTeam?: number;
-  EloLow?: number;
-  EloHigh?: number;
-  TeamMatchPoints?: string;
-  ClientAlphaIds?: number[];
-  ClientBravoIds?: number[];
-  ClientNames?: string[];
-  Summary?: {
-    Participants?: {
-      Id: number;
-      Specs?: string;
-      OldRating?: number;
-    }[];
-  };
-  Details?: {
-    UnitInfos?: { UnitId: number; Cost: number; Options?: number[] }[];
-    Units?: Record<string, { NetId: number; InfoIndex: number; ClientId: number }>;
-    UnitDeaths?: { Time: number; KillerNetId: number; VictimNetId: number }[];
-    FightStatistic?: { Data?: Record<string, { UnitData?: Record<string, { WasRefunded?: boolean }> }> };
-  };
-}
-
-function decodeBase64Bytes(s: string | undefined): Uint8Array {
-  if (!s) return new Uint8Array(0);
-  try {
-    const bin = atob(s);
-    const out = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-    return out;
-  } catch {
-    return new Uint8Array(0);
-  }
-}
-
-/** 第一阶段：快速读出回放头信息（用于自动切换对应地图后再解全流） */
-export async function peekReplayZip(buf: ArrayBuffer): Promise<{ zip: ZipReader; header: ReplayHeader }> {
-  const zip = new ZipReader(new Uint8Array(buf));
-  const meta = zip.has("metadata.json") ? await zip.readJSON<RawMeta>("metadata.json") : {};
-  const model = zip.has("replay_model.json") ? await zip.readJSON<RawModel>("replay_model.json") : {};
-  const header: ReplayHeader = {
-    clientVersion: model.ClientVersion,
-    fightId: meta.fightId ?? model.Id ?? 0,
-    mapSceneName: meta.mapSceneName ?? meta.mapName ?? "",
-    mapName: meta.mapName ?? meta.mapSceneName ?? "",
-    mapId: meta.mapId ?? model.MapId ?? 0,
-    durationMs: Math.round(((meta.matchDurationSeconds ?? model.Duration ?? 0) as number) * 1000),
-    savedUtc: meta.savedUtc ?? "",
-    lobbyType: meta.lobbyType ?? "",
-    winnerTeam: model.WinnerTeam ?? -1,
-    eloLow: Math.round(model.EloLow ?? 0),
-    eloHigh: Math.round(model.EloHigh ?? 0),
-  };
-  return { zip, header };
-}
-
-interface MutableUnit {
-  netId: number;
-  unitId: number;
-  optionIds: number[];
-  clientId: number;
-  team: 0 | 1;
-  cost: number;
-  maxHp: number;
-  spawnMs: number;
-  /** 0xd4 实体回收包到达时间（游戏服务端在阵亡/RTB 后固定延迟 30 s 才发送 0xd4） */
-  d4Ms: number;
-  /** 单位最后一次产生实际位移（> 0.8 m）的时刻，用于精确裁掉击落残骸/RTB 卡边停滞 */
-  lastMoveT: number;
-  deathReason: number;
-  killerNetId: number;
-  deathTimeSec: number;
-  px: number;
-  py: number;
-  pz: number;
-  qx: number;
-  qy: number;
-  qz: number;
-  qw: number;
-  lastT: number;
-  lastX: number;
-  lastY: number;
-  lastElev: number;
-  lastYaw: number;
-  ts: number[];
-  xs: number[];
-  ys: number[];
-  es: number[];
-  yaws: number[];
-  garrison: GarrisonEvent[];
-  hpT: number[];
-  hpV: number[];
-  stressT: number[];
-  stressV: number[];
-  critT: number[];
-  critV: number[];
-  ifvSupplyMax: number;
-  ifvSupplyT: number[];
-  ifvSupplyV: number[];
-  flareMax: number;
-  flareT: number[];
-  flareV: number[];
-  ammoRem: Map<number, number>;
-  ammoT: number[];
-  ammoV: number[];
-}
-
-interface MutableMissile {
-  netId: number;
-  clientId: number;
-  team: 0 | 1;
-  spawnMs: number;
-  despawnMs: number;
-  px: number;
-  py: number;
-  pz: number;
-  ts: number[];
-  xs: number[];
-  ys: number[];
-  es: number[];
-}
-
-interface MutableSupply {
-  netId: number;
-  clientId: number;
-  team: 0 | 1;
-  spawnMs: number;
-  despawnMs: number;
-  despawnReason: number;
-  x: number;
-  y: number;
-  elev: number;
-  initialPoints: number;
-  ptT: number[];
-  ptV: number[];
-}
-
 function pointInPoly(x: number, y: number, poly: [number, number][]): boolean {
   let inside = false;
   for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
@@ -604,880 +292,171 @@ function pointInPoly(x: number, y: number, poly: [number, number][]): boolean {
   return inside;
 }
 
-/** 第二阶段：完整解码 stream/session.bin，按当前地图高度 mapH 将 Unity (x, z) 转换为沙盘 (x, mapH - z) */
+// 只声明绑定实际使用的目录能力。旧入口用默认单位库适配，显式绑定不依赖其加载顺序。
+type ReplayCatalog = Pick<UnitCatalog, "unitDef" | "resolve" | "replaySmokeAmmo"> & {
+  readonly specs: readonly Pick<Spec, "id" | "shortZh">[];
+};
+
+const legacyCatalog: ReplayCatalog = {
+  specs: Object.entries(SPEC_ZH).map(([id, shortZh]) => ({ id: Number(id), shortZh })),
+  unitDef,
+  resolve(id, mods) {
+    const base = unitDef(id);
+    return base && resolveUnit(base, mods);
+  },
+  replaySmokeAmmo,
+};
+
+/** 兼容旧入口，保留对传入 header 时长的修正。 */
 export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, mapH: number, caps: Cap[] = []): Promise<ParsedReplay> {
-  const artillerySmoke = replaySmokeAmmo(header.clientVersion);
-  const playersJson = zip.has("players.json") ? await zip.readJSON<RawPlayers>("players.json") : {};
-  const model = zip.has("replay_model.json") ? await zip.readJSON<RawModel>("replay_model.json") : {};
-  const sb = await zip.readBytes("stream/session.bin");
+  const raw = await decodeReplayRaw(zip, header);
+  header.durationMs = raw.header.durationMs;
+  const parsed = bindReplay(raw, legacyCatalog, mapH, caps);
+  parsed.header = header;
+  return parsed;
+}
 
-  const players = new Map<number, ReplayPlayer>();
-  for (const p of playersJson.players ?? []) {
-    const team: 0 | 1 = p.teamSide === "Bravo" ? 1 : 0;
-    players.set(p.id, {
-      id: p.id,
-      name: p.name,
-      team,
-      country: p.country,
-      slotIdx: p.slotIdx,
-      elo: 0,
-      specs: [],
-      unitsSpawned: 0,
-      kills: 0,
-      losses: 0,
-      killPts: 0,
-      lossPts: 0,
-    });
-  }
-  // 兜底：若 players.json 缺失则从 replay_model.json 补齐
-  if (players.size === 0) {
-    const alphas = model.ClientAlphaIds ?? [];
-    const bravos = model.ClientBravoIds ?? [];
-    const names = model.ClientNames ?? [];
-    alphas.forEach((id, i) =>
-      players.set(id, { id, name: names[i] ?? `Alpha ${i + 1}`, team: 0, country: "", slotIdx: i, elo: 0, specs: [], unitsSpawned: 0, kills: 0, losses: 0, killPts: 0, lossPts: 0 }));
-    bravos.forEach((id, i) =>
-      players.set(id, { id, name: names[alphas.length + i] ?? `Bravo ${i + 1}`, team: 1, country: "", slotIdx: i, elo: 0, specs: [], unitsSpawned: 0, kills: 0, losses: 0, killPts: 0, lossPts: 0 }));
-  }
-  // 从 Summary.Participants 补全精确 Elo 与卡组双专精
-  for (const part of model.Summary?.Participants ?? []) {
-    const pl = players.get(part.Id);
-    if (!pl) continue;
-    if (part.OldRating) pl.elo = Math.round(part.OldRating);
-    const spBytes = decodeBase64Bytes(part.Specs);
-    const spNames: string[] = [];
-    for (const id of spBytes) {
-      const zh = SPEC_ZH[id];
-      if (zh && !spNames.includes(zh)) spNames.push(zh);
-    }
-    pl.specs = spNames;
-  }
-  const unitInfos = model.Details?.UnitInfos ?? [];
-  const detailUnits = model.Details?.Units ?? {};
-  const deathByVictim = new Map<number, { killerNetId: number; timeSec: number }>();
-  for (const d of model.Details?.UnitDeaths ?? []) {
-    deathByVictim.set(d.VictimNetId, { killerNetId: d.KillerNetId, timeSec: d.Time });
-  }
+function projectY(z: Float32Array, mapH: number): Float32Array {
+  const y = new Float32Array(z.length);
+  for (let i = 0; i < z.length; i++) y[i] = mapH - z[i];
+  return y;
+}
 
-  const teamOf = (clientId: number): 0 | 1 => players.get(clientId)?.team ?? 0;
-
-  const unitsMap = new Map<number, MutableUnit>();
-  const missilesMap = new Map<number, MutableMissile>();
-  const suppliesMap = new Map<number, MutableSupply>();
-  const lastSmokeByUnit = new Map<number, { t: number; x: number; y: number; count: number }>();
+function bindShots(raw: RawReplay, catalog: ReplayCatalog, mapH: number, units: Map<number, ReplayUnitTrack>) {
   const shots: ReplayShot[] = [];
+  for (const { t, shooterNetId, targetNetId, gx, gz, weaponSlot } of raw.shots) {
+    const gy = gz === undefined ? 0 : mapH - gz;
+    if (targetNetId > 0 || (gx !== 0 && gy !== 0)) shots.push({ t, shooterNetId, targetNetId, gx, gy, weaponSlot });
+  }
+
+  const artillerySmoke = catalog.replaySmokeAmmo(raw.header.clientVersion);
   const smokes: ReplaySmoke[] = [];
-  const kills: ReplayKill[] = [];
-  const vpScores: ReplayScore[] = [{ t: 0, alpha: 0, bravo: 0 }];
-  const phaseScores: ReplayScore[] = [];
-  const rawCaps: { t: number; zoneId: number; owner: -1 | 0 | 1; clientId: number }[] = [];
-  const rawBldDestroys: { t: number; bldHash: number; killerNetId: number }[] = [];
-  const seenBldHashes = new Set<number>();
-  const econMut = new Map<number, { t: number[]; pts: number[]; inc: number[] }>();
-
-  const td = new TextDecoder();
-  let pos = 0;
-  const n = sb.length;
-  let records = 0;
-  let transformFrames = 0;
   let artySmokes = 0;
-  let maxT = header.durationMs;
-
-  const pushUnitKf = (u: MutableUnit, tMs: number, force = false) => {
-    const sx = u.px;
-    const sy = mapH - u.pz;
-    const elev = u.py;
-    const yaw = quatYaw(u.qx, u.qy, u.qz, u.qw);
-    if (!force && u.ts.length > 0) {
-      const dt = tMs - u.lastT;
-      const dist = Math.hypot(sx - u.lastX, sy - u.lastY);
-      const de = Math.abs(elev - u.lastElev);
-      // 服务端对车辆/步兵/直升机按 1 Hz（~1000 ms）发真实位移，中间穿插大量坐标未变的快照/转向心跳（d = 0）；
-      // 必须忽略无位移包，否则会在 1 Hz 间隔内插入假静止关键帧，导致单位反复「急停→瞬移」卡顿。
-      if (dist < 0.15 && de < 0.15) return;
-      if (dt < 35) return;
-      u.lastMoveT = tMs;
-      // 仅在真正静止停顿（> 1.6 s 无位移）后重新起步时，在起步前 ~1 秒补保位帧避免提前漂移；
-      // 若单步瞬移 > 120 m（如步兵乘载具下车），紧贴落点前 1 ms 切入，避免跨图拉丝。
-      if (dt > 1600) {
-        const holdT = dist > 120 ? Math.max(u.lastT + 1, tMs - 1) : Math.max(u.lastT + 1, tMs - 1000);
-        if (holdT > u.lastT && holdT < tMs) {
-          u.ts.push(holdT);
-          u.xs.push(u.lastX);
-          u.ys.push(u.lastY);
-          u.es.push(u.lastElev);
-          u.yaws.push(u.lastYaw);
-        }
-      }
-    } else if (u.ts.length === 0) {
-      u.lastMoveT = tMs;
+  for (const event of raw.smokeEvents) {
+    if (event.source === "unit") {
+      const def = trackUnitDef(units.get(event.unitNetId));
+      smokes.push({
+        source: "unit", t: event.t, endT: event.t + 30000,
+        unitNetId: event.unitNetId, team: event.team,
+        x: event.x, y: mapH - event.z, r: def?.type === "Infantry" ? 30 : 35,
+      });
+      continue;
     }
-    u.lastT = tMs;
-    u.lastX = sx;
-    u.lastY = sy;
-    u.lastElev = elev;
-    u.lastYaw = yaw;
-    u.ts.push(tMs);
-    u.xs.push(sx);
-    u.ys.push(sy);
-    u.es.push(elev);
-    u.yaws.push(yaw);
-  };
+    // 炮击烟幕弹按发射时的位置、仰角与目录中的弹速推算落地时刻。
+    const { shot, pitchDeg } = event;
+    const smSpec = artillerySmoke[shot.weaponSlot];
+    if (!smSpec || shot.gz === undefined || shot.gz === mapH) continue;
+    const dist = Math.hypot(shot.gx - event.x, shot.gz - event.z);
+    const elevDeg = Math.max(15, Math.min(78, pitchDeg > 180 ? 360 - pitchDeg : Math.abs(pitchDeg) || 45));
+    const vHoriz = Math.max(45, smSpec.speed * Math.cos((elevDeg * Math.PI) / 180));
+    const flightMs = Math.round(Math.max(1500, Math.min(24000, (dist / vHoriz) * 1000)));
+    const t = shot.t + flightMs;
+    smokes.push({
+      source: "arty", t, endT: t + smSpec.durMs,
+      unitNetId: shot.shooterNetId, team: event.team,
+      x: shot.gx, y: mapH - shot.gz, r: smSpec.r,
+    });
+    artySmokes++;
+  }
+  smokes.sort((a, b) => a.t - b.t);
+  return { shots, smokes, artySmokes };
+}
 
-  const recordAmmo = (u: MutableUnit | undefined, tMs: number, ammoId: number, rem: number) => {
-    if (!u || !ammoId) return;
-    const clamped = Math.max(0, rem);
-    if (u.ammoRem.get(ammoId) === clamped) return;
-    u.ammoRem.set(ammoId, clamped);
-    let empty = 0;
-    for (const v of u.ammoRem.values()) if (v === 0) empty++;
-    const capped = Math.min(255, empty);
-    const prev = u.ammoV.length ? u.ammoV[u.ammoV.length - 1] : 0;
-    if (capped !== prev) {
-      u.ammoT.push(tMs);
-      u.ammoV.push(capped);
+/** 用所选目录和地图绑定同一份解码数据。只共享只读关键帧，投影、玩家统计和单位查询各自独立。 */
+export function bindReplay(raw: RawReplay, catalog: ReplayCatalog, mapH: number, caps: readonly Cap[] = []): ParsedReplay {
+  const { matchStartSec, records, transformFrames, caps: rawCaps, buildingDestroys: rawBldDestroys } = raw;
+  const finalDuration = raw.header.durationMs;
+  const specNames = new Map(catalog.specs.map(s => [s.id, s.shortZh]));
+  const players = new Map<number, ReplayPlayer>();
+  for (const [id, { specIds, ...p }] of raw.players) {
+    const specs: string[] = [];
+    for (const specId of specIds) {
+      const name = specNames.get(specId);
+      if (name && !specs.includes(name)) specs.push(name);
     }
-  };
-
-  const parseWeaponShotAmmo = (buf: Uint8Array, start: number, end: number, fallbackNet: number, tMs: number) => {
-    const pf = parseProto(buf, start, end);
-    let code = 0;
-    let shooter = fallbackNet;
-    let inner: Uint8Array | undefined;
-    for (const f of pf) {
-      if (f.fn === 1 && f.v !== undefined) code = f.v;
-      else if (f.fn === 3 && f.b) inner = f.b;
-      else if (f.fn === 4 && f.v !== undefined && f.v > 0) shooter = f.v;
-    }
-    if (code !== 101 || !inner) return;
-    const shotBuf = parseProto(inner).find((f) => f.fn === 1 && f.b)?.b;
-    if (!shotBuf) return;
-    let ammoId = 0;
-    let ammoRem = 0;
-    for (const f of parseProto(shotBuf)) {
-      if (f.fn === 3 && f.v !== undefined) ammoId = f.v;
-      else if (f.fn === 9 && f.v !== undefined) ammoRem = f.v;
-    }
-    if (ammoId > 0) recordAmmo(unitsMap.get(shooter), tMs, ammoId, ammoRem);
-  };
-
-  while (pos < n) {
-    const [, pTag] = readVarint(sb, pos);
-    const [recLen, pLen] = readVarint(sb, pTag);
-    pos = pLen;
-    const end = pos + recLen;
-    if (end > n) break;
-
-    let tMs = 0;
-    let pkt: Uint8Array | null = null;
-    while (pos < end) {
-      const [ft, p1] = readVarint(sb, pos);
-      pos = p1;
-      const fn = ft >>> 3;
-      const wt = ft & 7;
-      if (wt === 0) {
-        const [v, p2] = readVarint(sb, pos);
-        pos = p2;
-        if (fn === 2) tMs = v;
-      } else if (wt === 2) {
-        const [fl, p2] = readVarint(sb, pos);
-        pos = p2;
-        if (fn === 3) pkt = sb.subarray(pos, pos + fl);
-        pos += fl;
-      } else if (wt === 5) pos += 4;
-      else if (wt === 1) pos += 8;
-      else {
-        pos = end;
-        break;
-      }
-    }
-    records++;
-    if (tMs > maxT) maxT = tMs;
-    if (!pkt || pkt.length < 4) continue;
-
-    const op = pkt[0];
-    const pdv = new DataView(pkt.buffer, pkt.byteOffset, pkt.byteLength);
-
-    if (op === 0xd2 && pkt.length > 12) {
-      // netEntityInstantiate
-      const mask = pdv.getUint16(4, true);
-      let off = 6;
-      let prefab = "";
-      if (mask & 1) {
-        const [sl, o1] = readVarint(pkt, off);
-        prefab = td.decode(pkt.subarray(o1, o1 + sl));
-        off = o1 + sl;
-      }
-      if (prefab !== "Unit" && prefab !== "Missile" && prefab !== "Supply") continue;
-      if (mask & 2) {
-        // Missile / Supply 带前置 groupId/spawnType
-        const [, oGrp] = readVarint(pkt, off);
-        off = oGrp;
-      }
-      const [nidR, o2] = readVarint(pkt, off);
-      const [cidR, o3] = readVarint(pkt, o2);
-      const netId = zigzag(nidR);
-      const clientId = zigzag(cidR);
-      const [clen, o4] = readVarint(pkt, o3);
-      const cdata = pkt.subarray(o4, o4 + clen);
-      off = o4 + clen;
-
-      const px = off + 12 <= pkt.length ? pdv.getFloat32(off, true) : 0;
-      const py = off + 12 <= pkt.length ? pdv.getFloat32(off + 4, true) : 0;
-      const pz = off + 12 <= pkt.length ? pdv.getFloat32(off + 8, true) : 0;
-      const qx = off + 28 <= pkt.length ? pdv.getFloat32(off + 12, true) : 0;
-      const qy = off + 28 <= pkt.length ? pdv.getFloat32(off + 16, true) : 0;
-      const qz = off + 28 <= pkt.length ? pdv.getFloat32(off + 20, true) : 0;
-      const qw = off + 28 <= pkt.length ? pdv.getFloat32(off + 24, true) : 1;
-
-      if (prefab === "Unit") {
-        const cf = parseProto(cdata);
-        const det = detailUnits[String(netId)];
-        const info = det ? unitInfos[det.InfoIndex] : undefined;
-        let unitId = info?.UnitId ?? 0;
-        let cost = info?.Cost ?? 0;
-        let maxHp = 0;
-        let inTransport = false;
-        const cdataOpts: number[] = [];
-        for (const f of cf) {
-          if (f.fn === 1 && f.v !== undefined && !unitId) unitId = f.v;
-          else if (f.fn === 6 && f.f !== undefined) maxHp = f.f;
-          else if (f.fn === 7 && f.v !== undefined) cdataOpts.push(f.v);
-          else if (f.fn === 9 && f.b && f.b.length > 0) inTransport = true;
-          else if (f.fn === 30 && f.v !== undefined && !cost) cost = f.v;
-        }
-        const optionIds = info?.Options?.length ? [...info.Options] : cdataOpts;
-        const owner = det?.ClientId ?? clientId;
-        const team = teamOf(owner);
-        const death = deathByVictim.get(netId);
-        const u: MutableUnit = {
-          netId,
-          unitId,
-          optionIds,
-          clientId: owner,
-          team,
-          cost,
-          maxHp,
-          spawnMs: tMs,
-          d4Ms: -1,
-          lastMoveT: tMs,
-          deathReason: 0,
-          killerNetId: death?.killerNetId ?? 0,
-          deathTimeSec: death?.timeSec ?? 0,
-          px, py, pz, qx, qy, qz, qw,
-          lastT: -1, lastX: 0, lastY: 0, lastElev: 0, lastYaw: 0,
-          ts: [], xs: [], ys: [], es: [], yaws: [],
-          garrison: inTransport ? [{ t: tMs, inBuilding: false, inTransport: true }] : [],
-          hpT: [], hpV: [],
-          stressT: [], stressV: [],
-          critT: [], critV: [],
-          ifvSupplyMax: 0, ifvSupplyT: [], ifvSupplyV: [],
-          flareMax: 0, flareT: [], flareV: [],
-          ammoRem: new Map(), ammoT: [], ammoV: [],
-        };
-        pushUnitKf(u, tMs, true);
-        unitsMap.set(netId, u);
-        const pl = players.get(owner);
-        if (pl) pl.unitsSpawned++;
-      } else if (prefab === "Supply") {
-        const cf = parseProto(cdata);
-        let pts = 0;
-        let owner = clientId;
-        for (const f of cf) {
-          if (f.fn === 1 && f.f !== undefined) pts = f.f;
-          else if (f.fn === 9 && f.v !== undefined && f.v > 0) owner = f.v;
-        }
-        suppliesMap.set(netId, {
-          netId,
-          clientId: owner,
-          team: teamOf(owner),
-          spawnMs: tMs,
-          despawnMs: -1,
-          despawnReason: 0,
-          x: px,
-          y: mapH - pz,
-          elev: py,
-          initialPoints: pts,
-          ptT: [tMs],
-          ptV: [pts],
-        });
-      } else {
-        // 导弹生成 cdata 中内嵌 WeaponMessage（fn4=发射者 netId，fn3->fn1->fn3=弹药ID / fn9=剩余发数）
-        if (cdata.length > 0) parseWeaponShotAmmo(cdata, 0, cdata.length, 0, tMs);
-        const m: MutableMissile = {
-          netId,
-          clientId,
-          team: teamOf(clientId),
-          spawnMs: tMs,
-          despawnMs: -1,
-          px, py, pz,
-          ts: [tMs],
-          xs: [px],
-          ys: [mapH - pz],
-          es: [py],
-        };
-        missilesMap.set(netId, m);
-      }
-    } else if (op === 0xd1 && pkt.length >= 5 && pdv.getUint16(2, true) === pkt.length - 4) {
-      // 批处理实体事件：捕获 code=100 开火余弹 与 code=181 补给回弹
-      let off = 4;
-      const [cnt, o1] = readVarint(pkt, off);
-      off = o1;
-      for (let i = 0; i < cnt && off < pkt.length; i++) {
-        const [nidR, oN] = readVarint(pkt, off);
-        const netId = zigzag(nidR);
-        const [evCnt, oE] = readVarint(pkt, oN);
-        off = oE;
-        for (let e = 0; e < evCnt && off < pkt.length; e++) {
-          const code = pkt[off++];
-          if (code === 255) {
-            if (off + 2 > pkt.length) { off = pkt.length; break; }
-            off += 2;
-          }
-          const [sz, oS] = readVarint(pkt, off);
-          const evEnd = oS + sz;
-          if (evEnd > pkt.length) { off = pkt.length; break; }
-          if (code === 100) {
-            parseWeaponShotAmmo(pkt, oS, evEnd, netId, tMs);
-          } else if (code === 181) {
-            for (const f of parseProto(pkt, oS, evEnd)) {
-              if (f.fn !== 1 || !f.b) continue;
-              let uNet = 0;
-              const uFields = parseProto(f.b);
-              for (const uf of uFields) {
-                if (uf.fn === 1 && uf.v !== undefined) uNet = uf.v;
-              }
-              const u = unitsMap.get(uNet);
-              if (!u) continue;
-              for (const uf of uFields) {
-                if (uf.fn !== 2 || !uf.b) continue;
-                let aid = 0;
-                let rem = 0;
-                for (const af of parseProto(uf.b)) {
-                  if (af.fn === 1 && af.v !== undefined) aid = af.v;
-                  else if (af.fn === 2 && af.v !== undefined) rem = af.v;
-                }
-                if (aid > 0) recordAmmo(u, tMs, aid, rem);
-              }
-            }
-          }
-          off = evEnd;
-        }
-      }
-    } else if (op === 0xd6) {
-      // netEntityFrameTransform（100% 精确位掩码解析）
-      transformFrames++;
-      let off = 3;
-      const [, o1] = readVarint(pkt, off); // frameSeq
-      const [, o2] = readVarint(pkt, o1); // serverTimeMs
-      const [cnt, o3] = readVarint(pkt, o2);
-      off = o3;
-      for (let i = 0; i < cnt && off < pkt.length; i++) {
-        const [nidR, oN] = readVarint(pkt, off);
-        off = oN;
-        const netId = zigzag(nidR);
-        const bm = pkt[off++];
-        const u = unitsMap.get(netId);
-        const ms = u ? undefined : missilesMap.get(netId);
-
-        if (bm === 0) {
-          const sub = pdv.getUint16(off, true);
-          off += 2;
-          if (sub === 2 && off + 40 <= pkt.length) {
-            if (u) {
-              u.px = pdv.getFloat32(off, true);
-              u.py = pdv.getFloat32(off + 4, true);
-              u.pz = pdv.getFloat32(off + 8, true);
-              u.qx = pdv.getFloat32(off + 12, true);
-              u.qy = pdv.getFloat32(off + 16, true);
-              u.qz = pdv.getFloat32(off + 20, true);
-              u.qw = pdv.getFloat32(off + 24, true);
-              pushUnitKf(u, tMs);
-            } else if (ms) {
-              ms.px = pdv.getFloat32(off, true);
-              ms.py = pdv.getFloat32(off + 4, true);
-              ms.pz = pdv.getFloat32(off + 8, true);
-              ms.ts.push(tMs); ms.xs.push(ms.px); ms.ys.push(mapH - ms.pz); ms.es.push(ms.py);
-            }
-            off += 40;
-          }
-          continue;
-        }
-        let posChanged = false;
-        if (bm & 1) { const v = pdv.getFloat32(off, true); off += 4; if (u) u.px = v; else if (ms) ms.px = v; posChanged = true; }
-        if (bm & 2) { const v = pdv.getFloat32(off, true); off += 4; if (u) u.py = v; else if (ms) ms.py = v; posChanged = true; }
-        if (bm & 4) { const v = pdv.getFloat32(off, true); off += 4; if (u) u.pz = v; else if (ms) ms.pz = v; posChanged = true; }
-        if (bm & 8) { const v = pdv.getFloat32(off, true); off += 4; if (u) u.qx = v; }
-        if (bm & 16) { const v = pdv.getFloat32(off, true); off += 4; if (u) u.qy = v; }
-        if (bm & 32) { const v = pdv.getFloat32(off, true); off += 4; if (u) u.qz = v; }
-        if (bm & 64) { const v = pdv.getFloat32(off, true); off += 4; if (u) u.qw = v; }
-        if (bm & 128) off += 12; // scale Vector3
-
-        if (u && posChanged) {
-          pushUnitKf(u, tMs);
-        } else if (ms && posChanged) {
-          ms.ts.push(tMs);
-          ms.xs.push(ms.px);
-          ms.ys.push(mapH - ms.pz);
-          ms.es.push(ms.py);
-        }
-      }
-    } else if (op === 0xd4) {
-      // netEntityDestroy
-      const pf = parseProto(pkt, 4);
-      let netId = 0;
-      let reason = 0;
-      for (const f of pf) {
-        if (f.fn === 1 && f.v !== undefined) netId = f.v;
-        else if (f.fn === 3 && f.v !== undefined) reason = f.v;
-      }
-      const u = unitsMap.get(netId);
-      if (u && u.d4Ms < 0) {
-        u.d4Ms = tMs;
-        // 不在此处立即计击杀或直接把残骸拉满 30 s；等流解析结束后按 UnitDeaths 与真实 30 s 清理延迟精确结算
-      } else {
-        const ms = missilesMap.get(netId);
-        if (ms && ms.despawnMs < 0) ms.despawnMs = tMs;
-        else {
-          const sp = suppliesMap.get(netId);
-          if (sp && sp.despawnMs < 0) {
-            sp.despawnMs = tMs;
-            sp.despawnReason = reason;
-          }
-        }
-      }
-    } else if (op === 0xdd && pkt.length > 8) {
-      // 实体属性同步包（0xa2 块：单位 HP=key1, 压力=key5；补给点=key3）
-      let off = 6;
-      const [cnt, o1] = readVarint(pkt, off);
-      off = o1;
-      for (let i = 0; i < cnt && off < pkt.length; i++) {
-        const [nidR, oN] = readVarint(pkt, off);
-        const [plen, oP] = readVarint(pkt, oN);
-        const pEnd = Math.min(pkt.length, oP + plen);
-        const netId = zigzag(nidR);
-        if (plen >= 3 && pkt[oP] === 0xa2) {
-          const sp = suppliesMap.get(netId);
-          const u = sp ? undefined : unitsMap.get(netId);
-          if (sp || u) {
-            let j = oP + 1;
-            while (j + 2 <= pEnd) {
-              const key = pkt[j];
-              const len = pkt[j + 1];
-              j += 2;
-              if (j + len > pEnd) break;
-              if (len === 4) {
-                const val = pdv.getFloat32(j, true);
-                if (sp && key === 3 && Number.isFinite(val) && val >= 0 && val <= 100000) {
-                  const lastT = sp.ptT[sp.ptT.length - 1];
-                  const lastV = sp.ptV[sp.ptV.length - 1];
-                  if (Math.abs(val - lastV) >= 25 || tMs - lastT >= 1000) {
-                    sp.ptT.push(tMs);
-                    sp.ptV.push(val);
-                  }
-                } else if (u && key === 1 && Number.isFinite(val) && val >= 0 && val <= 100000) {
-                  const prevV = u.hpV.length ? u.hpV[u.hpV.length - 1] : -1;
-                  if (prevV < 0 || Math.abs(val - prevV) >= 0.05 || (val === 0 && prevV !== 0)) {
-                    u.hpT.push(tMs);
-                    u.hpV.push(val);
-                  }
-                } else if (u && key === 5 && Number.isFinite(val) && val >= 0 && val <= 10000) {
-                  const prevLen = u.stressV.length;
-                  const prevV = prevLen ? u.stressV[prevLen - 1] : 0;
-                  const prevT = prevLen ? u.stressT[prevLen - 1] : -1;
-                  const prevTier = prevV >= 800 ? 2 : prevV >= 500 ? 1 : 0;
-                  const curTier = val >= 800 ? 2 : val >= 500 ? 1 : 0;
-                  if (
-                    prevTier !== curTier
-                    || (val === 0 && prevV > 0)
-                    || (val > 0 && prevLen === 0)
-                    || Math.abs(val - prevV) >= 15
-                    || (prevT >= 0 && tMs - prevT >= 1000 && Math.abs(val - prevV) >= 1)
-                  ) {
-                    u.stressT.push(tMs);
-                    u.stressV.push(val);
-                  }
-                } else if (u && key === 8 && Number.isFinite(val) && val >= -10 && val <= 100000) {
-                  // 步战车/装甲车随车步兵补给池（常见初值 250 / 400 / 800）
-                  const clamped = val <= 0.05 ? 0 : val;
-                  if (u.ifvSupplyMax <= 0 && clamped > 0) u.ifvSupplyMax = clamped;
-                  else if (clamped > u.ifvSupplyMax) u.ifvSupplyMax = clamped;
-                  const maxS = u.ifvSupplyMax;
-                  const prevLen = u.ifvSupplyV.length;
-                  const prevV = prevLen ? u.ifvSupplyV[prevLen - 1] : -1;
-                  const tierOf = (v: number) => (v <= 0.5 ? 3 : maxS > 0 && v <= maxS * 0.3 ? 2 : 1);
-                  if (prevLen === 0 || tierOf(clamped) !== tierOf(prevV) || Math.abs(clamped - prevV) >= 5) {
-                    u.ifvSupplyT.push(tMs);
-                    u.ifvSupplyV.push(clamped);
-                  }
-                }
-              }
-              j += len;
-            }
-          }
-        }
-        off = pEnd;
-      }
-    } else if (op === 0x02 && pkt.length > 6) {
-      // RouteNetEntity: WeaponShot / UnitAbility / LoadUnit / UnloadUnit / CriticalEffect
-      const ext = pkt[1];
-      let off = 4;
-      const [nidR, o1] = readVarint(pkt, off);
-      const netId = zigzag(nidR);
-      off = o1 + 1; // skip sub-byte 0x00
-      const [plen, o2] = readVarint(pkt, off);
-      const plEnd = Math.min(pkt.length, o2 + plen);
-
-      if (ext === 0x18 && pkt[o1] === 0 && o2 < pkt.length) {
-        // NetworkUnitService.SendUnitGetCriticalEffect：空串清零，非空为四部件损伤 JSON
-        const u = unitsMap.get(netId);
-        if (u) {
-          const [jsonLen, jStart] = readVarint(pkt, o2);
-          let bits = -1;
-          if (jsonLen === 0) {
-            bits = 0;
-          } else if (jStart + jsonLen <= pkt.length) {
-            try {
-              const obj = JSON.parse(td.decode(pkt.subarray(jStart, jStart + jsonLen))) as Record<string, unknown>;
-              bits = packCrit(obj.Targeting, obj.Loading, obj.Optics, obj.Mobility);
-            } catch {
-              bits = -1;
-            }
-          }
-          if (bits >= 0) {
-            const prev = u.critV.length ? u.critV[u.critV.length - 1] : 0;
-            if (bits !== prev) {
-              u.critT.push(tMs);
-              u.critV.push(bits);
-            }
-          }
-        }
-      } else if (ext === 0x64) {
-        // WeaponEvent -> WeaponShot (101)
-        const pf = parseProto(pkt, o2, plEnd);
-        let code = 0;
-        let inner: Uint8Array | undefined;
-        for (const f of pf) {
-          if (f.fn === 1 && f.v !== undefined) code = f.v;
-          else if (f.fn === 3 && f.b) inner = f.b;
-        }
-        if (code === 101 && inner) {
-          const i1 = parseProto(inner);
-          const shotBuf = i1.find((f) => f.fn === 1 && f.b)?.b;
-          if (shotBuf) {
-            const sp = parseProto(shotBuf);
-            let targetNetId = 0;
-            let weaponSlot = 0;
-            let ammoRem = 0;
-            let pitchDeg = 315;
-            let gx = 0;
-            let gy = 0;
-            let gBuf: Uint8Array | undefined;
-            for (const f of sp) {
-              if (f.fn === 1 && f.f !== undefined) pitchDeg = f.f;
-              else if (f.fn === 3 && f.v !== undefined) weaponSlot = f.v;
-              else if (f.fn === 5 && f.b && f.b.length > 0) gBuf = f.b;
-              else if (f.fn === 6 && f.v !== undefined) targetNetId = f.v;
-              else if (f.fn === 9 && f.v !== undefined) ammoRem = f.v;
-            }
-            if (weaponSlot > 0) recordAmmo(unitsMap.get(netId), tMs, weaponSlot, ammoRem);
-            if (gBuf) {
-              const gp = parseProto(gBuf);
-              let rawX = 0;
-              let rawZ = 0;
-              for (const gf of gp) {
-                if (gf.fn === 1 && gf.f !== undefined) rawX = gf.f;
-                else if (gf.fn === 3 && gf.f !== undefined) rawZ = gf.f;
-              }
-              gx = rawX;
-              gy = mapH - rawZ;
-            }
-            if (targetNetId > 0 || (gx !== 0 && gy !== 0)) {
-              shots.push({ t: tMs, shooterNetId: netId, targetNetId, gx, gy, weaponSlot });
-            }
-            // 识别迫击炮/榴弹炮/火箭炮烟幕弹（fn3 = Ammunition.Id），按射程与仰角估算落地时刻生成完整炮击烟幕墙
-            const smSpec = artillerySmoke[weaponSlot];
-            if (smSpec && gx !== 0 && gy !== 0) {
-              const u = unitsMap.get(netId);
-              if (u) {
-                const dist = Math.hypot(gx - u.px, gy - (mapH - u.pz));
-                const elevDeg = Math.max(15, Math.min(78, pitchDeg > 180 ? 360 - pitchDeg : Math.abs(pitchDeg) || 45));
-                const vHoriz = Math.max(45, smSpec.speed * Math.cos((elevDeg * Math.PI) / 180));
-                const flightMs = Math.round(Math.max(1500, Math.min(24000, (dist / vHoriz) * 1000)));
-                const landT = tMs + flightMs;
-                smokes.push({
-                  t: landT,
-                  endT: landT + smSpec.durMs,
-                  x: gx,
-                  y: gy,
-                  r: smSpec.r,
-                  unitNetId: netId,
-                  team: u.team,
-                  source: "arty",
-                });
-                artySmokes++;
-              }
-            }
-          }
-        }
-      } else if (ext === 0xaa) {
-        // UnitAbility -> Smoke (1)。注：单位在补给点补充烟幕弹时也会发 type=1，此时剩余数量 count 增加而非减少
-        const pf = parseProto(pkt, o2, plEnd);
-        const abBuf = pf.find((f) => f.fn === 1 && f.b)?.b;
-        if (abBuf) {
-          const ap = parseProto(abBuf);
-          const ability = ap.find((f) => f.fn === 1)?.v ?? 0;
-          if (ability === 1) {
-            const count = ap.find((f) => f.fn === 3)?.v ?? 0;
-            const u = unitsMap.get(netId);
-            if (u) {
-              const sx = u.px;
-              const sy = mapH - u.pz;
-              const prev = lastSmokeByUnit.get(netId);
-              if (prev && count > prev.count) {
-                // 烟幕弹药补给，不生成烟幕
-                prev.count = count;
-              } else if (!prev || tMs - prev.t >= 4000 || Math.hypot(sx - prev.x, sy - prev.y) >= 18) {
-                lastSmokeByUnit.set(netId, { t: tMs, x: sx, y: sy, count });
-                const def = unitDef(u.unitId);
-                smokes.push({
-                  t: tMs,
-                  endT: tMs + 30000, // 游戏 database.json: SmokeDuration = 30s
-                  x: sx,
-                  y: sy,
-                  r: def?.type === "Infantry" ? 30 : 35, // database.json: 步兵 30 m / 载具 35 m（引擎米）
-                  unitNetId: netId,
-                  team: u.team,
-                  source: "unit",
-                });
-              } else {
-                prev.count = count;
-              }
-            }
-          } else if (ability === 2) {
-            // 飞机/直升机热诱（Flares）：fn3 为剩余发数，缺省为 0（打光）；首次释放即为满载 - 1
-            const count = ap.find((f) => f.fn === 3)?.v ?? 0;
-            const u = unitsMap.get(netId);
-            if (u) {
-              if (u.flareMax <= 0) u.flareMax = count + 1;
-              else if (count > u.flareMax) u.flareMax = count;
-              const prev = u.flareV.length ? u.flareV[u.flareV.length - 1] : -1;
-              if (count !== prev) {
-                u.flareT.push(tMs);
-                u.flareV.push(Math.min(65535, count));
-              }
-            }
-          }
-        }
-      } else if (ext === 0x32 || ext === 0x33) {
-        // LoadUnit (0x32) / UnloadUnit (0x33)
-        const u = unitsMap.get(netId);
-        if (u) {
-          if (ext === 0x33) {
-            u.garrison.push({ t: tMs, inBuilding: false, inTransport: false });
-          } else {
-            const pf = parseProto(pkt, o2, plEnd);
-            const cBuf = pf.find((f) => f.fn === 1 && f.b)?.b;
-            const kind = cBuf ? (parseProto(cBuf).find((f) => f.fn === 2)?.v ?? 0) : 0;
-            u.garrison.push({ t: tMs, inBuilding: kind === 2, inTransport: kind !== 2 });
-          }
-        }
-      }
-    } else if (op === 0x00 && pkt.length >= 6) {
-      const ext = pkt[1];
-      if (ext === 0x54) {
-        // 建筑摧毁事件（fn1 = 场景建筑实例 ID, fn3 = 摧毁者 netId）
-        const pf = parseProto(pkt, 4);
-        const bldHash = pf.find((f) => f.fn === 1)?.v ?? 0;
-        const killerNetId = pf.find((f) => f.fn === 3)?.v ?? 0;
-        if (!seenBldHashes.has(bldHash)) {
-          seenBldHashes.add(bldHash);
-          rawBldDestroys.push({ t: tMs, bldHash, killerNetId });
-        }
-      } else if (ext === 0x78) {
-        // 每 5 秒下发全员经济同步（fn1 重复: {fn1: clientId, fn2: {fn5: 可用点数 float, fn6: 每秒收入 float}}）
-        const pf = parseProto(pkt, 4);
-        for (const f of pf) {
-          if (f.fn !== 1 || !f.b) continue;
-          const ip = parseProto(f.b);
-          const cid = ip.find((x) => x.fn === 1)?.v ?? 0;
-          const sBuf = ip.find((x) => x.fn === 2 && x.b)?.b;
-          if (!cid || !sBuf || sBuf.length === 0) continue;
-          const sp = parseProto(sBuf);
-          const pts = sp.find((x) => x.fn === 5)?.f;
-          const inc = sp.find((x) => x.fn === 6)?.f;
-          if (pts === undefined && inc === undefined) continue;
-          let rec = econMut.get(cid);
-          if (!rec) { rec = { t: [], pts: [], inc: [] }; econMut.set(cid, rec); }
-          const lastPts = rec.pts.length ? rec.pts[rec.pts.length - 1] : 0;
-          const lastInc = rec.inc.length ? rec.inc[rec.inc.length - 1] : 0;
-          rec.t.push(tMs);
-          rec.pts.push(pts ?? lastPts);
-          rec.inc.push(inc ?? lastInc);
-        }
-      } else if (ext === 0x51) {
-        const pf = parseProto(pkt, 4);
-        const code = pf.find((f) => f.fn === 1)?.v ?? 0;
-        if (code === 3) {
-          // 占领点归属变动（fn1: {fn1: zoneId, fn2: teamCode(1=Alpha, 4=Bravo)}, fn2: 1=占领 / 缺省=中立化, fn3: clientId）
-          const b2 = pf.find((f) => f.fn === 2 && f.b)?.b;
-          if (b2) {
-            const inner = parseProto(b2);
-            const zBuf = inner.find((f) => f.fn === 1 && f.b)?.b;
-            const captured = (inner.find((f) => f.fn === 2)?.v ?? 0) === 1;
-            const cid = inner.find((f) => f.fn === 3)?.v ?? 0;
-            if (zBuf) {
-              const zp = parseProto(zBuf);
-              const zoneId = zp.find((f) => f.fn === 1)?.v ?? 0;
-              const teamCode = zp.find((f) => f.fn === 2)?.v ?? 0;
-              if (zoneId > 0) {
-                const team: 0 | 1 = teamCode === 4 ? 1 : teamCode === 1 ? 0 : teamOf(cid);
-                rawCaps.push({ t: tMs, zoneId, owner: captured ? team : -1, clientId: cid });
-              }
-            }
-          }
-        } else if (code === 12) {
-          // 当前阶段占点领先读条（每阶段结束归零）
-          const b2 = pf.find((f) => f.fn === 2 && f.b)?.b;
-          if (b2 && b2.length >= 8) {
-            const sdv = new DataView(b2.buffer, b2.byteOffset, b2.byteLength);
-            const alpha = sdv.getInt32(0, true);
-            const bravo = sdv.getInt32(4, true);
-            const prev = phaseScores[phaseScores.length - 1];
-            if (!prev || prev.alpha !== alpha || prev.bravo !== bravo) {
-              phaseScores.push({ t: tMs, alpha, bravo });
-            }
-          }
-        } else if (code === 13) {
-          // 真正的阶段结算大比分（Victory Points，与 replay_model.TeamMatchPoints 一致）
-          const b2 = pf.find((f) => f.fn === 2 && f.b)?.b;
-          if (b2 && b2.length >= 8) {
-            const sdv = new DataView(b2.buffer, b2.byteOffset, b2.byteLength);
-            const alpha = sdv.getInt32(0, true);
-            const bravo = sdv.getInt32(4, true);
-            vpScores.push({ t: tMs, alpha, bravo });
-          }
-        }
-      }
-    }
+    players.set(id, { ...p, specs, kills: 0, losses: 0, killPts: 0, lossPts: 0 });
   }
 
-  const finalDuration = Math.max(header.durationMs, maxT);
-  header.durationMs = finalDuration;
-
-  // 推算对局起始 Unix 时间戳（实测服务端在阵亡/RTB 后固定延迟 30.0 s 发 0xd4），用来补全终局最后 30 s 内的阵亡时间
-  const startSamples: number[] = [];
-  for (const u of unitsMap.values()) {
-    if (u.killerNetId > 0 && u.deathTimeSec > 0 && u.d4Ms >= 30000) {
-      startSamples.push(u.deathTimeSec - (u.d4Ms - 30000) / 1000);
-    }
-  }
-  startSamples.sort((a, b) => a - b);
-  const matchStartSec = startSamples.length ? startSamples[startSamples.length >> 1] : 0;
-
+  const kills: ReplayKill[] = [];
   const units: ReplayUnitTrack[] = [];
   const unitByNetId = new Map<number, ReplayUnitTrack>();
-  const pendingKills: { u: MutableUnit; track: ReplayUnitTrack; killMs: number; impactMs: number }[] = [];
+  const pendingKills: { track: ReplayUnitTrack; killMs: number }[] = [];
 
-  for (const u of unitsMap.values()) {
-    const baseDef = unitDef(u.unitId);
+  for (const { z, d4Ms, lastMoveT, deathTimeSec, lost, refunded, ...u } of raw.units) {
+    const baseDef = catalog.unitDef(u.unitId);
     const mods = baseDef ? optionIdsToMods(baseDef, u.optionIds) : undefined;
-    const def = baseDef ? resolveUnit(baseDef, mods) : undefined;
+    const def = baseDef ? catalog.resolve(u.unitId, mods) : undefined;
     const isAir = def?.type === "Plane" || def?.type === "Helicopter";
     let deathReason = 0;
     let despawnMs = finalDuration + 1000;
     let killMs = -1;
 
-    if (deathByVictim.has(u.netId)) {
+    if (lost) {
       // UnitDeaths 记录损失。即使击毁者缺失，也不能把它算作返航。
       deathReason = 2;
-      killMs = u.d4Ms >= 0
-        ? Math.max(u.spawnMs, u.d4Ms - 30000)
-        : matchStartSec > 0 && u.deathTimeSec > 0
-          ? Math.max(u.spawnMs, Math.min(finalDuration, Math.round((u.deathTimeSec - matchStartSec) * 1000)))
+      killMs = d4Ms >= 0
+        ? Math.max(u.spawnMs, d4Ms - 30000)
+        : matchStartSec > 0 && deathTimeSec > 0
+          ? Math.max(u.spawnMs, Math.min(finalDuration, Math.round((deathTimeSec - matchStartSec) * 1000)))
           : finalDuration;
       if (isAir) {
         // 飞机/直升机被击落后会继续坠落 2–5 秒再撞地：保留完整坠机动画，裁掉撞地后 25–28 s 的静态残骸
-        const impactMs = Math.max(killMs, Math.min(u.d4Ms >= 0 ? u.d4Ms : finalDuration, u.lastMoveT + 250));
+        const impactMs = Math.max(killMs, Math.min(d4Ms >= 0 ? d4Ms : finalDuration, lastMoveT + 250));
         despawnMs = impactMs;
       } else {
         despawnMs = killMs;
       }
-    } else if (u.d4Ms >= 0) {
+    } else if (d4Ms >= 0) {
       // 退还和少量其他移除都不计入战损。沿用清理延时估计离场时刻。
       deathReason = 1;
-      const rtbExit = Math.max(u.d4Ms - 35000, Math.min(u.d4Ms - 30000, u.lastMoveT + 300));
+      const rtbExit = Math.max(d4Ms - 35000, Math.min(d4Ms - 30000, lastMoveT + 300));
       despawnMs = Math.max(u.spawnMs, rtbExit);
-    } else if (model.Details?.FightStatistic?.Data?.[u.clientId]?.UnitData?.[u.netId]?.WasRefunded) {
+    } else if (refunded) {
       // 结算前来不及收到清理包。结算只确认已退还，不能用最后一次移动倒推离场时间。
       deathReason = 1;
       despawnMs = finalDuration;
     }
 
-    const maxHp = u.maxHp || def?.arm?.[0] || u.hpV[0] || 0;
-    const ammoSlots = Math.max(1, def?.weapons?.length ?? 1, u.ammoRem.size);
     const track: ReplayUnitTrack = {
-      netId: u.netId,
-      unitId: u.unitId,
-      optionIds: u.optionIds,
+      ...u,
+      [boundDefinitions]: { base: baseDef, resolved: def },
       mods,
-      clientId: u.clientId,
-      team: u.team,
       cost: u.cost || def?.cost || 0,
-      maxHp,
-      spawnMs: u.spawnMs,
+      maxHp: u.maxHp || def?.arm?.[0] || u.hpV?.[0] || 0,
+      ammoSlots: Math.max(1, def?.weapons?.length ?? 1, u.ammoSlots ?? 0),
+      optionIds: [...u.optionIds],
+      garrison: u.garrison.map(e => ({ ...e })),
       despawnMs,
       deathReason,
-      killerNetId: u.killerNetId,
-      t: Uint32Array.from(u.ts),
-      x: Float32Array.from(u.xs),
-      y: Float32Array.from(u.ys),
-      elev: Float32Array.from(u.es),
-      yaw: Float32Array.from(u.yaws),
-      garrison: u.garrison,
-      hpT: u.hpT.length ? Uint32Array.from(u.hpT) : undefined,
-      hpV: u.hpV.length ? Float32Array.from(u.hpV) : undefined,
-      stressT: u.stressT.length ? Uint32Array.from(u.stressT) : undefined,
-      stressV: u.stressV.length ? Float32Array.from(u.stressV) : undefined,
-      critT: u.critT.length ? Uint32Array.from(u.critT) : undefined,
-      critV: u.critV.length ? Uint8Array.from(u.critV) : undefined,
-      ifvSupplyMax: u.ifvSupplyMax > 0 ? u.ifvSupplyMax : undefined,
-      ifvSupplyT: u.ifvSupplyT.length ? Uint32Array.from(u.ifvSupplyT) : undefined,
-      ifvSupplyV: u.ifvSupplyV.length ? Float32Array.from(u.ifvSupplyV) : undefined,
-      flareMax: u.flareMax > 0 ? u.flareMax : undefined,
-      flareT: u.flareT.length ? Uint32Array.from(u.flareT) : undefined,
-      flareV: u.flareV.length ? Uint16Array.from(u.flareV) : undefined,
-      ammoSlots,
-      ammoT: u.ammoT.length ? Uint32Array.from(u.ammoT) : undefined,
-      ammoV: u.ammoV.length ? Uint8Array.from(u.ammoV) : undefined,
+      y: projectY(z, mapH),
     };
     units.push(track);
     unitByNetId.set(track.netId, track);
-    if (killMs >= 0) pendingKills.push({ u, track, killMs, impactMs: despawnMs });
+    if (killMs >= 0) pendingKills.push({ track, killMs });
   }
 
   for (const pk of pendingKills) {
-    const posAt = sampleUnitAt(pk.track, pk.impactMs) ?? {
+    const posAt = sampleUnitAt(pk.track, pk.track.despawnMs) ?? {
       x: pk.track.x[pk.track.x.length - 1] ?? 0,
       y: pk.track.y[pk.track.y.length - 1] ?? 0,
     };
-    const kTrack = unitByNetId.get(pk.u.killerNetId);
+    const kTrack = unitByNetId.get(pk.track.killerNetId);
     const killerClientId = kTrack?.clientId ?? null;
     const killerTeam = kTrack?.team ?? null;
     const victimCost = pk.track.cost;
     kills.push({
       t: pk.killMs,
-      killerNetId: pk.u.killerNetId,
-      victimNetId: pk.u.netId,
+      killerNetId: pk.track.killerNetId,
+      victimNetId: pk.track.netId,
       killerClientId,
-      victimClientId: pk.u.clientId,
+      victimClientId: pk.track.clientId,
       killerTeam,
-      victimTeam: pk.u.team,
+      victimTeam: pk.track.team,
       victimCost,
       x: posAt.x,
       y: posAt.y,
     });
-    const vPl = players.get(pk.u.clientId);
+    const vPl = players.get(pk.track.clientId);
     if (vPl) {
       vPl.losses++;
       vPl.lossPts += victimCost;
@@ -1495,7 +474,7 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
   if (caps.length > 0 && rawCaps.length > 0) {
     const groundByClient = new Map<number, ReplayUnitTrack[]>();
     for (const tr of units) {
-      const def = unitDef(tr.unitId);
+      const def = trackUnitDef(tr);
       if (def?.type === "Plane" || def?.type === "Helicopter") continue;
       let arr = groundByClient.get(tr.clientId);
       if (!arr) { arr = []; groundByClient.set(tr.clientId, arr); }
@@ -1542,41 +521,9 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
     capEvents.sort((a, b) => a.t - b.t);
   }
 
-  const missiles: ReplayMissileTrack[] = [];
-  for (const m of missilesMap.values()) {
-    missiles.push({
-      netId: m.netId,
-      clientId: m.clientId,
-      team: m.team,
-      spawnMs: m.spawnMs,
-      despawnMs: m.despawnMs < 0 ? m.ts[m.ts.length - 1] + 500 : m.despawnMs,
-      t: Uint32Array.from(m.ts),
-      x: Float32Array.from(m.xs),
-      y: Float32Array.from(m.ys),
-      elev: Float32Array.from(m.es),
-    });
-  }
-
-  const supplies: ReplaySupply[] = [];
-  for (const s of suppliesMap.values()) {
-    supplies.push({
-      netId: s.netId,
-      clientId: s.clientId,
-      team: s.team,
-      spawnMs: s.spawnMs,
-      despawnMs: s.despawnMs < 0 ? finalDuration + 1000 : s.despawnMs,
-      despawnReason: s.despawnReason,
-      x: s.x,
-      y: s.y,
-      elev: s.elev,
-      initialPoints: s.initialPoints,
-      ptT: Uint32Array.from(s.ptT),
-      ptV: Float32Array.from(s.ptV),
-    });
-  }
-
-  // 合并并按落地/生效时刻排序（包含载具自烟与迫击炮/榴弹炮烟幕弹）
-  smokes.sort((a, b) => a.t - b.t);
+  const missiles = raw.missiles.map(({ z, ...m }) => ({ ...m, y: projectY(z, mapH) }));
+  const supplies = raw.supplies.map(({ z, ...s }) => ({ ...s, y: mapH - z }));
+  const { shots, smokes, artySmokes } = bindShots(raw, catalog, mapH, unitByNetId);
 
   // 将 0x00 0x54 建筑摧毁事件（仅带场景 ID 与摧毁者 netId）反查为真实弹着点 (x, y)
   const shotsByShooter = new Map<number, ReplayShot[]>();
@@ -1630,30 +577,8 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
   }
   buildingDestroys.sort((a, b) => a.t - b.t);
 
-  // 紧凑打包每名玩家的 5 秒实时经济曲线
-  const econ = new Map<number, ReplayPlayerEcon>();
-  for (const [cid, rec] of econMut) {
-    econ.set(cid, {
-      t: Uint32Array.from(rec.t),
-      pts: Float32Array.from(rec.pts),
-      inc: Float32Array.from(rec.inc),
-    });
-  }
-
-  // 若 code 13 缺失终局大比分但 replay_model.TeamMatchPoints 存在，则补齐终局点
-  const finalVpBytes = decodeBase64Bytes(model.TeamMatchPoints);
-  if (vpScores.length <= 1 && finalVpBytes.length >= 2) {
-    vpScores.push({ t: finalDuration, alpha: finalVpBytes[0], bravo: finalVpBytes[1] });
-  }
-  vpScores.sort((a, b) => a.t - b.t);
-  const phaseEndsMs = vpScores.filter((v) => v.t > 60000 && v.t < finalDuration - 10000).map((v) => v.t);
-  if (phaseEndsMs.length === 0 && finalDuration > 960000) {
-    if (finalDuration > 960000) phaseEndsMs.push(960000);
-    if (finalDuration > 1860000) phaseEndsMs.push(1860000);
-  }
-
   return {
-    header,
+    header: { ...raw.header },
     players,
     units,
     unitByNetId,
@@ -1665,10 +590,10 @@ export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, ma
     capEvents,
     capCount: caps.length,
     buildingDestroys,
-    econ,
-    vpScores,
-    phaseScores,
-    phaseEndsMs,
+    econ: new Map(Array.from(raw.econ, ([id, e]) => [id, { ...e }])),
+    vpScores: raw.vpScores.map(s => ({ ...s })),
+    phaseScores: raw.phaseScores.map(s => ({ ...s })),
+    phaseEndsMs: [...raw.phaseEndsMs],
     stats: { records, transformFrames, buildingDestroys: rawBldDestroys.length, artySmokes },
   };
 }
@@ -1684,25 +609,6 @@ function upperBound(arr: Uint32Array, val: number): number {
     else hi = mid;
   }
   return lo;
-}
-
-function clampCrit(v: unknown): CritLevel {
-  return v === 2 ? 2 : v === 1 ? 1 : 0;
-}
-
-/** 将四部件损伤（火控 / 装填 / 观瞄 / 机动，各 0-2 级）打包进单字节。 */
-export function packCrit(aim: unknown, load: unknown, opt: unknown, mob: unknown): number {
-  return clampCrit(aim) | (clampCrit(load) << 2) | (clampCrit(opt) << 4) | (clampCrit(mob) << 6);
-}
-
-/** 解包单字节四部件损伤为 [火控, 装填, 观瞄, 机动]。 */
-export function unpackCrit(bits: number): CritParts {
-  return [
-    (bits & 3) as CritLevel,
-    ((bits >> 2) & 3) as CritLevel,
-    ((bits >> 4) & 3) as CritLevel,
-    ((bits >> 6) & 3) as CritLevel,
-  ];
 }
 
 /** 按步兵满编人数与当前血量折算班组在场人数 [存活, 满编]。 */
