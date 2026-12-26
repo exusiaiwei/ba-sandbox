@@ -1,3 +1,4 @@
+import { estimateRoute } from "./route.ts";
 import type { Mark } from "./scene-contract.ts";
 
 const types = new Set(["pen", "arrow", "area", "ring", "mark", "unit", "smoke", "supply", "rubble"]);
@@ -29,4 +30,16 @@ export function validateMark(m: Mark) {
     check(record(m.route) && optional(m.route.vehicle, v => typeof v === "string")
       && Array.isArray(m.route.speed) && Array.isArray(m.route.legs), "机动路线");
   }
+}
+
+/** 编辑、打开和迁移共用。旧档仍可解析，无法解释的标记留给迁移预览。 */
+export function markProblem(mark: Mark): string | undefined {
+  if (["carrierId", "transportId", "passengers", "cargo", "transport", "cargoIds"].some(k => Object.hasOwn(mark, k))) {
+    return "运输关系需重新核对";
+  }
+  if (["capId", "captureId", "capIndex", "objectiveId"].some(k => Object.hasOwn(mark, k))) {
+    return "占点引用需重新核对";
+  }
+  if (mark.type === "smoke" && mark.r !== undefined && !(mark.r > 0)) return "烟幕半径必须大于 0";
+  if (mark.route && !estimateRoute(mark.pts, mark.route)) return "路线采样或车速无效";
 }

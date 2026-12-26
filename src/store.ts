@@ -6,18 +6,8 @@ import { RoomSession, readInvitation, type ReplayInvitation } from "./room-sessi
 import { LocalPlans, type LocalPlan } from "./local-plans.ts";
 import { assertPlanCompatible, makePlan, parsePlan, serializePlan, type PlanDocument } from "./plan-document.ts";
 
-import type { Mark, MarkColor, SceneStorage } from "./scene-contract.ts";
+import type { Mark, SceneStorage } from "./scene-contract.ts";
 import { YjsSceneStorage } from "./yjs-storage.ts";
-export type { Mark, MarkColor, MarkType } from "./scene-contract.ts";
-
-export const COLORS: Record<MarkColor, { hex: string; name: string }> = {
-  own: { hex: "#3b8bf6", name: "我方" },
-  enemy: { hex: "#ef4444", name: "敌方" },
-  warn: { hex: "#f5c518", name: "警示" },
-  route: { hex: "#22c55e", name: "路线" },
-  neutral: { hex: "#f1f1f1", name: "中性" },
-};
-
 /** 房间：key 是分享链接里的密钥（32 位十六进制），id = sha256(key) 前 32 位，服务器只认 id + 校验 key */
 export interface RoomInfo {
   key: string;

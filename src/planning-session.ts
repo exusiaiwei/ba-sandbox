@@ -2,7 +2,7 @@
 import { BuildingIndex, garrisonHeights, readBuildings, type BuildingData, type BuildingHit } from "./buildings.ts";
 import { detectionRange, targetVisibility } from "./detection.ts";
 import type { Environment } from "./environment.ts";
-import { HeightField, type VisionRules } from "./heightfield.ts";
+import { DEFAULT_VISION_RULES, HeightField, type VisionRules } from "./heightfield.ts";
 import type { MapData } from "./maps.ts";
 import { createScenario } from "./scenario.ts";
 import type {
@@ -19,7 +19,7 @@ export interface PlanningEnvironment {
 }
 
 /** 地图数组和 buildings.bin 由加载器持有并只读共享。 */
-export function createPlanningSession({ id, environment, map, mapRevision, marks = [], storage, buildingData, signal }: {
+export function createPlanningSession({ id, environment, map, mapRevision, marks = [], storage, buildingData, signal, terrain }: {
   id: string;
   environment: PlanningEnvironment | Environment;
   map: MapData;
@@ -29,6 +29,8 @@ export function createPlanningSession({ id, environment, map, mapRevision, marks
   buildingData?: ArrayBuffer;
   /** 取消或切换地图后，旧句柄失效。内存副本独立存活。 */
   signal?: AbortSignal;
+  /** 浏览器可让前台视图复用当前场景的地形。副本永不继承动态栅格。 */
+  terrain?: HeightField;
 }): PlanningSession {
   signal?.throwIfAborted();
   const { catalog, rules } = environment;
@@ -38,12 +40,34 @@ export function createPlanningSession({ id, environment, map, mapRevision, marks
     if (environment.mapRevisions[map.info.slug] !== mapRevision) throw new Error("规划地图修订与环境不匹配");
   }
   if (!environmentId.trim() || !mapRevision.trim()) throw new Error("请指定游戏环境和地图修订");
+  if (terrain) {
+    const expected = rules ?? DEFAULT_VISION_RULES;
+    const keys = Object.keys(DEFAULT_VISION_RULES) as (keyof VisionRules)[];
+    if (terrain.data !== map || keys.some(k => terrain.rules[k] !== expected[k])) {
+      throw new Error("地形与规划地图或视野规则不匹配");
+    }
+  }
   const data = buildingData && readBuildings(map.info, buildingData);
-  return bind({ map, mapRevision, environmentId, catalog, data }, rules, id, marks, storage, signal);
+  return bind({ map, mapRevision, environmentId, catalog, data }, terrain ?? new HeightField(map, rules), id, marks, storage, signal);
 }
 
-function center(b: BuildingHit): [number, number] {
-  return [Math.round(b.x * 10) / 10, Math.round(b.y * 10) / 10];
+function mapPoint(hf: HeightField, x: number, y: number): [number, number] {
+  return [Math.max(0, Math.min(hf.W, Math.round(x * 10) / 10)),
+    Math.max(0, Math.min(hf.H, Math.round(y * 10) / 10))];
+}
+
+// 旧标记靠坐标定位驻楼。图边或重叠时，从同一建筑的体块里选一个能反查回原楼号的点。
+function anchor(hf: HeightField, buildings: BuildingIndex, b: BuildingHit) {
+  const center = mapPoint(hf, b.x, b.y);
+  if (buildings.garrisonAt(...center)?.idx === b.idx) return center;
+  for (const f of b.footprints) {
+    for (const dx of [0, -0.75 * f.hx, 0.75 * f.hx]) {
+      for (const dz of [0, -0.75 * f.hz, 0.75 * f.hz]) {
+        const p = mapPoint(hf, f.wx + f.c * dx + f.s * dz, f.wz - f.s * dx + f.c * dz);
+        if (buildings.garrisonAt(...p)?.idx === b.idx) return p;
+      }
+    }
+  }
 }
 
 function roof(b: BuildingHit) {
@@ -58,9 +82,8 @@ interface Assets {
   data?: BuildingData;
 }
 
-function bind(assets: Assets, rules: VisionRules | undefined, id: string, marks: readonly Mark[], storage?: SceneStorage, signal?: AbortSignal): PlanningSession {
+function bind(assets: Assets, hf: HeightField, id: string, marks: readonly Mark[], storage?: SceneStorage, signal?: AbortSignal): PlanningSession {
   const { map, mapRevision, environmentId, catalog, data } = assets;
-  const hf = new HeightField(map, rules);
   const buildings = data && new BuildingIndex(data, hf);
   const state = createScenario({ id, map: map.info.slug, marks, storage, validate });
 
@@ -70,11 +93,12 @@ function bind(assets: Assets, rules: VisionRules | undefined, id: string, marks:
     }
   }
 
-  function validate(mark: Mark) {
-    if (!Array.isArray(mark.pts) || !mark.pts.length) throw new Error("标记坐标超出地图范围");
-    for (const p of mark.pts) checkPoint(p);
-    if (mark.type === "smoke" && mark.r !== undefined && (!Number.isFinite(mark.r) || mark.r <= 0)) {
-      throw new Error("烟幕半径必须大于 0");
+  function validate(mark: Mark, placing: boolean) {
+    // 老版 2D 画笔和楼体吸附能留下图外点。原样读档、复制和改字可保留它们，
+    // 只有新建或实际挪动时才要求全部坐标在图内。
+    if (placing) {
+      if (!Array.isArray(mark.pts) || !mark.pts.length) throw new Error("标记坐标超出地图范围");
+      for (const p of mark.pts) checkPoint(p);
     }
     if (mark.type !== "unit") return;
     const def = catalog.unitDef(mark.unitId);
@@ -147,11 +171,12 @@ function bind(assets: Assets, rules: VisionRules | undefined, id: string, marks:
       if (unit.type !== "Infantry" || !buildings) return { p: point };
       syncInputs();
       const b = buildings.findBuilding(...point, 25);
-      return b ? { p: [b.x, b.y], roof: roof(b) } : { p: point };
+      const p = b && anchor(hf, buildings, b);
+      return b && p ? { p, roof: roof(b) } : { p: point };
     }
     if (request.type !== "visibility" && request.type !== "observer") throw new Error("未知查询");
     syncInputs();
-    if (rubble) hf.setRubble(rubble.footprints, rubble.sig);
+    hf.setRubble(rubble?.footprints ?? [], rubble?.sig ?? "");
     if (request.type === "observer") {
       const { eye, inBuilding, footprints } = sightPoint(request.id);
       return { eye, inBuilding, footprints };
@@ -197,9 +222,8 @@ function bind(assets: Assets, rules: VisionRules | undefined, id: string, marks:
           syncInputs();
           const b = buildings.building(command.buildingId);
           if (!b?.canEnterNow) throw new Error("此建筑不存在或当前不可驻守");
-          const p = center(b);
-          // 现有标记按位置识别驻楼，重叠楼体不能悄悄改驻另一栋。
-          if (buildings.garrisonAt(...p)?.idx !== b.idx) throw new Error("无法按坐标定位指定的驻楼建筑");
+          const p = anchor(hf, buildings, b);
+          if (!p) throw new Error("无法按坐标定位指定的驻楼建筑");
           if (mark.garrison && mark.roof === roof(b) && mark.pts[0][0] === p[0] && mark.pts[0][1] === p[1]) return false;
           return state.execute({ type: "update", id: mark.id, patch: { pts: [p], roof: roof(b), garrison: true } });
         }
@@ -212,7 +236,7 @@ function bind(assets: Assets, rules: VisionRules | undefined, id: string, marks:
           const ids = state.observe().marks.filter(m => m.type === "rubble" && rubbleIndex(m, buildings) === b.idx).map(m => m.id);
           if (ids.length) return state.execute({ type: "remove", ids });
           return state.execute({ type: "put", mark: {
-            id: command.id, map: map.info.slug, type: "rubble", color: "warn", pts: [center(b)], bldIdx: b.idx,
+            id: command.id, map: map.info.slug, type: "rubble", color: "warn", pts: [mapPoint(hf, b.x, b.y)], bldIdx: b.idx,
             at: command.at, by: command.by,
           } });
         }
@@ -223,7 +247,7 @@ function bind(assets: Assets, rules: VisionRules | undefined, id: string, marks:
     fork(newId) {
       signal?.throwIfAborted();
       if (newId === id) throw new Error("副本需要独立的场景 ID");
-      return bind(assets, hf.rules, newId, state.observe().marks);
+      return bind(assets, new HeightField(map, hf.rules), newId, state.observe().marks);
     },
   };
 }

@@ -2,7 +2,7 @@
 import * as Y from "yjs";
 import { IndexeddbPersistence } from "y-indexeddb";
 import type { Environment } from "./environment.ts";
-import type { Mark } from "./store.ts";
+import type { Mark } from "./scene-contract.ts";
 import { assertPlanCompatible, makePlan, parsePlan, serializePlan, validatePlan, type PlanDocument } from "./plan-document.ts";
 
 const INDEX = "ba-sandbox:plans:v2";

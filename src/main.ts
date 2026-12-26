@@ -15,7 +15,8 @@ import { iconMode, initIcons, setIconMode, type IconMode } from "./icons";
 import { Overlay } from "./overlay";
 import { planningInputs } from "./scene-inputs";
 import { ReplayPlayer } from "./replay-view";
-import { Store, type Mark } from "./store";
+import { Store } from "./store";
+import type { Mark } from "./scene-contract.ts";
 import { initFlight } from "./flight-ui";
 import { RouteUI } from "./route-ui";
 import { Tools } from "./tools";
@@ -103,7 +104,7 @@ const scenes = new SceneSession(loadMap, loadScenery, ({ data, scenery: source, 
   view.setMap(hf, data);
   backdrop.build(hf, info, view.exag);
   scenery.install(info, hf, view.exag, source);
-  editor.bindMap(data, site, source.buildings ?? undefined);
+  editor.bindMap(data, site, source.buildings ?? undefined, hf);
   minis.setMap(hf);
   overlay.setMap(hf, info);
   applyLayers();

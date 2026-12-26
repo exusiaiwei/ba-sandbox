@@ -1,5 +1,6 @@
 // 房间：创建 / 加入 / 离开、分享链接、在线成员，以及光标和正在画的线的广播（y-websocket 的 awareness）。
-import { newRoomKey, type Mark, type Store } from "./store";
+import { newRoomKey, type Store } from "./store";
+import type { Mark } from "./scene-contract.ts";
 import type { CamState } from "./view";
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;

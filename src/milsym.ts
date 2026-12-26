@@ -2,7 +2,7 @@
 // 阵营决定外框（我方蓝色矩形、敌方红色菱形、中性绿色方框、不明黄色四叶形），兵种符号按单位类型和角色选。
 import { darkLabel } from "./replay-colors";
 import ms from "milsymbol";
-import type { MarkColor } from "./store";
+import type { MarkColor } from "./scene-contract.ts";
 import type { UnitDef } from "./units";
 
 /** 2525C 代码第 2 位：阵营 */

@@ -50,6 +50,7 @@ test("只可合并环境、单图修订与单位改装均兼容的文件", () =>
     [{ marks: [{ ...marks[0], unitId: 999 }] }, /缺少单位/],
     [{ marks: [{ ...marks[0], transportId: "carrier" }] }, /运输/],
     [{ marks: [{ ...marks[1], capId: "A" }] }, /占点/],
+    [{ marks: [{ ...marks[1], r: 0 }] }, /烟幕半径/],
     [{ marks: [{ ...marks[2], route: { ...marks[2].route, speed: [0, 0] } }] }, /路线/],
   ]) {
     const plan = parse({ ...base, ...changes });

@@ -10,7 +10,7 @@ const site = { envId: "env", mapRevisions: { coast: "a", city: "b" } };
 const mark = (id, at = 1, map = "coast") => ({ id, at, map, type: "mark", color: "own", pts: [[1, 2]] });
 const put = m => ({ type: "put", mark: m });
 const unit = id => ({ ...mark(id), type: "unit", unitId: 7 });
-const drag = (id, x) => ({ type: "update", id, patch: { pts: [[x, 2]] } });
+const drag = (id, x, dragId = "gesture") => ({ type: "update", id, dragId, patch: { pts: [[x, 2]] } });
 const scenario = (store, map = "coast") => createScenario({
   id: store.sceneId, storage: store.sceneStorage, map, annotations: !!store.shared,
 });
@@ -128,8 +128,6 @@ test("队友覆盖同一标记后本地撤销只清理失效的历史，不覆�
 test("只合并同一单位的连续拖动，切换单位、普通编辑和冻结打断合并", t => {
   const store = fixture(t);
   const scene = scenario(store);
-  assert.equal(store.undo.captureTimeout, 300);
-  store.undo.captureTimeout = Infinity;
   for (const cmd of [put(unit("a")), put(unit("b")), drag("a", 2), drag("a", 3), drag("b", 4), drag("b", 5)]) {
     scene.execute(cmd);
   }
@@ -246,4 +244,32 @@ test("只读、过期状态阻止旧场景写入和撤销，原房间断网仍�
   assert.equal(scenario(store).execute(put(mark("denied"))), false);
   assert.equal(store.marks.size, 0);
   assert.equal(scene.execute({ type: "undo" }), false);
+});
+
+test("独立更新、显式手势、同值更新和撤销分支在两个后端一致", t => {
+  const store = fixture(t);
+  const local = createScenario({ id: store.sceneId, map: "coast" });
+  const doc = scenario(store);
+  const plain = x => ({ type: "update", id: "a", patch: { pts: [[x, 2]] } });
+  function both(command, x, changed = true) {
+    for (const scene of [doc, local]) {
+      assert.equal(scene.execute(command), changed);
+      assert.equal(scene.observe().marks[0].pts[0][0], x);
+    }
+    assert.deepEqual(doc.observe(), local.observe());
+  }
+  both(put(unit("a")), 1);
+  both(plain(10), 10);
+  both(plain(20), 20);
+  both({ type: "undo" }, 10);
+  both(plain(10), 10, false);
+  both({ type: "redo" }, 20);
+  both(drag("a", 30, "first"), 30);
+  both(drag("a", 31, "first"), 31);
+  both(drag("a", 32, "second"), 32);
+  both({ type: "undo" }, 31);
+  both({ type: "undo" }, 20);
+  both({ type: "redo" }, 31);
+  both(drag("a", 33, "first"), 33);
+  both({ type: "undo" }, 31);
 });

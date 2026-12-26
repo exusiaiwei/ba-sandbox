@@ -2,7 +2,7 @@ import { mapAsset } from "./maps";
 import { formatDist, type Overlay } from "./overlay";
 import { estimateRoute, gameSpeed, routeTime, setRoadMode, type Point, type RoadMode, type RoutePlan } from "./route";
 import { makeGrid, snapPoint, type MoveMode, type NavGrid, type NavInit, type PathReply, type PathRequest, type PathResult } from "./navigation";
-import type { Mark, MarkColor } from "./store";
+import type { Mark, MarkColor } from "./scene-contract.ts";
 import type { EditorSession } from "./editor-session";
 import type { UnitCatalog, UnitDef } from "./units";
 import type { View } from "./view";

@@ -1,6 +1,6 @@
 // 单图编辑入口。所有命令先核对作用域和权限，再把已验证的改动交给存储。
 import type { Mark, MarkPatch, Scenario, ScenarioSnapshot, SceneStorage } from "./scene-contract.ts";
-import { validateMark } from "./mark-validation.ts";
+import { markProblem, validateMark } from "./mark-validation.ts";
 import { memoryStorage } from "./memory-storage.ts";
 export type { Scenario, ScenarioCommand, ScenarioSnapshot } from "./scene-contract.ts";
 
@@ -21,13 +21,27 @@ function checkPatch(mark: Mark, patch: MarkPatch, annotations: boolean) {
   }
 }
 
+function unchanged(before: Mark, patch: MarkPatch, key: keyof MarkPatch) {
+  if (Object.is(before[key], patch[key])) return true;
+  if (key === "pts" && Array.isArray(patch.pts) && patch.pts.length === before.pts.length) {
+    return patch.pts.every((p, i) => Array.isArray(p) && p.length === 2 &&
+      p[0] === before.pts[i][0] && p[1] === before.pts[i][1]);
+  }
+  if (key === "mods" && patch.mods && before.mods && typeof patch.mods === "object" && !Array.isArray(patch.mods)) {
+    const mods = before.mods;
+    return Object.keys(mods).length === Object.keys(patch.mods).length &&
+      Object.entries(patch.mods).every(([slot, value]) => Object.hasOwn(mods, slot) && mods[Number(slot)] === value);
+  }
+  return false;
+}
+
 export interface ScenarioOptions {
   id: string;
   map: string;
   marks?: readonly Mark[];
   storage?: SceneStorage;
   annotations?: boolean;
-  validate?: (mark: Mark) => void;
+  validate?: (mark: Mark, placing: boolean) => void;
 }
 
 export function createScenario({ id, map, marks = [], storage, annotations = false, validate }: ScenarioOptions): Scenario {
@@ -44,22 +58,24 @@ export function createScenario({ id, map, marks = [], storage, annotations = fal
     }
     return copy;
   }
-  function prepare(mark: Mark) {
+  function prepare(mark: Mark, placing: boolean) {
     checkId(mark.id);
     if (mark.map !== map) throw new Error("标记与场景地图不一致");
     if (annotations && (mark.type === "unit" || mark.route)) throw new Error("回放批注不能放置单位或规划机动路线");
     const result = structuredClone(mark);
     freezeTree(result);
     frozen.set(result, result);
-    validate?.(result);
+    validate?.(result, placing);
     validateMark(result);
+    const reason = markProblem(result);
+    if (reason) throw new Error(reason);
     return result;
   }
   const ids = new Set<string>();
   const backend = storage ?? memoryStorage(marks.map(mark => {
     if (ids.has(mark.id)) throw new Error("标记 ID 重复");
     ids.add(mark.id);
-    return prepare(mark);
+    return prepare(mark, false);
   }));
   function here(key: string) {
     checkId(key);
@@ -84,7 +100,7 @@ export function createScenario({ id, map, marks = [], storage, annotations = fal
         case "redo": return backend.redo();
         case "put": {
           if (backend.get(command.mark.id)) throw new Error("标记 ID 重复");
-          backend.commit({ type: "insert", mark: prepare(command.mark) });
+          backend.commit({ type: "insert", mark: prepare(command.mark, true) });
           break;
         }
         case "update": {
@@ -93,9 +109,14 @@ export function createScenario({ id, map, marks = [], storage, annotations = fal
           const patch = command.patch;
           checkPatch(before, patch, annotations);
           const keys = Object.keys(patch) as (keyof MarkPatch)[];
-          if (keys.every(k => Object.is(before[k], patch[k]))) return false;
-          const mark = prepare({ ...before, ...patch });
-          backend.commit({ type: "replace", mark, drag: !!patch.pts && keys.every(k => k === "pts" || k === "roof") });
+          const { dragId } = command;
+          if (dragId !== undefined) {
+            checkId(dragId);
+            if (!patch.pts || keys.some(k => k !== "pts" && k !== "roof")) throw new Error("拖动只能调整位置");
+          }
+          if (keys.every(k => unchanged(before, patch, k))) return false;
+          const mark = prepare({ ...before, ...patch }, keys.includes("pts") && !unchanged(before, patch, "pts"));
+          backend.commit({ type: "replace", mark, dragId });
           break;
         }
         case "remove":

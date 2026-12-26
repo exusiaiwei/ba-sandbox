@@ -277,3 +277,33 @@ test("过期的规划句柄不能跨图、跨文档或通过私看修改原方�
   assert.equal(editor.forMap(map).length, 0);
   assert.deepEqual(trial.observe().marks, [original]);
 });
+
+test("两种规划入口都在提交前拒绝无法重开的路线、烟幕及未解析的关系", t => {
+  const { editor, grid } = fixture(t);
+  const node = createPlanningSession({ id: "node", environment: env, map: grid, mapRevision: "v1" });
+  for (const scene of [editor.planning, node]) {
+    const before = scene.observe();
+    for (const [data, reason] of [
+      [{ ...mark("arrow"), pts: [[1, 1], [2, 2]], route: { speed: [0, 0], legs: [{ roadFraction: 1 }] } }, /路线/],
+      [{ ...mark("smoke"), r: 0 }, /烟幕半径/],
+      [{ ...mark("unit"), unitId: 57, transportId: "a" }, /运输/],
+      [{ ...mark(), capId: "A" }, /占点/],
+    ]) {
+      assert.throws(() => scene.execute({ type: "put", mark: { ...data, id: "m", at: 1 } }), reason);
+      assert.equal(scene.observe(), before);
+    }
+  }
+});
+
+test("旧档图外标记能改名、复制和移回图内，但新坐标仍受边界约束", t => {
+  const { editor, plan } = fixture(t);
+  const old = { ...mark("unit"), unitId: 57, pts: [[-1, 4]], at: 1, id: "legacy" };
+  plan.marks.set(old.id, old);
+  const copy = editor.planning.fork("copy");
+  for (const scene of [editor.planning, copy]) {
+    assert.ok(scene.execute({ type: "update", id: old.id, patch: { label: "旧位置" } }));
+    assert.throws(() => scene.execute({ type: "update", id: old.id, patch: { pts: [[-2, 4]] } }), /地图范围/);
+    assert.ok(scene.execute({ type: "update", id: old.id, patch: { pts: [[1, 4]] } }));
+    assert.ok(scene.execute({ type: "remove", id: old.id }));
+  }
+});
