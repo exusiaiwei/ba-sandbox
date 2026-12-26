@@ -30,6 +30,8 @@ export function setupPlans(store: Store, site: Environment, replaying: () => boo
     if (store.room || blocked || !plan) return;
     void Promise.all([store.plans.all(), store.plans.legacy().catch(() => null)]).then(([entries, legacy]) => {
       if (id !== revision) return;
+      // 目录查询可能晚于用户的选择返回。仅在切换方案或选项消失时重置。
+      const chosen = active === plan.documentId ? select.value : "";
       select.replaceChildren();
       for (const item of entries) {
         const name = item.title + (item.envId === site.envId ? "" : " · 其他版本");
@@ -37,7 +39,8 @@ export function setupPlans(store: Store, site: Environment, replaying: () => boo
       }
       if (legacy) select.add(new Option("旧版本机方案 · 来源未知", "legacy"));
       active = plan.documentId;
-      select.value = active;
+      select.value = chosen || active;
+      if (!select.value) select.value = active;
       selection();
     }).catch(error => { if (id === revision) hint.textContent = error.message; });
   }
@@ -139,13 +142,14 @@ export function setupPlans(store: Store, site: Environment, replaying: () => boo
     refresh,
     cancel() { operation?.abort(); },
     offerLegacy() {
-      if (store.room || replaying()) return;
-      if (store.plans.legacyError) {
-        alert("旧档无法自动读取，原件仍保留在本机。" + store.plans.legacyError.message);
-      } else if (store.plans.pendingLegacy) {
-        const plan = store.plans.pendingLegacy;
-        run(async signal => use(plan, signal, false));
-      }
+      const local = store.localPlan;
+      if (!local || store.room || replaying() || operation) return;
+      run(async signal => {
+        const plan = await store.plans.takeLegacyOffer(local.documentId);
+        if (plan && !signal.aborted && !store.room && !replaying() && store.localPlan === local) {
+          await use(plan, signal, false);
+        }
+      });
     },
   };
 }

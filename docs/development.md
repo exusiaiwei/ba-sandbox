@@ -32,6 +32,22 @@ npm run build
 
 测试涵盖寻路、飞行时间、缓存与回放重试、讲解式权限、聊天重连、阵营配色和标牌透明度。浏览器调试时，开发版提供 `window.sb`，可检查 `view`、`store`、`tools` 和 `replay`。无 GPU 的机器可以用无头 Chromium 和 SwiftShader 检查渲染。
 
+### 场景版本与升级演习
+
+执行 `node --experimental-strip-types scripts/environment.mjs` 可检查当前构建输入。规划房间按 `envId` 隔离。回放还校验 `replayEnvId`，它覆盖规则实现和解码器版本。仅显示资源变动会更新 `displayRevision`。切换站点前记录这些值，分别对照普通版和预览版。
+
+升级前先备份完整服务数据目录并保留旧前端、服务端的固定版本。新旧服务应轮流使用同一个数据目录。新版沿用房间入口，旧版的标绘与录像绑定留在原文档里，新版房间有独立的文档。回退时一起切换前端与服务端，保留新版数据目录。两边在各自文档中继续写入，切回时不会自动合并。
+
+- 浏览器首次进入本机规划时可预览旧草稿。核对单位表和坐标，另存副本。原始草稿仍供旧版使用。
+- 如需转移旧房间标绘，管理员可对获授权的离线备份执行 `node --experimental-strip-types scripts/export-legacy-room.mjs /backup/<roomId>.ydoc plan.json`（将文件名替换为实际的 32 位小写十六进制房间号）。输出必须是新文件。将 JSON 导入本机方案，检查迁移预览。录像绑定、权限和聊天记录不随标绘导出。
+
+演习需要本地有 `a76279c` 的 Git 历史及上述两套依赖。两项分别使用临时数据目录和全新浏览器上下文。浏览器测试另需 tar、Playwright 和 Chromium，可用 `CHROMIUM_PATH` 指定可执行文件。
+
+```bash
+node --experimental-strip-types tests/upgrade-room.mjs
+node tests/upgrade.browser.mjs /absolute/path/to/playwright-core/index.mjs
+```
+
 ### 静态托管与容器构建
 
 - **单人版**　执行 `npm run build` 后将 `dist/` 放到任意静态服务器或 GitHub Pages。前端默认使用相对资源路径。

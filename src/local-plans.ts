@@ -6,6 +6,7 @@ import type { Mark } from "./scene-contract.ts";
 import { assertPlanCompatible, makePlan, parsePlan, serializePlan, validatePlan, type PlanDocument } from "./plan-document.ts";
 
 const INDEX = "ba-sandbox:plans:v2";
+const LEGACY_OFFER = "legacy-offer";
 const LEGACY = "ba-sandbox:local-default";
 const planKey = (id: string) => `ba-sandbox:plan:v2:${id}`;
 
@@ -124,8 +125,6 @@ async function stage(plan: PlanDocument) {
 
 export class LocalPlans {
   private site: Environment;
-  pendingLegacy: PlanDocument | null = null;
-  legacyError?: Error;
 
   constructor(site: Environment) {
     this.site = site;
@@ -150,16 +149,23 @@ export class LocalPlans {
   }
 
   async restore(): Promise<LocalPlan> {
-    this.pendingLegacy = null;
-    this.legacyError = undefined;
     const id = await directory("readonly", (_, current) => current.get(this.site.envId));
     if (id) return this.load(id);
-    // 第一次打开独立空档。通过预览显式迁移旧档，旧档异常也不妨碍打开新环境。
-    if (!(await this.all()).length) {
-      try { this.pendingLegacy = await this.legacy(); }
-      catch (e) { this.legacyError = e as Error; }
-    }
     return this.create(makePlan(this.site, []), "本机方案", true);
+  }
+
+  /** 首次从房间链接进入时先保留机会。真正回到本机后，只让一个标签页提示。 */
+  async takeLegacyOffer(documentId: string): Promise<PlanDocument | null> {
+    const pending = await directory("readwrite", (_, current) => {
+      const get = current.get(LEGACY_OFFER);
+      get.onsuccess = () => {
+        if (get.result === documentId) current.delete(LEGACY_OFFER);
+      };
+      return get;
+    });
+    if (pending !== documentId) return null;
+    // 旧标签页在进房期间可能还有编辑，此时再读取原件。
+    return this.legacy();
   }
 
   async read(id: string): Promise<PlanDocument> {
@@ -222,15 +228,16 @@ export class LocalPlans {
         get.onsuccess = () => {
           if (signal?.aborted) return current.transaction.abort();
           if (first && get.result) return;
+          if (first) {
+            const count = plans.count();
+            count.onsuccess = () => { if (!count.result) current.put(documentId, LEGACY_OFFER); };
+          }
           plans.add(entry);
           current.put(documentId, envId);
         };
         return get;
       });
-      if (first && previous) {
-        this.pendingLegacy = null;
-        return this.load(previous);
-      }
+      if (first && previous) return this.load(previous);
       published = true;
       return handle;
     } finally {
