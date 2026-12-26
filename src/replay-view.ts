@@ -1,10 +1,10 @@
-// 回放播放器视图层：60fps 3D 单位/弹道/烟幕/补给渲染、同队玩家分色、对象池军标、房间同步回放与战报/击杀/出勤抽屉。
-import * as THREE from "three";
-import type * as Y from "yjs";
+// 回放视图协调地图切换、帧取样、军标、选区和战报。时钟、进度同步与实例绘制独立管理。
+import { ReplayMeshes } from "./replay-meshes";
 import { FOREST, type RubbleFootprint, type SmokePuff } from "./heightfield";
 import { helicopterEye } from "./helicopter";
 import { activityBins } from "./replay-activity";
-import { downloadReplay } from "./replay-sync";
+import { downloadReplay, observeReplayProgress, writeReplayProgress } from "./replay-sync";
+import { ReplayController } from "./replay-controller";
 import { ReplayColors, teamColor, type Team } from "./replay-colors";
 import { unitIcon } from "./icons";
 import type { MapInfo } from "./maps";
@@ -12,7 +12,7 @@ import type { Environment } from "./environment";
 import { bindReplayScene, rebindReplayUnits, replayMap, type ReplayBinding } from "./replay-binding";
 import { ReplayCatalogUI, readUnitTable } from "./replay-catalog-ui";
 import { createReplayTimeline, type ReplayTimeline, type ReplayTimelineFrame } from "./replay-timeline";
-import { DEFAULT_SUPPLY_R, formatDist, VIEWSHED_PRESETS, type Overlay, type ViewshedPreset } from "./overlay";
+import { formatDist, VIEWSHED_PRESETS, type Overlay, type ViewshedPreset } from "./overlay";
 import {
   applyPlateStatus,
   buildPlateInnerHtml,
@@ -39,16 +39,6 @@ import {
   type SampledUnit,
 } from "./replay";
 import type { BuildingHit, Scenery } from "./scenery";
-import { smokeRingTexture } from "./smoke-tex";
-import {
-  dioramaFireGeometry,
-  dioramaPlumeGeometry,
-  dioramaSmokeGeometry,
-  dioramaSupplyBeaconGeometry,
-  dioramaSupplyGeometry,
-  makeDioramaSmokeMaterial,
-  makeDioramaSupplyMaterial,
-} from "./diorama-fx";
 import type { Store } from "./store";
 import type { ReplayInvitation, RoomSession } from "./room-session";
 import { UI_ICONS } from "./ui-icons";
@@ -91,11 +81,6 @@ function fmtKdRatio(killPts: number, lossPts: number): { text: string; short: st
   return { text: `KD ${v.toFixed(2)}`, short: v.toFixed(2), cls };
 }
 
-const MAX_UNITS = 512;
-const MAX_SMOKES = 256;
-const MAX_SUPPLIES = 128;
-const MAX_KILLS = 64;
-const MAX_LINES = 1024;
 const SUPPLY_ICON_SVG = `<svg class="ico" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8l8-4 8 4v8l-8 4-8-4V8z"/><path d="M4 8l8 4 8-4"/><path d="M12 12v8"/></svg>`;
 
 export interface ReplayHost {
@@ -113,24 +98,8 @@ export interface ReplayHost {
   setLoading(text: string | null): void;
 }
 
-const SPEEDS = [1, 2, 4, 8, 16] as const;
-
 export class ReplayPlayer {
-  private group = new THREE.Group();
-  private unitMesh: THREE.InstancedMesh;
-  private smokeCloudMesh: THREE.InstancedMesh;
-  private smokeRingMesh: THREE.InstancedMesh;
-  private supplyRingMesh: THREE.InstancedMesh;
-  private supplyFillMesh: THREE.InstancedMesh;
-  private supplyPileMesh: THREE.InstancedMesh;
-  private supplyBeaconMesh: THREE.InstancedMesh;
-  private killMesh: THREE.InstancedMesh;
-  private killFireMesh: THREE.InstancedMesh;
-  private killPlumeMesh: THREE.InstancedMesh;
-  private lineGeo: THREE.BufferGeometry;
-  private linePos = new Float32Array(MAX_LINES * 6);
-  private lineCol = new Float32Array(MAX_LINES * 6);
-  private lineObj: THREE.LineSegments;
+  private readonly meshes: ReplayMeshes;
   private fog: TeamFog;
   private labelPool = new Map<number, {
     el: HTMLElement;
@@ -156,9 +125,7 @@ export class ReplayPlayer {
   private timeline: ReplayTimeline | null = null;
   private binding: ReplayBinding | null = null;
   private readonly table: ReplayCatalogUI;
-  private tMs = 0;
-  private playing = false;
-  private speed = 4;
+  private readonly playback: ReplayController;
   private showTracers = true;
   private showSmokes = true;
   private showSupplies = true;
@@ -188,20 +155,15 @@ export class ReplayPlayer {
     preset: "dual",
   };
   private rafId = 0;
-  private lastPerf = 0;
   private lastUiSync = 0;
   private lastKdSync = 0;
   private lastSelSync = 0;
-  private scrubbing = false;
   private scrubRaf = 0;
-  private pendingScrubMs: number | null = null;
 
   // 房间共享回放状态
-  private loadedFileId = "";
   private pending: { controller: AbortController; fileId: string | null; privateOnly: boolean } | null = null;
   private uploadError = "";
-  private observedMap: Y.Map<unknown> | null = null;
-  private lastRoomPub = 0;
+  private detachRoomSync?: () => void;
 
   constructor(
     private view: View,
@@ -210,129 +172,13 @@ export class ReplayPlayer {
     private store: Store,
     private host: ReplayHost,
   ) {
-    this.group.visible = false;
-    view.scene.add(this.group);
-
-    // 1. 单位地面精致细环（按玩家分色，贴合标牌底座不喧宾夺主）
-    const uGeo = new THREE.RingGeometry(4.4, 5.9, 36).rotateX(-Math.PI / 2);
-    const uMat = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, transparent: true, opacity: 0.84, depthWrite: false });
-    this.unitMesh = new THREE.InstancedMesh(uGeo, uMat, MAX_UNITS);
-    this.unitMesh.count = 0;
-    this.unitMesh.frustumCulled = false;
-    this.unitMesh.renderOrder = 6;
-    this.group.add(this.unitMesh);
-
-    // 2. 低模立体高耸棉絮烟幕（与低模树同宗平直着色 + 地面精确 LOS 虚线遮蔽环）
-    const sPlane = new THREE.PlaneGeometry(2, 2).rotateX(-Math.PI / 2);
-    const sCloudMat = makeDioramaSmokeMaterial(0.86, true);
-    this.smokeCloudMesh = new THREE.InstancedMesh(dioramaSmokeGeometry(), sCloudMat, MAX_SMOKES);
-    this.smokeCloudMesh.count = 0;
-    this.smokeCloudMesh.frustumCulled = false;
-    this.smokeCloudMesh.renderOrder = 6;
-    this.group.add(this.smokeCloudMesh);
-
-    const sRingMat = new THREE.MeshBasicMaterial({
-      map: smokeRingTexture(),
-      color: 0xffffff,
-      transparent: true,
-      opacity: 0.72,
-      depthWrite: false,
-      side: THREE.DoubleSide,
-    });
-    this.smokeRingMesh = new THREE.InstancedMesh(sPlane, sRingMat, MAX_SMOKES);
-    this.smokeRingMesh.count = 0;
-    this.smokeRingMesh.frustumCulled = false;
-    this.smokeRingMesh.renderOrder = 7;
-    this.group.add(this.smokeRingMesh);
-
-    // 3. 活跃补给堆（低模军用补给垛 + 阵营色细底环 + 50 引擎米 = 100 m 细补给半径圈）
-    const srGeo = new THREE.RingGeometry(DEFAULT_SUPPLY_R - 0.9, DEFAULT_SUPPLY_R, 64).rotateX(-Math.PI / 2);
-    const srMat = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, transparent: true, opacity: 0.56, depthWrite: false });
-    this.supplyRingMesh = new THREE.InstancedMesh(srGeo, srMat, MAX_SUPPLIES);
-    this.supplyRingMesh.count = 0;
-    this.supplyRingMesh.frustumCulled = false;
-    this.supplyRingMesh.renderOrder = 5;
-    this.group.add(this.supplyRingMesh);
-
-    const sfGeo = new THREE.CircleGeometry(DEFAULT_SUPPLY_R, 32).rotateX(-Math.PI / 2);
-    const sfMat = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, transparent: true, opacity: 0.065, depthWrite: false });
-    this.supplyFillMesh = new THREE.InstancedMesh(sfGeo, sfMat, MAX_SUPPLIES);
-    this.supplyFillMesh.count = 0;
-    this.supplyFillMesh.frustumCulled = false;
-    this.supplyFillMesh.renderOrder = 4;
-    this.group.add(this.supplyFillMesh);
-
-    this.supplyPileMesh = new THREE.InstancedMesh(dioramaSupplyGeometry(), makeDioramaSupplyMaterial(1), MAX_SUPPLIES);
-    this.supplyPileMesh.count = 0;
-    this.supplyPileMesh.frustumCulled = false;
-    this.supplyPileMesh.castShadow = true;
-    this.supplyPileMesh.receiveShadow = true;
-    this.supplyPileMesh.renderOrder = 5;
-    this.group.add(this.supplyPileMesh);
-
-    const sbMat = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, transparent: true, opacity: 0.78, depthWrite: false });
-    this.supplyBeaconMesh = new THREE.InstancedMesh(dioramaSupplyBeaconGeometry(), sbMat, MAX_SUPPLIES);
-    this.supplyBeaconMesh.count = 0;
-    this.supplyBeaconMesh.frustumCulled = false;
-    this.supplyBeaconMesh.renderOrder = 5;
-    this.group.add(this.supplyBeaconMesh);
-
-    // 4. 击杀闪环 + 低模棱面爆燃火簇 + 升腾炭灰黑烟豆
-    const kGeo = new THREE.RingGeometry(0.72, 1.0, 28).rotateX(-Math.PI / 2);
-    const kMat = new THREE.MeshBasicMaterial({
-      color: 0xffc857,
-      transparent: true,
-      opacity: 0.78,
-      side: THREE.DoubleSide,
-      depthWrite: false,
-    });
-    this.killMesh = new THREE.InstancedMesh(kGeo, kMat, MAX_KILLS);
-    this.killMesh.count = 0;
-    this.killMesh.frustumCulled = false;
-    this.killMesh.renderOrder = 8;
-    this.group.add(this.killMesh);
-
-    const kfMat = new THREE.MeshBasicMaterial({
-      vertexColors: true,
-      transparent: true,
-      opacity: 0.94,
-      depthWrite: false,
-    });
-    this.killFireMesh = new THREE.InstancedMesh(dioramaFireGeometry(), kfMat, MAX_KILLS);
-    this.killFireMesh.count = 0;
-    this.killFireMesh.frustumCulled = false;
-    this.killFireMesh.renderOrder = 9;
-    this.group.add(this.killFireMesh);
-
-    const kpMat = new THREE.MeshStandardMaterial({
-      vertexColors: true,
-      flatShading: true,
-      roughness: 0.98,
-      metalness: 0,
-      transparent: true,
-      opacity: 0.78,
-      depthWrite: false,
-    });
-    this.killPlumeMesh = new THREE.InstancedMesh(dioramaPlumeGeometry(), kpMat, MAX_KILLS);
-    this.killPlumeMesh.count = 0;
-    this.killPlumeMesh.frustumCulled = false;
-    this.killPlumeMesh.renderOrder = 8;
-    this.group.add(this.killPlumeMesh);
-
-    // 5. 弹道 / 导弹尾迹 / 空中单位高度垂线
-    this.lineGeo = new THREE.BufferGeometry();
-    this.lineGeo.setAttribute("position", new THREE.BufferAttribute(this.linePos, 3));
-    this.lineGeo.setAttribute("color", new THREE.BufferAttribute(this.lineCol, 3));
-    this.lineGeo.setDrawRange(0, 0);
-    this.lineObj = new THREE.LineSegments(
-      this.lineGeo,
-      new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.9, depthWrite: false }),
-    );
-    this.lineObj.frustumCulled = false;
-    this.lineObj.renderOrder = 9;
-    this.group.add(this.lineObj);
-
-    this.fog = new TeamFog(view, this.group);
+    this.playback = new ReplayController(store);
+    this.playback.onPublish = progress => {
+      writeReplayProgress(store, progress, host.author());
+      this.updateSyncTag();
+    };
+    this.meshes = new ReplayMeshes(view);
+    this.fog = new TeamFog(view, this.meshes.group);
     this.table = new ReplayCatalogUI(() => host.siteEnvironment(), next => this.rebind(next));
 
     this.labelRoot = $("replayLabels");
@@ -342,7 +188,10 @@ export class ReplayPlayer {
       this.cancelLoad();
       if (this.active) this.exit();
     };
-    store.onDocChange(() => this.attachRoomSync());
+    store.onDocChange(() => {
+      this.detachRoomSync?.();
+      this.detachRoomSync = observeReplayProgress(store, () => this.applyRoomState(), () => this.updateSyncTag());
+    });
     store.onLecture(() => this.updatePermissions());
     view.onFrame(() => this.placeLabels());
   }
@@ -351,17 +200,12 @@ export class ReplayPlayer {
     return this.replay !== null;
   }
 
-  get isPrivate(): boolean {
-    return this.active && !this.loadedFileId;
-  }
-
-  get locked(): boolean {
-    return !this.isPrivate && (this.store.watchingLecture || (!!this.loadedFileId && this.store.readOnly));
-  }
-
-  get sharedSecond(): number | null {
-    return this.loadedFileId && this.replay ? Math.floor(this.tMs / 1000) : null;
-  }
+  get isPrivate() { return this.playback.isPrivate; }
+  get locked() { return this.playback.locked; }
+  get sharedSecond() { return this.playback.sharedSecond; }
+  get playing() { return this.playback.playing; }
+  get tMs() { return this.playback.tMs; }
+  get speed() { return this.playback.speed; }
 
   /** 隐藏烟幕只关绘制，录像通视始终使用实录烟幕。 */
   activeSmokes(): SmokePuff[] {
@@ -389,18 +233,12 @@ export class ReplayPlayer {
     }
   }
 
-  /** 快捷键快退/快进（毫秒增量） */
   nudge(deltaMs: number) {
-    if (!this.replay) return;
-    this.seek(this.tMs + deltaMs, true, false, true);
+    if (this.playback.nudge(deltaMs)) this.renderSeek(true);
   }
 
-  /** 快捷键升降倍速（-1 降速 / +1 加速） */
   stepSpeed(dir: -1 | 1) {
-    if (!this.replay) return;
-    const idx = SPEEDS.indexOf(this.speed as (typeof SPEEDS)[number]);
-    const next = SPEEDS[Math.max(0, Math.min(SPEEDS.length - 1, (idx < 0 ? 2 : idx) + dir))];
-    if (next !== this.speed) this.setSpeed(next);
+    if (this.playback.stepSpeed(dir)) this.syncSpeedBtns();
   }
 
   private matchesCat(track: ReplayUnitTrack): boolean {
@@ -515,9 +353,7 @@ export class ReplayPlayer {
     $("rpDrawerBtn").classList.toggle("on", open);
   }
 
-  /** 刷新图标样式（如用户切换了游戏标牌 / 北约军标） */
-  refreshIcons() {
-    if (!this.replay) return;
+  private clearLabels() {
     for (const item of this.labelPool.values()) item.el.remove();
     this.labelPool.clear();
     for (const item of this.roofPool.values()) item.el.remove();
@@ -530,6 +366,12 @@ export class ReplayPlayer {
     }
     for (const el of this.supplyPool.values()) el.remove();
     this.supplyPool.clear();
+  }
+
+  /** 刷新图标样式（如用户切换了游戏标牌 / 北约军标） */
+  refreshIcons() {
+    if (!this.replay) return;
+    this.clearLabels();
     if (this.frame) this.placeLabels();
     if (this.selectedNetId !== null) this.renderUnitCard();
   }
@@ -554,21 +396,14 @@ export class ReplayPlayer {
     if (locked) {
       // 处理讲解开始时仍在拖动进度条、上传或解码本机文件的情况。
       if (this.pending?.fileId === null && !this.pending.privateOnly) this.cancelLoad();
-      if (this.scrubRaf) cancelAnimationFrame(this.scrubRaf);
-      this.scrubRaf = 0;
-      this.pendingScrubMs = null;
-      this.scrubbing = false;
+      this.clearScrubFrame();
+      this.playback.cancelScrub();
       this.stopFollow();
       this.applyRoomState();
     }
     this.syncPlayBtn();
     this.updateSyncTag();
   }
-
-  private roomObserver = (e: Y.YMapEvent<unknown>) => {
-    if (e.transaction.origin === "local-replay") return;
-    this.applyRoomState();
-  };
 
   cancelLoad() {
     this.table.cancel();
@@ -583,20 +418,6 @@ export class ReplayPlayer {
     const controller = new AbortController();
     this.pending = { controller, fileId, privateOnly };
     return controller.signal;
-  }
-
-  private attachRoomSync() {
-    this.observedMap?.unobserve(this.roomObserver);
-    this.observedMap = null;
-    const p = this.store.provider;
-    if (!p || !this.store.shared) return;
-    this.observedMap = this.store.replayState;
-    this.observedMap.observe(this.roomObserver);
-    p.on("sync", synced => {
-      if (p !== this.store.provider) return;
-      this.updateSyncTag();
-      if (synced) this.applyRoomState();
-    });
   }
 
   /** 收到邀请不影响规划。只有明确加入才打开复盘的连接与文档。 */
@@ -653,62 +474,17 @@ export class ReplayPlayer {
   }
 
   private publishRoomState(force = false) {
-    const scope = this.store.shared;
-    if (this.isPrivate || !scope || this.locked || !this.store.provider?.synced ||
-        !this.replay || this.loadedFileId !== scope.fileId) return;
-    const now = Date.now();
-    if (!force && now - this.lastRoomPub < 110) return;
-    this.lastRoomPub = now;
-    const rm = this.store.replayState;
-    const fightId = this.replay.header.fightId;
-    this.store.doc.transact(() => {
-      rm.set("replayId", scope.replayId);
-      rm.set("fileId", scope.fileId);
-      rm.set("mapSlug", scope.mapSlug);
-      if (fightId !== undefined) rm.set("fightId", fightId);
-      rm.set("playing", this.playing);
-      rm.set("baseTMs", Math.round(this.tMs));
-      rm.set("speed", this.speed);
-      rm.set("updatedAt", now);
-      rm.set("by", this.host.author());
-    }, "local-replay");
-    this.updateSyncTag();
+    this.playback.publish(force);
   }
 
   private applyRoomState() {
-    // 文件身份只能来自握手。时间轴中的旧文件号或晚到的旧连接不能触发换片。
-    const scope = this.store.shared;
-    if (!scope || !this.store.provider?.synced || this.pending || !this.replay) return;
-    const rm = this.store.replayState;
-    if (scope.replayId !== rm.get("replayId") || this.loadedFileId !== scope.fileId ||
-        rm.get("fileId") !== scope.fileId) return;
-    const remotePlaying = Boolean(rm.get("playing"));
-    const remoteSpeed = Number(rm.get("speed")) || 4;
-    const remoteBase = Number(rm.get("baseTMs")) || 0;
-    const remoteAt = Number(rm.get("updatedAt")) || Date.now();
-    const targetT = Math.max(
-      0,
-      Math.min(
-        this.replay.header.durationMs,
-        remotePlaying ? remoteBase + Math.max(0, Date.now() - remoteAt) * remoteSpeed : remoteBase,
-      ),
-    );
-    if (![remoteBase, remoteAt, remoteSpeed].every(Number.isFinite) || remoteSpeed <= 0 || remoteSpeed > 64) return;
-    const speedChanged = this.speed !== remoteSpeed;
-    this.speed = remoteSpeed;
+    if (this.pending || !this.playback.connected) return;
+    const change = this.playback.receive(this.store.replayState);
+    if (!change) return;
     this.syncSpeedBtns();
-    const drift = Math.abs(this.tMs - targetT);
-    const stateChanged = this.playing !== remotePlaying;
-    this.playing = remotePlaying;
     this.syncPlayBtn();
-    if (!this.scrubbing && (drift > 350 || !remotePlaying || stateChanged || speedChanged)) {
-      this.seek(targetT, !remotePlaying, true);
-    }
-    if (this.playing) this.startLoop();
-    else {
-      this.stopLoop();
-      this.syncSelectionOverlay();
-    }
+    if (change === "seek") this.renderSeek(!this.playing);
+    this.syncLoop();
     this.updateSyncTag();
   }
 
@@ -726,7 +502,7 @@ export class ReplayPlayer {
       return;
     }
     const by = String(this.store.replayState.get("by") ?? "");
-    const synced = Boolean(this.loadedFileId && this.store.provider?.synced);
+    const synced = this.playback.connected;
     el.hidden = false;
     el.classList.toggle("ok", synced);
     if (this.store.readOnly) { el.textContent = "共享复盘 · 只读"; return; }
@@ -811,7 +587,7 @@ export class ReplayPlayer {
       const binding = bindReplayScene(raw, env, stage.info, !fileId, session?.binding.replay);
       stage.activate(!fileId);
       try {
-        this.enterReplay(binding, fileId, fromRemote, session);
+        this.enterReplay(binding, fromRemote, session);
         if (!joining && invite) this.store.announce(invite);
       } catch (error) {
         this.exit();
@@ -854,13 +630,14 @@ export class ReplayPlayer {
     this.view.requestRender();
   }
 
-  private enterReplay(binding: ReplayBinding, fileId: string, fromRemote: boolean, session?: RoomSession) {
+  private enterReplay(binding: ReplayBinding, fromRemote: boolean, session?: RoomSession) {
     this.exit(true);
     const { parsed } = binding;
     this.binding = binding;
     this.replay = parsed;
     this.initColors(parsed);
-    this.loadedFileId = fileId;
+    const { durationMs, fightId } = parsed.header;
+    this.playback.open({ durationMs, fightId, scope: session?.binding.replay }, fromRemote);
     this.store.leaveShared();
     if (session) this.store.enterShared(session);
     this.host.onModeChange(true);
@@ -890,9 +667,7 @@ export class ReplayPlayer {
     this.timeline = createReplayTimeline(parsed, this.view.hf!, this.scenery);
     this.table.show(binding);
 
-    this.tMs = Math.min(65000, parsed.header.durationMs); // 跳过前 60s 部署读秒直接进入开局行军
-    this.playing = !fromRemote;
-    this.group.visible = true;
+    this.meshes.group.visible = true;
     this.labelRoot.hidden = false;
     $("replayDock").hidden = false;
     $("replayDrawer").hidden = false;
@@ -914,9 +689,9 @@ export class ReplayPlayer {
     this.syncPlayBtn();
     this.renderDrawer();
     this.seek(this.tMs, true, true);
-    if (!fromRemote && fileId) this.publishRoomState(true);
+    if (!fromRemote && session) this.publishRoomState(true);
     else this.updateSyncTag();
-    if (this.playing) this.startLoop();
+    if (this.playing) this.syncLoop();
   }
 
   private renderActivity() {
@@ -1009,12 +784,8 @@ export class ReplayPlayer {
     const wasPrivate = this.isPrivate;
     if (!silent) this.cancelLoad();
     this.stopLoop();
-    if (this.scrubRaf) {
-      cancelAnimationFrame(this.scrubRaf);
-      this.scrubRaf = 0;
-    }
-    this.scrubbing = false;
-    this.pendingScrubMs = null;
+    this.clearScrubFrame();
+    this.playback.close();
     this.replay = null;
     this.overlay.setOwnTeam(0);
     document.documentElement.style.removeProperty("--team-0");
@@ -1031,32 +802,8 @@ export class ReplayPlayer {
     this.spottedSupplies = new Set();
     this.fog.clearMesh();
     $("rpFowBar").hidden = true;
-    this.loadedFileId = "";
-    this.playing = false;
-    this.group.visible = false;
-    this.unitMesh.count = 0;
-    this.smokeCloudMesh.count = 0;
-    this.smokeRingMesh.count = 0;
-    this.supplyRingMesh.count = 0;
-    this.supplyFillMesh.count = 0;
-    this.supplyPileMesh.count = 0;
-    this.supplyBeaconMesh.count = 0;
-    this.killMesh.count = 0;
-    this.killFireMesh.count = 0;
-    this.killPlumeMesh.count = 0;
-    this.lineGeo.setDrawRange(0, 0);
-    for (const item of this.labelPool.values()) item.el.remove();
-    this.labelPool.clear();
-    for (const item of this.roofPool.values()) item.el.remove();
-    this.roofPool.clear();
-    this.pinnedRoofs.clear();
-    this.hoveredRoof = null;
-    if (this.roofCloseTimer !== undefined) {
-      clearTimeout(this.roofCloseTimer);
-      this.roofCloseTimer = undefined;
-    }
-    for (const el of this.supplyPool.values()) el.remove();
-    this.supplyPool.clear();
+    this.meshes.clear();
+    this.clearLabels();
     this.labelRoot.hidden = true;
     $("replayDock").hidden = true;
     $("rpActivity").replaceChildren();
@@ -1078,33 +825,29 @@ export class ReplayPlayer {
   }
 
   togglePlay(fromRemote = false) {
-    if (!fromRemote && this.locked) return;
-    if (!this.replay) return;
-    this.playing = !this.playing;
-    if (this.playing && this.tMs >= this.replay.header.durationMs - 100) this.tMs = 0;
+    if (!this.playback.togglePlay(fromRemote)) return;
     this.syncPlayBtn();
-    if (!fromRemote) this.publishRoomState(true);
-    if (this.playing) this.startLoop();
-    else {
-      this.stopLoop();
-      this.syncSelectionOverlay();
-    }
+    this.syncLoop();
   }
 
   setSpeed(v: number, fromRemote = false) {
-    if (!fromRemote && this.locked) return;
-    this.lastPerf = performance.now();
-    this.speed = v;
-    this.syncSpeedBtns();
-    if (!fromRemote) this.publishRoomState(true);
+    if (this.playback.setSpeed(v, fromRemote)) this.syncSpeedBtns();
   }
 
   seek(tMs: number, updateOverlay = false, fromRemote = false, forcePub = false, skipScrubInput = false) {
-    if (!fromRemote && this.locked) return;
-    if (!this.replay) return;
-    this.lastPerf = performance.now();
+    if (this.playback.seek(tMs, { fromRemote, force: forcePub })) this.renderSeek(updateOverlay, skipScrubInput);
+  }
+
+  private pauseAt(tMs: number) {
+    if (!this.playback.seek(tMs, { pause: true, force: true })) return false;
+    this.stopLoop();
+    this.syncPlayBtn();
+    this.renderSeek(true);
+    return true;
+  }
+
+  private renderSeek(updateOverlay: boolean, skipScrubInput = false) {
     this.fog.invalidate();
-    this.tMs = Math.max(0, Math.min(this.replay.header.durationMs, tMs));
     this.sampleFrame();
     this.sync3D(true);
     this.syncTimelineUI(true, true, skipScrubInput);
@@ -1112,23 +855,18 @@ export class ReplayPlayer {
       this.syncSelectionOverlay(false);
       this.updateSelectedCardLive();
     }
-    if (!fromRemote) this.publishRoomState(forcePub);
     this.view.requestRender();
   }
 
-  /** 拖动进度条期间的轻量逐帧采样：不重设 slider.value、不阻塞全队战争迷雾与出勤表重建，消除滑块抖动 */
+  /** 拖动只渲染轻量预览，不回写滑块。松手后再刷新完整迷雾和统计。 */
   private scheduleScrub(targetMs: number) {
-    if (this.locked) return;
-    if (!this.replay) return;
-    this.pendingScrubMs = Math.max(0, Math.min(this.replay.header.durationMs, targetMs));
-    $("rpTime").textContent = fmtTime(this.pendingScrubMs);
+    const target = this.playback.queueScrub(targetMs);
+    if (target === null) return;
+    $("rpTime").textContent = fmtTime(target);
     if (this.scrubRaf) return;
     this.scrubRaf = requestAnimationFrame(() => {
       this.scrubRaf = 0;
-      if (!this.replay || this.pendingScrubMs === null) return;
-      const ms = this.pendingScrubMs;
-      this.pendingScrubMs = null;
-      this.tMs = ms;
+      if (!this.playback.previewScrub()) return;
       this.sampleFrame();
       this.sync3D(false);
       this.syncTimelineUI(true, false, true);
@@ -1144,16 +882,14 @@ export class ReplayPlayer {
     });
   }
 
-  private commitScrub(targetMs: number) {
-    if (this.locked) return;
-    if (this.scrubRaf) {
-      cancelAnimationFrame(this.scrubRaf);
-      this.scrubRaf = 0;
-    }
-    this.pendingScrubMs = null;
-    this.scrubbing = false;
-    this.lastPerf = performance.now();
-    this.seek(targetMs, true, false, true, true);
+  private clearScrubFrame() {
+    if (this.scrubRaf) cancelAnimationFrame(this.scrubRaf);
+    this.scrubRaf = 0;
+  }
+
+  private commitScrub(targetMs?: number) {
+    this.clearScrubFrame();
+    if (this.playback.commitScrub(targetMs)) this.renderSeek(true, true);
   }
 
   /** 清除回放中选中的单位（Esc 回调） */
@@ -1165,63 +901,51 @@ export class ReplayPlayer {
     return false;
   }
 
-  private startLoop() {
-    if (this.rafId) return;
-    this.lastPerf = performance.now();
-    const tick = (now: number) => {
-      if (!this.playing || !this.replay) {
-        this.rafId = 0;
-        return;
+  private syncLoop() {
+    if (!this.playing) {
+      this.stopLoop();
+      this.syncSelectionOverlay();
+    } else if (!this.rafId) {
+      this.rafId = requestAnimationFrame(this.tick);
+    }
+  }
+
+  private tick = (now: number) => {
+    this.rafId = 0;
+    if (this.playback.tick(now)) this.renderTick(now);
+    if (this.playing) this.rafId = requestAnimationFrame(this.tick);
+  };
+
+  private renderTick(now: number) {
+    if (!this.replay) return;
+    if (!this.playing) this.syncPlayBtn();
+    this.sampleFrame();
+    this.sync3D();
+    this.syncTimelineUI(!this.playing || now - this.lastUiSync > 120, !this.playing);
+    if (now - this.lastUiSync > 120) this.lastUiSync = now;
+    // 视角跟随逐帧，射程圈、视野和信息卡限频刷新。
+    if (this.selectedNetId !== null) {
+      const track = this.replay.unitByNetId.get(this.selectedNetId);
+      if (track && this.followSelected) {
+        const s = sampleUnitAt(track, this.tMs);
+        if (s && !s.inTransport) this.view.centerOn(s.x, s.y, 0.22);
       }
-      // 共享播放按实际经过时间推进，低帧率和后台标签恢复时不能丢掉整段时间。
-      const elapsed = Math.max(0, now - this.lastPerf);
-      const dt = this.loadedFileId ? elapsed : Math.min(100, elapsed);
-      this.lastPerf = now;
-      if (this.scrubbing) {
-        // 拖动进度条时暂停推进并禁止回写 slider.value，松手后从新位置无缝续播
-        this.rafId = requestAnimationFrame(tick);
-        return;
-      }
-      this.tMs += dt * this.speed;
-      if (this.tMs >= this.replay.header.durationMs) {
-        this.tMs = this.replay.header.durationMs;
-        this.playing = false;
-        this.syncPlayBtn();
-        this.publishRoomState(true);
-      }
-      this.sampleFrame();
-      this.sync3D();
-      this.syncTimelineUI(!this.playing || now - this.lastUiSync > 120, !this.playing);
-      if (now - this.lastUiSync > 120) this.lastUiSync = now;
-      // 播放期间实时追踪选中单位：视角跟随 + 节流刷新射程圈/视野/信息卡
-      if (this.selectedNetId !== null) {
-        const track = this.replay.unitByNetId.get(this.selectedNetId);
-        if (track && this.followSelected) {
-          const s = sampleUnitAt(track, this.tMs);
-          if (s && !s.inTransport) this.view.centerOn(s.x, s.y, 0.22);
-        }
-        if (now - this.lastSelSync > 260) {
-          this.lastSelSync = now;
-          this.syncSelectionOverlay(true);
-          this.updateSelectedCardLive();
-        }
-      }
-      this.view.requestRender();
-      if (this.playing) this.rafId = requestAnimationFrame(tick);
-      else {
-        this.rafId = 0;
-        this.syncSelectionOverlay(false);
+      if (now - this.lastSelSync > 260) {
+        this.lastSelSync = now;
+        this.syncSelectionOverlay(true);
         this.updateSelectedCardLive();
       }
-    };
-    this.rafId = requestAnimationFrame(tick);
+    }
+    this.view.requestRender();
+    if (!this.playing) {
+      this.syncSelectionOverlay(false);
+      this.updateSelectedCardLive();
+    }
   }
 
   private stopLoop() {
-    if (this.rafId) {
-      cancelAnimationFrame(this.rafId);
-      this.rafId = 0;
-    }
+    if (this.rafId) cancelAnimationFrame(this.rafId);
+    this.rafId = 0;
   }
 
   // ---------- 3D 渲染与标签更新 ----------
@@ -1231,230 +955,17 @@ export class ReplayPlayer {
     const r = this.replay;
     const hf = this.view.hf;
     if (!f || !r || !hf) return;
-    const e = this.view.exag;
-    const dummy = new THREE.Object3D();
-    const col = new THREE.Color();
-
-    // 0. 同步占领点归属，烟幕和建筑已由时间轴同步
+    // 采样已同步真实烟幕与废墟，绘制开关不影响点亮计算。
     this.overlay.setCapOwners(f.capOwners);
-
-    // 1. 绘制活跃烟幕和地面边界环
-    const smList = this.showSmokes ? f.smokes : [];
-    const sCount = Math.min(MAX_SMOKES, smList.length);
-    const is3d = this.view.mode === "3d";
-    const brief = document.body.classList.contains("brief");
-    for (let i = 0; i < sCount; i++) {
-      const sm = smList[i];
-      const g = hf.meshHeight(sm.x, sm.y) * e;
-      const age = f.tMs - sm.t;
-      const rem = sm.endT - f.tMs;
-      // 平滑展开（1.5s）与消散（最后 3s），让低模立体烟团缓缓鼓起又缓缓扁塌消散
-      const grow = Math.min(1, 0.42 + 0.58 * (age / 1500));
-      const fade = Math.min(1, 0.35 + 0.65 * (rem / 3000));
-      const life = Math.min(grow, fade);
-      const sc = sm.r * life;
-      // 完整烟幕高度 26–30 m，与树林齐高或略高于树冠，还原战术烟墙的立体压迫感
-      const h = is3d ? Math.max(18, Math.min(34, hf.rules.smokeHeight * 1.42 * life)) : 1.5;
-      const rot = ((sm.unitNetId * 1.73 + sm.t * 0.0013 + age * 0.00004) % (Math.PI * 2));
-      col.set(
-        brief
-          ? (sm.source === "arty" ? 0x8ea6be : 0xa0b4c6)
-          : (sm.source === "arty" ? 0xe0ecfa : 0xf4f6f8),
-      );
-
-      dummy.position.set(sm.x, g + (is3d ? 0.4 : 2.2), sm.y);
-      dummy.rotation.set(0, rot, 0);
-      dummy.scale.set(sc * 1.04, h, sc * 1.04);
-      dummy.updateMatrix();
-      this.smokeCloudMesh.setMatrixAt(i, dummy.matrix);
-      this.smokeCloudMesh.setColorAt(i, col);
-
-      dummy.position.set(sm.x, g + 2.4, sm.y);
-      dummy.rotation.set(0, 0, 0);
-      dummy.scale.set(sc, 1, sc);
-      dummy.updateMatrix();
-      this.smokeRingMesh.setMatrixAt(i, dummy.matrix);
-      this.smokeRingMesh.setColorAt(i, col);
-    }
-    this.smokeCloudMesh.count = sCount;
-    this.smokeRingMesh.count = sCount;
-    this.smokeCloudMesh.instanceMatrix.needsUpdate = true;
-    this.smokeRingMesh.instanceMatrix.needsUpdate = true;
-    if (this.smokeCloudMesh.instanceColor) this.smokeCloudMesh.instanceColor.needsUpdate = true;
-    if (this.smokeRingMesh.instanceColor) this.smokeRingMesh.instanceColor.needsUpdate = true;
-
-    // 1.5 固定阵营视角：在最新烟幕与拆楼同步到 HeightField 后更新全队联合 3D 视野与敌军发现状态
     this.syncTeamVision(forceFog || f.environmentChanged);
-
-    // 2. 活跃补给堆（低模军用补给垛按剩余量缩放 + 阵营底环 + 50 m 补给半径圈）
-    let supIdx = 0;
-    if (this.showSupplies) {
-      for (const sp of f.supplies) {
-        if (supIdx >= MAX_SUPPLIES) break;
-        const s = sp.supply;
-        if (this.enemySupplyVis(s.netId, s.team) === "hide") continue;
-        if (this.filterPlayerId !== null && s.clientId !== this.filterPlayerId) continue;
-        if (!hf.inside(s.x, s.y)) continue;
-        const g = hf.meshHeight(s.x, s.y) * e;
-        const ratio = s.initialPoints > 0 ? Math.max(0.15, Math.min(1, sp.points / s.initialPoints)) : 1;
-        const pileScaleXZ = 1.05 + 0.35 * ratio;
-        const pileScaleY = 0.65 + 0.7 * ratio;
-        const yaw = ((s.netId * 1.91) % (Math.PI * 2));
-        col.set(this.colors.player(s.clientId, s.team));
-
-        dummy.position.set(s.x, g + 1.6, s.y);
-        dummy.rotation.set(0, 0, 0);
-        dummy.scale.set(1, 1, 1);
-        dummy.updateMatrix();
-        this.supplyRingMesh.setMatrixAt(supIdx, dummy.matrix);
-        this.supplyRingMesh.setColorAt(supIdx, col);
-        this.supplyFillMesh.setMatrixAt(supIdx, dummy.matrix);
-        this.supplyFillMesh.setColorAt(supIdx, col);
-
-        dummy.position.set(s.x, g + 0.15, s.y);
-        dummy.rotation.set(0, yaw, 0);
-        dummy.scale.set(pileScaleXZ, pileScaleY, pileScaleXZ);
-        dummy.updateMatrix();
-        this.supplyPileMesh.setMatrixAt(supIdx, dummy.matrix);
-
-        dummy.position.set(s.x, g + 0.6, s.y);
-        dummy.rotation.set(0, 0, 0);
-        dummy.scale.set(pileScaleXZ, 1, pileScaleXZ);
-        dummy.updateMatrix();
-        this.supplyBeaconMesh.setMatrixAt(supIdx, dummy.matrix);
-        this.supplyBeaconMesh.setColorAt(supIdx, col);
-        supIdx++;
-      }
-    }
-    this.supplyRingMesh.count = supIdx;
-    this.supplyFillMesh.count = supIdx;
-    this.supplyPileMesh.count = supIdx;
-    this.supplyBeaconMesh.count = supIdx;
-    this.supplyRingMesh.instanceMatrix.needsUpdate = true;
-    this.supplyFillMesh.instanceMatrix.needsUpdate = true;
-    this.supplyPileMesh.instanceMatrix.needsUpdate = true;
-    this.supplyBeaconMesh.instanceMatrix.needsUpdate = true;
-    if (this.supplyRingMesh.instanceColor) this.supplyRingMesh.instanceColor.needsUpdate = true;
-    if (this.supplyFillMesh.instanceColor) this.supplyFillMesh.instanceColor.needsUpdate = true;
-    if (this.supplyBeaconMesh.instanceColor) this.supplyBeaconMesh.instanceColor.needsUpdate = true;
-
-    // 3. 单位地面光圈（按玩家分色）+ 空中单位垂线
-    let uIdx = 0;
-    let lIdx = 0;
-    const pushLine = (
-      ax: number, ay: number, az: number,
-      bx: number, by: number, bz: number,
-      r1: number, g1: number, b1: number,
-      r2: number, g2: number, b2: number,
-    ) => {
-      if (lIdx >= MAX_LINES) return;
-      const o = lIdx * 6;
-      this.linePos[o] = ax; this.linePos[o + 1] = ay; this.linePos[o + 2] = az;
-      this.linePos[o + 3] = bx; this.linePos[o + 4] = by; this.linePos[o + 5] = bz;
-      this.lineCol[o] = r1; this.lineCol[o + 1] = g1; this.lineCol[o + 2] = b1;
-      this.lineCol[o + 3] = r2; this.lineCol[o + 4] = g2; this.lineCol[o + 5] = b2;
-      lIdx++;
-    };
-
-    for (const u of f.units) {
-      if (u.inTransport) continue;
-      if (!this.matchesCat(u.track)) continue;
-      if (this.enemyVis(u.track.netId, u.track.team) === "hide") continue;
-      if (this.filterPlayerId !== null && u.track.clientId !== this.filterPlayerId) continue;
-      if (!hf.inside(u.x, u.y)) continue;
-      const pHex = this.colors.player(u.track.clientId, u.track.team);
-      const g = hf.meshHeight(u.x, u.y) * e;
-      const alt = Math.max(0, u.elev - hf.ground(u.x, u.y));
-      if (uIdx < MAX_UNITS) {
-        dummy.position.set(u.x, g + 2.2, u.y);
-        dummy.rotation.set(0, 0, 0);
-        const sc = u.track.netId === this.selectedNetId ? 1.55 : u.firing ? 1.25 : 1.0;
-        dummy.scale.set(sc, 1, sc);
-        dummy.updateMatrix();
-        this.unitMesh.setMatrixAt(uIdx, dummy.matrix);
-        col.set(u.track.netId === this.selectedNetId ? "#eab308" : u.firing ? "#fde047" : pHex);
-        this.unitMesh.setColorAt(uIdx, col);
-        uIdx++;
-      }
-      if (alt > 12 || (alt > 2.2 && trackUnitDef(u.track)?.type === "Helicopter")) {
-        const c = col.set(pHex);
-        pushLine(u.x, g + 1, u.y, u.x, g + alt, u.y, c.r * 0.4, c.g * 0.4, c.b * 0.4, c.r, c.g, c.b);
-      }
-    }
-    this.unitMesh.count = uIdx;
-    this.unitMesh.instanceMatrix.needsUpdate = true;
-    if (this.unitMesh.instanceColor) this.unitMesh.instanceColor.needsUpdate = true;
-
-    // 4. 火力弹道（按射手玩家色过渡到弹头亮黄）与导弹尾迹
-    if (this.showTracers) {
-      for (const sh of f.shots) {
-        if (!hf.inside(sh.ax, sh.ay) || !hf.inside(sh.bx, sh.by)) continue;
-        if (this.enemyVis(sh.shot.shooterNetId, sh.team) === "hide") continue;
-        const shooter = r.unitByNetId.get(sh.shot.shooterNetId);
-        const fade = Math.max(0.2, 1 - sh.ageMs / 1400);
-        const ga = hf.meshHeight(sh.ax, sh.ay) * e + Math.max(3, sh.ae - hf.ground(sh.ax, sh.ay));
-        const gb = hf.meshHeight(sh.bx, sh.by) * e + Math.max(3, sh.be - hf.ground(sh.bx, sh.by));
-        const c = col.set(shooter ? this.colors.player(shooter.clientId, sh.team) : teamColor(sh.team, this.colors.own));
-        pushLine(sh.ax, ga, sh.ay, sh.bx, gb, sh.by, c.r * fade, c.g * fade, c.b * fade, 1.0 * fade, 0.88 * fade, 0.35 * fade);
-      }
-      for (const m of f.missiles) {
-        if (!hf.inside(m.x, m.y)) continue;
-        const gy0 = hf.meshHeight(m.px, m.py) * e + Math.max(4, m.pe - hf.ground(m.px, m.py));
-        const gy1 = hf.meshHeight(m.x, m.y) * e + Math.max(4, m.elev - hf.ground(m.x, m.y));
-        const c = col.set(this.colors.player(m.track.clientId, m.track.team));
-        pushLine(m.px, gy0, m.py, m.x, gy1, m.y, c.r, c.g, c.b, 1.0, 1.0, 1.0);
-      }
-    }
-    (this.lineGeo.getAttribute("position") as THREE.BufferAttribute).needsUpdate = true;
-    (this.lineGeo.getAttribute("color") as THREE.BufferAttribute).needsUpdate = true;
-    this.lineGeo.setDrawRange(0, lIdx * 2);
-
-    // 5. 阵亡爆燃（扩散金环 + 低模棱面火簇 + 升腾低模黑烟豆）
-    let kIdx = 0;
-    let kfIdx = 0;
-    for (const k of f.recentKills) {
-      if (kIdx >= MAX_KILLS || !hf.inside(k.x, k.y)) continue;
-      const age = Math.max(0, Math.min(1, (f.tMs - k.t) / 5000));
-      const gy = hf.meshHeight(k.x, k.y) * e;
-      const rad = 12 + age * 36;
-      dummy.position.set(k.x, gy + 2.8, k.y);
-      dummy.rotation.set(0, 0, 0);
-      dummy.scale.set(rad, 1, rad);
-      dummy.updateMatrix();
-      this.killMesh.setMatrixAt(kIdx, dummy.matrix);
-      kIdx++;
-
-      // 前 3.2 秒低模尖焰爆燃脉动，随后渐隐；整段 5 秒伴有低模黑烟豆缓缓抬升
-      const flameEnv = age < 0.14 ? age / 0.14 : Math.max(0, 1 - (age - 0.14) / 0.56);
-      const flicker = 0.88 + 0.18 * Math.sin(f.tMs * 0.025 + k.victimNetId);
-      const fXZ = Math.max(0.01, (6 + 9 * flameEnv) * flicker);
-      const fY = is3d ? Math.max(0.01, (9 + 14 * flameEnv) * flicker) : 1.2;
-      const yaw = (k.victimNetId * 2.13 + age * 1.4) % (Math.PI * 2);
-      if (flameEnv > 0.02) {
-        dummy.position.set(k.x, gy + 0.5, k.y);
-        dummy.rotation.set(0, yaw, 0);
-        dummy.scale.set(fXZ, fY, fXZ);
-        dummy.updateMatrix();
-        this.killFireMesh.setMatrixAt(kfIdx, dummy.matrix);
-        kfIdx++;
-      }
-
-      const plumeGrow = Math.min(1, 0.35 + age * 1.15);
-      const plumeFade = age > 0.72 ? Math.max(0.05, 1 - (age - 0.72) / 0.28) : 1;
-      const pXZ = (8 + 10 * plumeGrow) * plumeFade;
-      const pY = is3d ? (12 + 24 * age) * plumeFade : 1.5;
-      dummy.position.set(k.x, gy + 1.5 + (is3d ? age * 8 : 0), k.y);
-      dummy.rotation.set(0, -yaw * 0.5, 0);
-      dummy.scale.set(pXZ, pY, pXZ);
-      dummy.updateMatrix();
-      this.killPlumeMesh.setMatrixAt(kIdx - 1, dummy.matrix);
-    }
-    this.killMesh.count = kIdx;
-    this.killFireMesh.count = kfIdx;
-    this.killPlumeMesh.count = kIdx;
-    this.killMesh.instanceMatrix.needsUpdate = true;
-    this.killFireMesh.instanceMatrix.needsUpdate = true;
-    this.killPlumeMesh.instanceMatrix.needsUpdate = true;
+    this.meshes.draw(hf, f, r, {
+      colors: this.colors, selectedNetId: this.selectedNetId, filterPlayerId: this.filterPlayerId,
+      showSmokes: this.showSmokes, showSupplies: this.showSupplies, showTracers: this.showTracers,
+      brief: document.body.classList.contains("brief"),
+      matchesCat: track => this.matchesCat(track),
+      hideUnit: (id, team) => this.enemyVis(id, team) === "hide",
+      hideSupply: (id, team) => this.enemySupplyVis(id, team) === "hide",
+    });
   }
 
   private ensureUnitPlate(u: SampledUnit, def: UnitDef | undefined) {
@@ -2133,7 +1644,7 @@ export class ReplayPlayer {
   private syncTimelineUI(full: boolean, forceKd = false, skipScrubInput = false) {
     if (!full || !this.frame) return;
     $("rpTime").textContent = fmtTime(this.tMs);
-    if (!skipScrubInput && !this.scrubbing) {
+    if (!skipScrubInput && !this.playback.scrubbing) {
       const scrub = $<HTMLInputElement>("rpScrub");
       scrub.value = this.tMs === this.replay?.header.durationMs ? scrub.max : String(Math.round(this.tMs));
     }
@@ -2394,10 +1905,7 @@ export class ReplayPlayer {
       body.querySelectorAll<HTMLButtonElement>(".rp-krow").forEach((b) => {
         b.onclick = () => {
           const k = r.kills[Number(b.dataset.kidx)];
-          if (!k || this.locked) return;
-          this.playing = false;
-          this.syncPlayBtn();
-          this.seek(Math.max(0, k.t - 1200), true, false, true);
+          if (!k || !this.pauseAt(k.t - 1200)) return;
           this.flyToPoint(k.x, k.y, 1100);
           if (k.killerNetId) this.selectUnit(k.killerNetId);
         };
@@ -2494,12 +2002,7 @@ export class ReplayPlayer {
           const tr = r.unitByNetId.get(pick);
           if (!tr) return;
           const s = sampleUnitAt(tr, this.tMs);
-          if (!s) {
-            if (this.locked) return;
-            this.playing = false;
-            this.syncPlayBtn();
-            this.seek(tr.spawnMs + 500, true, false, true);
-          }
+          if (!s && !this.pauseAt(tr.spawnMs + 500)) return;
           const pos = sampleUnitAt(tr, this.tMs) ?? { x: tr.x[0], y: tr.y[0] };
           this.selectUnit(pick);
           this.flyToPoint(pos.x, pos.y, 1200);
@@ -2515,16 +2018,9 @@ export class ReplayPlayer {
       if (b) this.setSpeed(Number(b.dataset.s));
     });
     const scrub = $<HTMLInputElement>("rpScrub");
-    const beginScrub = () => {
-      if (this.locked) return;
-      this.scrubbing = true;
-    };
+    const beginScrub = () => this.playback.beginScrub();
     const endScrubPointer = () => {
-      if (!this.scrubbing) return;
-      const pending = this.pendingScrubMs;
-      this.scrubbing = false;
-      this.lastPerf = performance.now();
-      if (pending !== null) this.commitScrub(pending);
+      if (this.playback.scrubbing) this.commitScrub();
     };
     scrub.addEventListener("pointerdown", beginScrub);
     scrub.addEventListener("mousedown", beginScrub);
