@@ -33,10 +33,11 @@ function fixture(t) {
   });
   const scans = t.mock.method(hf, "viewshed");
   const group = new Group();
-  const fog = new TeamFog({ hf, mode: "3d", exag: 1, requestRender() {} }, group);
+  const view = { hf, mode: "3d", exag: 1, requestRender() {} };
+  const fog = new TeamFog(view, group);
   fog.build();
   t.after(() => fog.dispose());
-  return { hf, fog, paths, scans: () => scans.mock.callCount(), mesh: () => group.children[0] };
+  return { view, hf, fog, paths, scans: () => scans.mock.callCount(), mesh: () => group.children[0] };
 }
 
 const unit = x => ({ x, y: 120, eye: 2, optics: 90, inBuilding: false });
@@ -252,4 +253,36 @@ test("采样线程失败后同步完成最新请求，后续仍可正常计算",
   fog.paint(column(80));
   assert.equal(scans(), 48);
   assert.equal(workers.length, 1);
+});
+
+test("同图换场景后清掉视点缓存，旧采样不能回写，线程失败只影响当场", t => {
+  const workers = mockWorkers(t);
+  const { fog, view, hf, mesh } = fixture(t);
+  fog.paint(column(10));
+  fog.paint(column(30));
+  const [first] = workers;
+  assert.deepEqual(first.sent[0].rules, hf.rules);
+
+  // 同一底图、同一批观察点，仅视野参数改变。
+  view.hf = new HeightField(hf.data, { ...hf.rules, forestHeight: 8 });
+  const scans = t.mock.method(view.hf, "viewshed");
+  fog.paint(column(10));
+  assert.equal(scans.mock.callCount(), 16);
+  assert.ok(first.stopped);
+  const texture = mesh().material.map, version = texture.version;
+  first.reply(1);
+  assert.equal(texture.version, version);
+
+  fog.paint(column(30));
+  const second = workers[1];
+  assert.equal(second.sent[0].rules.forestHeight, 8);
+  second.onerror();
+  assert.ok(second.stopped);
+  assert.equal(scans.mock.callCount(), 32);
+
+  view.hf = hf;
+  fog.paint(column(30));
+  fog.paint(column(50));
+  assert.equal(workers.length, 3);
+  assert.deepEqual(workers[2].sent[0].rules, hf.rules);
 });
