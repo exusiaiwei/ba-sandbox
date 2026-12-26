@@ -6,7 +6,8 @@ const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getEleme
 
 // 只读本地测量，不写入房间。切换武器时复用当前两点。
 export function initFlight(overlay: Overlay, redraw: () => void, catalog: UnitCatalog) {
-  const units = catalog.units.filter(u => u.flight?.length).sort((a, b) => a.name.localeCompare(b.name));
+  const launchers = (source: UnitCatalog) => source.units.filter(u => u.flight?.length).sort((a, b) => a.name.localeCompare(b.name));
+  let units = launchers(catalog);
   const kind = $<HTMLSelectElement>("flightKind");
   const unit = $<HTMLSelectElement>("flightUnit");
   const ammo = $<HTMLSelectElement>("flightAmmo");
@@ -41,6 +42,7 @@ export function initFlight(overlay: Overlay, redraw: () => void, catalog: UnitCa
     if (selected) {
       range.textContent = `射程 ${selected.min * UI_SCALE}–${selected.max * UI_SCALE} m · 含可选挂载`;
     }
+    if (!selected) range.textContent = "当前单位表没有对应弹种";
     output.textContent = "从发射点拖到目标";
     updateHeading();
   }
@@ -71,7 +73,7 @@ export function initFlight(overlay: Overlay, redraw: () => void, catalog: UnitCa
     }
     chooseAmmo();
   }
-  kind.onchange = () => {
+  function chooseKind() {
     $("flightDetail").hidden = !kind.value;
     const previous = unit.value;
     yaw.value = "0";
@@ -88,7 +90,8 @@ export function initFlight(overlay: Overlay, redraw: () => void, catalog: UnitCa
     }
     if ([...unit.options].some(o => o.value === previous)) unit.value = previous;
     chooseUnit();
-  };
+  }
+  kind.onchange = chooseKind;
   unit.onchange = chooseUnit;
   ammo.onchange = chooseAmmo;
 
@@ -117,5 +120,12 @@ export function initFlight(overlay: Overlay, redraw: () => void, catalog: UnitCa
     }
     output.textContent = text;
     return `${selected.name} · ${text}`;
+  };
+
+  return (next: UnitCatalog) => {
+    if (catalog === next) return;
+    catalog = next;
+    units = launchers(next);
+    chooseKind();
   };
 }

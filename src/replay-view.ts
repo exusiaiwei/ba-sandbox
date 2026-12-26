@@ -1,13 +1,17 @@
 // 回放播放器视图层：60fps 3D 单位/弹道/烟幕/补给渲染、同队玩家分色、对象池军标、房间同步回放与战报/击杀/出勤抽屉。
 import * as THREE from "three";
 import type * as Y from "yjs";
-import { FOREST, SMOKE_HEIGHT, type RubbleFootprint, type SmokePuff } from "./heightfield";
+import { FOREST, type RubbleFootprint, type SmokePuff } from "./heightfield";
 import { helicopterEye } from "./helicopter";
 import { activityBins } from "./replay-activity";
 import { downloadReplay } from "./replay-sync";
 import { ReplayColors, teamColor, type Team } from "./replay-colors";
 import { unitIcon } from "./icons";
-import type { MapEntry, MapInfo } from "./maps";
+import type { MapInfo } from "./maps";
+import type { Environment } from "./environment";
+import { bindReplayScene, rebindReplayUnits, replayMap, type ReplayBinding } from "./replay-binding";
+import { ReplayCatalogUI, readUnitTable } from "./replay-catalog-ui";
+import { createReplayTimeline, type ReplayTimeline, type ReplayTimelineFrame } from "./replay-timeline";
 import { DEFAULT_SUPPLY_R, formatDist, VIEWSHED_PRESETS, type Overlay, type ViewshedPreset } from "./overlay";
 import {
   applyPlateStatus,
@@ -22,20 +26,15 @@ import "./plate-hud.css";
 import {
   computeLiveKD,
   computeSorties,
-  computeTeamSpotted,
-  matchReplayMap,
   decodeReplayRaw,
-  bindReplay,
   trackBaseDef,
   peekReplayZip,
   samplePlayerEcon,
-  sampleReplayFrame,
   sampleUnitAt,
   sampleUnitStatus,
   squadAliveMen,
   trackUnitDef,
   type ParsedReplay,
-  type ReplayFrame,
   type ReplayUnitTrack,
   type SampledUnit,
 } from "./replay";
@@ -53,7 +52,7 @@ import {
 import type { Store } from "./store";
 import { UI_ICONS } from "./ui-icons";
 import { statIconSvg } from "./game-icons";
-import { CAT_ORDER, CAT_ZH, unitModSummary, type UnitCatalog, type UnitDef } from "./units";
+import { CAT_ORDER, CAT_ZH, unitModSummary, type UnitDef } from "./units";
 import type { View } from "./view";
 import { TeamFog, type GroundObserver } from "./team-fog";
 
@@ -99,19 +98,17 @@ const MAX_LINES = 1024;
 const SUPPLY_ICON_SVG = `<svg class="ico" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8l8-4 8 4v8l-8 4-8-4V8z"/><path d="M4 8l8 4 8-4"/><path d="M12 12v8"/></svg>`;
 
 export interface ReplayHost {
-  maps(): MapEntry[];
+  siteEnvironment(): Environment;
   currentSlug(): string;
   author(): string;
   onLocalCamera(): void;
-  prepareMap(slug: string | undefined, signal: AbortSignal): Promise<{
+  prepareMap(slug: string, env: Environment, signal: AbortSignal): Promise<{
     info: MapInfo;
-    catalog: UnitCatalog;
     activate(privateOnly: boolean): void;
     release(): void;
   }>;
   onModeChange(active: boolean): void;
-  onSmokesChanged(): void;
-  onRubbleChanged(): void;
+  onCatalogChange(env: Environment): void;
   setLoading(text: string | null): void;
 }
 
@@ -154,9 +151,10 @@ export class ReplayPlayer {
   private labelRoot: HTMLElement;
 
   private replay: ParsedReplay | null = null;
-  private frame: ReplayFrame | null = null;
-  private resolvedBuildings: { t: number; idx: number }[] = [];
-  private lastRubbleCount = -1;
+  private frame: ReplayTimelineFrame | null = null;
+  private timeline: ReplayTimeline | null = null;
+  private binding: ReplayBinding | null = null;
+  private readonly table: ReplayCatalogUI;
   private tMs = 0;
   private playing = false;
   private speed = 4;
@@ -172,8 +170,8 @@ export class ReplayPlayer {
   private teamView: "all" | 0 | 1 = "all";
   private showTeamFog = true;
   private hideUnspotted = true;
-  private spottedUnits = new Set<number>();
-  private spottedSupplies = new Set<number>();
+  private spottedUnits: ReadonlySet<number> = new Set();
+  private spottedSupplies: ReadonlySet<number> = new Set();
   private lastFogSync = 0;
   private drawerOpen = true;
   private activeTab: "overview" | "kills" | "sorties" = "overview";
@@ -193,7 +191,6 @@ export class ReplayPlayer {
   private lastUiSync = 0;
   private lastKdSync = 0;
   private lastSelSync = 0;
-  private lastSmokeSig = "";
   private scrubbing = false;
   private scrubRaf = 0;
   private pendingScrubMs: number | null = null;
@@ -337,6 +334,7 @@ export class ReplayPlayer {
     this.group.add(this.lineObj);
 
     this.fog = new TeamFog(view, this.group);
+    this.table = new ReplayCatalogUI(() => host.siteEnvironment(), next => this.rebind(next));
 
     this.labelRoot = $("replayLabels");
     ensurePlateDefs();
@@ -369,15 +367,13 @@ export class ReplayPlayer {
     return this.frame.smokes.map((s) => ({ x: s.x, y: s.y, r: s.r }));
   }
 
-  /** 当前时刻前已摧毁的回放建筑索引（供主程序同步坍塌 3D 建筑与 HeightField 视野） */
   activeDestroyedBuildings(): number[] {
-    if (!this.replay || this.resolvedBuildings.length === 0) return [];
-    const out: number[] = [];
-    for (const b of this.resolvedBuildings) {
-      if (b.t > this.tMs) break;
-      out.push(b.idx);
-    }
-    return out;
+    return [...this.frame?.destroyedBuildings ?? []];
+  }
+
+  private sampleFrame() {
+    this.frame = this.timeline!.sample(this.tMs);
+    if (this.frame.rubbleChanged) this.view.invalidateShadows();
   }
 
   /** 用户手动拖动地图时自动解除回放单位视角跟随 */
@@ -426,21 +422,19 @@ export class ReplayPlayer {
   private syncTeamVision(force = false) {
     const hf = this.view.hf;
     if (!this.replay || !this.frame || !hf || this.teamView === "all") {
-      this.spottedUnits.clear();
-      this.spottedSupplies.clear();
+      if (this.spottedUnits.size) this.spottedUnits = new Set();
+      if (this.spottedSupplies.size) this.spottedSupplies = new Set();
       this.fog.hide();
       return;
     }
-    const now = performance.now();
-    if (!force && now - this.lastFogSync < 240) return;
-    this.lastFogSync = now;
-
-    // 1. 精确 3D 判定敌方在场单位与补给是否已被所选阵营发现
-    const sp = computeTeamSpotted(this.frame, this.teamView, hf, this.scenery);
+    // 点亮按当前帧查询，只有迷雾贴图限频。切换表和阵营不会沿用上一帧的集合。
+    const sp = this.timeline!.spotted(this.frame.tMs, this.teamView);
     this.spottedUnits = sp.spottedUnits;
     this.spottedSupplies = sp.spottedSupplies;
 
-    // 2. 若开启阵营迷雾，用离屏双画布渲染全队联合 3D 视域（含地形/建筑/林地/烟幕遮挡）
+    const now = performance.now();
+    if (!force && now - this.lastFogSync < 240) return;
+    this.lastFogSync = now;
     if (!this.showTeamFog) {
       this.fog.hide();
       return;
@@ -575,6 +569,7 @@ export class ReplayPlayer {
   };
 
   cancelLoad() {
+    this.table.cancel();
     this.pending?.controller.abort();
     if (this.pending) this.host.setLoading(null);
     this.pending = null;
@@ -759,7 +754,8 @@ export class ReplayPlayer {
 
   // ---------- 加载回放 ----------
 
-  async loadFile(file: File, scope: "private" | "room" = "private") {
+  async loadFile(file: File, scope: "private" | "room" = "private", unitFile?: File) {
+    if (unitFile && scope !== "private") throw new Error("本地单位表仅限本机复盘");
     const privateOnly = scope === "private" || !this.store.room;
     if (!privateOnly && this.store.watchingLecture) return;
     const signal = this.beginLoad(null, privateOnly);
@@ -779,7 +775,7 @@ export class ReplayPlayer {
         }
       }
       signal.throwIfAborted();
-      await this.loadArrayBuffer(ab, file.name, fileId, false, signal);
+      await this.loadArrayBuffer(ab, file.name, fileId, false, signal, unitFile);
     } catch (err) {
       if (!signal.aborted) alert(`回放加载失败：${(err as Error).message}`);
     } finally {
@@ -790,20 +786,22 @@ export class ReplayPlayer {
     }
   }
 
-  private async loadArrayBuffer(ab: ArrayBuffer, fileName: string, fileId: string, fromRemote: boolean, signal: AbortSignal) {
+  private async loadArrayBuffer(ab: ArrayBuffer, fileName: string, fileId: string, fromRemote: boolean, signal: AbortSignal, unitFile?: File) {
     const { zip, header } = await peekReplayZip(ab);
     signal.throwIfAborted();
-    const matched = matchReplayMap(header, this.host.maps());
+    const site = this.host.siteEnvironment();
+    const env = unitFile ? await readUnitTable(unitFile, site, signal) : site;
+    const matched = replayMap(header, env);
     this.host.setLoading(`解码战局时间轴（${Math.round(header.durationMs / 60000)} 分钟）…`);
     const raw = await decodeReplayRaw(zip, header);
     signal.throwIfAborted();
-    const stage = await this.host.prepareMap(matched?.slug, signal);
+    const stage = await this.host.prepareMap(matched.slug, env, signal);
     try {
       signal.throwIfAborted();
-      const parsed = bindReplay(raw, stage.catalog, stage.info.size[1], stage.info.caps);
+      const binding = bindReplayScene(raw, env, stage.info, !fileId);
       stage.activate(!fileId);
       try {
-        this.enterReplay(parsed, fileId, fileName, fromRemote);
+        this.enterReplay(binding, fileId, fileName, fromRemote);
       } catch (error) {
         this.exit(false, true);
         throw error;
@@ -813,8 +811,41 @@ export class ReplayPlayer {
     }
   }
 
-  private enterReplay(parsed: ParsedReplay, fileId: string, fileName: string, fromRemote: boolean) {
+  /** 复用已解码的记录，保留时刻、选区、镜头、阵营和本机批注。 */
+  private rebind(next: Environment) {
+    const previous = this.binding;
+    if (this.pending || !this.isPrivate || !previous) throw new Error("正在切换录像，请稍后重试");
+    if (next.envId === previous.environment.envId) return;
+    const binding = rebindReplayUnits(previous, next);
+    try {
+      this.applyBinding(binding);
+    } catch (error) {
+      this.applyBinding(previous);
+      throw error;
+    }
+  }
+
+  private applyBinding(binding: ReplayBinding) {
+    this.host.onCatalogChange(binding.environment);
+    this.binding = binding;
+    this.replay = binding.parsed;
+    this.timeline = createReplayTimeline(this.replay, this.view.hf!, this.scenery);
+    this.fog.build();
+    this.lastFogSync = 0;
+    this.lastKdSync = 0;
+    this.seek(this.tMs, true, true);
+    this.refreshIcons();
+    this.renderActivity();
+    this.renderDrawer();
+    this.syncLifeBar();
+    this.table.show(binding);
+    this.view.requestRender();
+  }
+
+  private enterReplay(binding: ReplayBinding, fileId: string, fileName: string, fromRemote: boolean) {
     this.exit(true, true);
+    const { parsed } = binding;
+    this.binding = binding;
     this.replay = parsed;
     this.initColors(parsed);
     this.loadedFileId = fileId;
@@ -829,8 +860,8 @@ export class ReplayPlayer {
     this.teamView = "all";
     this.showTeamFog = true;
     this.hideUnspotted = true;
-    this.spottedUnits.clear();
-    this.spottedSupplies.clear();
+    this.spottedUnits = new Set();
+    this.spottedSupplies = new Set();
     this.lastFogSync = 0;
     this.activeTab = "overview";
     this.kdScope = "live";
@@ -838,24 +869,13 @@ export class ReplayPlayer {
     this.killFollowPlayer = true;
     this.lastKdSync = 0;
     this.lastSelSync = 0;
-    this.lastRubbleCount = -1;
     this.drawerOpen = true;
     $<HTMLInputElement>("rpFowMesh").checked = true;
     $<HTMLInputElement>("rpFowHide").checked = true;
     this.fog.build();
 
-    // 预解析 0x00 0x54 建筑摧毁事件对应的真实 3D 建筑索引（去重避免同次轰炸重复命中同一栋楼）
-    const usedBld = new Set<number>();
-    this.resolvedBuildings = [];
-    for (const ev of parsed.buildingDestroys) {
-      const hit =
-        this.scenery.findBuilding(ev.x, ev.y, 180, { includeNonEnterable: false, includeDestroyed: true, exclude: usedBld }) ??
-        this.scenery.findBuilding(ev.x, ev.y, 180, { includeNonEnterable: true, includeDestroyed: true, exclude: usedBld });
-      if (hit) {
-        usedBld.add(hit.idx);
-        this.resolvedBuildings.push({ t: ev.t, idx: hit.idx });
-      }
-    }
+    this.timeline = createReplayTimeline(parsed, this.view.hf!, this.scenery);
+    this.table.show(binding);
 
     this.tMs = Math.min(65000, parsed.header.durationMs); // 跳过前 60s 部署读秒直接进入开局行军
     this.playing = !fromRemote;
@@ -989,20 +1009,20 @@ export class ReplayPlayer {
     document.documentElement.style.removeProperty("--team-0");
     document.documentElement.style.removeProperty("--team-1");
     this.frame = null;
-    this.resolvedBuildings = [];
-    this.lastRubbleCount = -1;
+    this.timeline = null;
+    this.binding = null;
+    this.table.clear();
     this.selectedNetId = null;
     this.followSelected = false;
     this.filterPlayerId = null;
     this.teamView = "all";
-    this.spottedUnits.clear();
-    this.spottedSupplies.clear();
+    this.spottedUnits = new Set();
+    this.spottedSupplies = new Set();
     this.fog.clearMesh();
     $("rpFowBar").hidden = true;
     this.loadedFileId = "";
     this.loadedFileName = "";
     this.playing = false;
-    this.lastSmokeSig = "";
     this.group.visible = false;
     this.unitMesh.count = 0;
     this.smokeCloudMesh.count = 0;
@@ -1032,7 +1052,9 @@ export class ReplayPlayer {
     $("rpActivity").replaceChildren();
     $("rpActivityHint").hidden = true;
     $("replayDrawer").hidden = true;
+    $("rpBody").replaceChildren();
     $("replayCard").hidden = true;
+    $("replayCard").replaceChildren();
     $("rpLifeBar").hidden = true;
     document.body.classList.remove("replay-mode");
     this.overlay.setCapOwners(null);
@@ -1074,7 +1096,7 @@ export class ReplayPlayer {
     this.lastPerf = performance.now();
     this.fog.invalidate();
     this.tMs = Math.max(0, Math.min(this.replay.header.durationMs, tMs));
-    this.frame = sampleReplayFrame(this.replay, this.tMs);
+    this.sampleFrame();
     this.sync3D(true);
     this.syncTimelineUI(true, true, skipScrubInput);
     if (updateOverlay || !this.playing) {
@@ -1098,7 +1120,7 @@ export class ReplayPlayer {
       const ms = this.pendingScrubMs;
       this.pendingScrubMs = null;
       this.tMs = ms;
-      this.frame = sampleReplayFrame(this.replay, this.tMs);
+      this.sampleFrame();
       this.sync3D(false);
       this.syncTimelineUI(true, false, true);
       if (this.selectedNetId !== null) {
@@ -1158,7 +1180,7 @@ export class ReplayPlayer {
         this.syncPlayBtn();
         this.publishRoomState(true);
       }
-      this.frame = sampleReplayFrame(this.replay, this.tMs);
+      this.sampleFrame();
       this.sync3D();
       this.syncTimelineUI(!this.playing || now - this.lastUiSync > 120, !this.playing);
       if (now - this.lastUiSync > 120) this.lastUiSync = now;
@@ -1204,21 +1226,10 @@ export class ReplayPlayer {
     const dummy = new THREE.Object3D();
     const col = new THREE.Color();
 
-    // 0. 同步占领点实时归属颜色与实时拆楼坍塌状态
+    // 0. 同步占领点归属，烟幕和建筑已由时间轴同步
     this.overlay.setCapOwners(f.capOwners);
-    let bCount = 0;
-    for (const b of this.resolvedBuildings) {
-      if (b.t > f.tMs) break;
-      bCount++;
-    }
-    let envChanged = false;
-    if (bCount !== this.lastRubbleCount) {
-      this.lastRubbleCount = bCount;
-      this.host.onRubbleChanged();
-      envChanged = true;
-    }
 
-    // 1. 活跃烟幕同步到 3D（低模立体棉絮烟团 + 地面精确 LOS 虚线边界环）与 HeightField
+    // 1. 绘制活跃烟幕和地面边界环
     const smList = this.showSmokes ? f.smokes : [];
     const sCount = Math.min(MAX_SMOKES, smList.length);
     const is3d = this.view.mode === "3d";
@@ -1234,7 +1245,7 @@ export class ReplayPlayer {
       const life = Math.min(grow, fade);
       const sc = sm.r * life;
       // 完整烟幕高度 26–30 m，与树林齐高或略高于树冠，还原战术烟墙的立体压迫感
-      const h = is3d ? Math.max(18, Math.min(34, SMOKE_HEIGHT * 1.42 * life)) : 1.5;
+      const h = is3d ? Math.max(18, Math.min(34, hf.rules.smokeHeight * 1.42 * life)) : 1.5;
       const rot = ((sm.unitNetId * 1.73 + sm.t * 0.0013 + age * 0.00004) % (Math.PI * 2));
       col.set(
         brief
@@ -1262,15 +1273,9 @@ export class ReplayPlayer {
     this.smokeRingMesh.instanceMatrix.needsUpdate = true;
     if (this.smokeCloudMesh.instanceColor) this.smokeCloudMesh.instanceColor.needsUpdate = true;
     if (this.smokeRingMesh.instanceColor) this.smokeRingMesh.instanceColor.needsUpdate = true;
-    const smSig = f.smokes.map((s) => `${s.unitNetId}:${s.t}`).join(",");
-    if (smSig !== this.lastSmokeSig) {
-      this.lastSmokeSig = smSig;
-      this.host.onSmokesChanged();
-      envChanged = true;
-    }
 
     // 1.5 固定阵营视角：在最新烟幕与拆楼同步到 HeightField 后更新全队联合 3D 视野与敌军发现状态
-    this.syncTeamVision(forceFog || envChanged);
+    this.syncTeamVision(forceFog || f.environmentChanged);
 
     // 2. 活跃补给堆（低模军用补给垛按剩余量缩放 + 阵营底环 + 50 m 补给半径圈）
     let supIdx = 0;
@@ -1855,6 +1860,7 @@ export class ReplayPlayer {
     this.syncLifeBar();
     if (netId === null) {
       $("replayCard").hidden = true;
+      $("replayCard").replaceChildren();
       this.overlay.clearSelection();
     } else {
       this.syncSelectionOverlay(false);
@@ -1979,6 +1985,7 @@ export class ReplayPlayer {
     const card = $("replayCard");
     if (!this.replay || this.selectedNetId === null) {
       card.hidden = true;
+      card.replaceChildren();
       return;
     }
     const track = this.replay.unitByNetId.get(this.selectedNetId);
@@ -1986,6 +1993,7 @@ export class ReplayPlayer {
     const def = trackUnitDef(track);
     if (!track || !def || !baseDef) {
       card.hidden = true;
+      card.replaceChildren();
       return;
     }
     const sample = sampleUnitAt(track, this.tMs);

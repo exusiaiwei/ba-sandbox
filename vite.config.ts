@@ -63,9 +63,11 @@ function siteData() {
     iconsRevision: revision(JSON.stringify([implementation("icons.ts", "milsym.ts", "label-mask.ts"), resources("game/labels/")])),
     rules: DEFAULT_VISION_RULES,
     rulesRevision: revision(JSON.stringify(implementation(
-      "vision-rules.ts", "detection.ts", "heightfield.ts", "helicopter.ts", "fog-scan.ts", "units.ts",
+      "vision-rules.ts", "detection.ts", "heightfield.ts", "helicopter.ts", "fog-scan.ts", "units.ts", "scenery.ts",
     ))),
-    decoderRevision: revision(JSON.stringify(implementation("replay-raw.ts", "replay.ts", "zip.ts", "unit-status.ts"))),
+    decoderRevision: revision(JSON.stringify(implementation(
+      "replay-raw.ts", "replay.ts", "zip.ts", "unit-status.ts", "replay-timeline.ts", "replay-binding.ts",
+    ))),
   };
   return { __DATA_VERSIONS__: JSON.stringify(versions), __SITE_ENVIRONMENT__: JSON.stringify(manifest) };
 }

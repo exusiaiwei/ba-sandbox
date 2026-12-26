@@ -1490,6 +1490,43 @@ body.replay-mode #hintBtn { bottom: 19px; }
   box-shadow: var(--shadow-pop);
   animation: pop-in 150ms cubic-bezier(0.16, 1, 0.3, 1);
 }
+#rpEnvironment {
+  flex: none;
+  padding: 0 10px;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.55;
+  border-bottom: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+#rpEnvironment summary {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  min-height: 29px;
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+}
+#rpEnvironment summary::-webkit-details-marker { display: none; }
+#rpEnvironment summary::after {
+  content: "";
+  border: solid var(--muted);
+  border-width: 0 1px 1px 0;
+  width: 5px;
+  height: 5px;
+  transform: rotate(45deg);
+}
+#rpEnvironment[open] summary::after { transform: rotate(225deg); }
+#rpEnvironment[open] { padding-bottom: 8px; max-height: 42%; overflow-y: auto; }
+#rpTableName, #rpRecorded { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+#rpTableName { color: var(--text); font-weight: 500; }
+#rpRecorded { margin-left: auto; font-size: inherit; }
+#rpRecorded.warn { color: var(--accent); }
+#rpRevisions { font-size: 10px; font-variant-numeric: tabular-nums; }
+#rpTableControls { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+#rpTableControls button { height: 24px; padding: 0 8px; font-size: 11px; }
+#rpTableControls button:disabled { opacity: 1; background: var(--accent-soft); color: var(--accent); }
+#rpTableError:not(:empty) { margin-top: 5px; color: #fca5a5; }
 .rp-colors {
   display: grid;
   grid-template-columns: auto auto auto minmax(0, 1fr);

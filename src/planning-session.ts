@@ -1,5 +1,6 @@
 // 本地规划和 Agent 共用的无界面入口。只面向有权查看整份方案的编辑者。
 // 坐标、距离与 Mark / HeightField 一致，使用引擎米。没有网络和持久化副作用。
+import type { Environment } from "./environment.ts";
 import { detectionRange, targetVisibility } from "./detection.ts";
 import { HeightField, type LosResult, type VisionRules } from "./heightfield.ts";
 import type { MapData } from "./maps.ts";
@@ -40,12 +41,17 @@ interface Visibility {
 /** 地图数组由加载器持有并只读共享。场景仅复制自己的标记和动态遮挡。 */
 export function createPlanningSession({ id, environment, map, mapRevision, marks = [] }: {
   id: string;
-  environment: PlanningEnvironment;
+  environment: PlanningEnvironment | Environment;
   map: MapData;
   mapRevision: string;
   marks?: readonly Mark[];
 }): PlanningSession {
-  const { id: environmentId, catalog, rules } = environment;
+  const { catalog, rules } = environment;
+  const environmentId = "envId" in environment ? environment.envId : environment.id;
+  if ("envId" in environment) {
+    if (!environment.capabilities.planning) throw new Error("此环境未启用规划");
+    if (environment.mapRevisions[map.info.slug] !== mapRevision) throw new Error("规划地图修订与环境不匹配");
+  }
   if (!environmentId.trim() || !mapRevision.trim()) throw new Error("请指定游戏环境和地图修订");
   const terrain = new HeightField(map, rules);
   const scene = createScenario({ id, map: map.info.slug, marks });

@@ -1,0 +1,65 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createUnitCatalog } from "../src/units.ts";
+import { trackUnitDef } from "../src/replay.ts";
+import { bindReplayScene, rebindReplayUnits, replayMap } from "../src/replay-binding.ts";
+import { createPlanningSession } from "../src/planning-session.ts";
+import { DEFAULT_VISION_RULES } from "../src/vision-rules.ts";
+
+const map = { slug: "delta", name: "Delta", size: [10, 10], caps: [],
+  height: { w: 10, h: 10, px: 1 }, landcover: { w: 10, h: 10, px: 1 } };
+const data = { info: map, height: new Float32Array(100), building: new Float32Array(100), landcover: new Uint8Array(100) };
+const recording = {
+  header: { durationMs: 2000, mapSceneName: "Delta", mapName: "Delta" },
+  players: new Map(), missiles: [], shots: [], smokeEvents: [], caps: [], buildingDestroys: [],
+  supplies: [], econ: new Map(), vpScores: [], phaseScores: [], phaseEndsMs: [],
+  units: [{ netId: 1, unitId: 57, spawnMs: 0, d4Ms: -1, cost: 0, maxHp: 0, optionIds: [9],
+    t: Uint32Array.of(0), x: Float32Array.of(2), z: Float32Array.of(1), yaw: Float32Array.of(0),
+    elev: Float32Array.of(0), garrison: [], team: 0 }],
+};
+function env(source, units) {
+  return { envId: source, source, maps: [map, { ...map, slug: "coast", name: "Coast" }], mapRevisions: { delta: "D", coast: "C" },
+    capabilities: { replay: true, planning: true }, rules: DEFAULT_VISION_RULES, rulesRevision: "R",
+    decoderId: "ba-replay/1", decoderRevision: "D", catalog: createUnitCatalog({ units, specs: [] }) };
+}
+const site = env("site", [{ id: 57, name: "A", cost: 50, vision: [400, 0, 0], speed: [20, 20], arm: [30, 0, 0], weapons: [],
+  mods: [{ id: 5, def: 8, opts: [{ id: 8, n: "default", c: 0 }, { id: 9, n: "upgrade", c: 10, rn: "A+" }] }] }]);
+const local = env("local", [{ id: 57, name: "B", cost: 60, arm: [35, 0, 0] }]);
+
+test("私看重用实录并切换同号单位，规划的改装和撤销保持独立", () => {
+  const plan = createPlanningSession({ id: "p", environment: site, map: data, mapRevision: "D" });
+  plan.execute({ type: "put", mark: { id: "t", type: "unit", pts: [[1, 1]], map: "delta",
+    color: "own", at: 1, unitId: 57, mods: { 5: 9 } } });
+  const state = plan.observe();
+  assert.equal(state.environmentId, site.envId);
+  const a = bindReplayScene(recording, site, map, true);
+  const b = rebindReplayUnits(a, local);
+  assert.equal(b.raw, a.raw);
+  assert.equal(b.parsed.units[0].t, a.parsed.units[0].t);
+  assert.equal(trackUnitDef(b.parsed.units[0]).name, "B");
+  assert.equal(b.unmatchedLoadouts, 1);
+  assert.equal(a.unmatchedLoadouts, 0);
+  assert.equal(plan.query({ type: "unit", id: "t" }).name, "A+");
+  assert.equal(trackUnitDef(rebindReplayUnits(b, site).parsed.units[0]).name, "A+");
+  assert.deepEqual(plan.observe(), state);
+  assert.equal(plan.execute({ type: "undo" }), true);
+  assert.equal(plan.observe().marks.length, 0);
+});
+
+test("错误地图、错配修订、共享换表均被拒绝，缺失单位不会借用站点定义", () => {
+  const a = bindReplayScene(recording, site, map, true);
+  const unknown = rebindReplayUnits(a, env("local", []));
+  assert.equal(unknown.missingUnits, 1);
+  assert.equal(trackUnitDef(unknown.parsed.units[0]), undefined);
+  assert.throws(() => replayMap({ mapSceneName: "Elsewhere" }, site), /无法确认/);
+  assert.throws(() => replayMap({ mapSceneName: "Delta", mapName: "Coast" }, site), /冲突/);
+  assert.throws(() => bindReplayScene(recording, site, { ...map, size: [1, 2] }, true), /坐标/);
+  assert.throws(() => createPlanningSession({ id: "p", environment: site, map: data, mapRevision: "other" }), /修订/);
+  for (const change of [{ rulesRevision: "other" }, { decoderRevision: "other" }, { mapRevisions: { delta: "other" } }]) {
+    assert.throws(() => rebindReplayUnits(a, { ...local, ...change }), /不能更换/);
+  }
+  assert.throws(() => bindReplayScene(recording, local, map, false), /共享回放/);
+  const shared = bindReplayScene(recording, site, map, false);
+  assert.equal(shared.raw, null);
+  assert.throws(() => rebindReplayUnits(shared, local), /本机复盘/);
+});
