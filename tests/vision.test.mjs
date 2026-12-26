@@ -13,8 +13,8 @@ const { computeTeamSpotted } = await vite.ssrLoadModule("/src/replay.ts");
 const { loadUnits, observer } = await vite.ssrLoadModule("/src/units.ts");
 
 const A = [10.5, 4.5], B = [310.5, 4.5];
-function field(strips, wall = -1) {
-  const grid = { w: 400, h: 8, px: 1 };
+function field(strips, wall = -1, width = 400) {
+  const grid = { w: width, h: 8, px: 1 };
   const n = grid.w * grid.h;
   return new HeightField({
     info: { size: [grid.w, grid.h], height: grid, landcover: grid },
@@ -115,10 +115,42 @@ async function fixtures(t) {
     { id: 3, type: "Helicopter", stealth: 1, h: 5.2, vision: [400, 400, 0] },
     { id: 4, type: "Plane", stealth: 1, h: 3, vision: [400, 400, 400] },
     { id: 5, type: "Vehicle", stealth: 1, h: 2, vision: [100, 400, 800] },
+    { id: 6, type: "Vehicle", stealth: 1, h: 2, vision: [700, 0, 0] },
+    { id: 7, type: "Vehicle", stealth: 0.8, h: 2, vision: [700, 0, 0] },
+    { id: 8, type: "Infantry", stealth: 0.571, h: 1.8, vision: [700, 0, 0] },
+    { id: 9, type: "Infantry", stealth: 0.333, h: 1.8, vision: [1000, 0, 0] },
   );
   t.mock.method(globalThis, "fetch", async () => Response.json({ units, specs: [] }));
   return loadUnits();
 }
+
+test("回放中隐蔽系数越小，发现距离越短，掩护和开火暴露分别生效", async (t) => {
+  await fixtures(t);
+  const open = field([], -1, 1100);
+  const observer = { x: A[0], y: A[1], elev: 0, track: { team: 0, netId: 1, unitId: 6 } };
+  const scenery = { garrisonAt: () => null };
+  function sees(unitId, meters, flags = {}, hf = open) {
+    const target = {
+      x: A[0] + meters / 2, y: A[1], elev: 0, track: { team: 1, netId: 2, unitId }, ...flags,
+    };
+    const frame = { units: [observer, target], supplies: [] };
+    return computeTeamSpotted(frame, 0, hf, scenery).spottedUnits.has(2);
+  }
+
+  // 界面距离。1400 m 观瞄依次看普通车、伪装车、步兵和狙击手，避开逐米采样的舍入边界。
+  for (const [id, range] of [[6, 1400], [7, 1120], [8, 799], [9, 466]]) {
+    assert.equal(sees(id, range - 4), true, `单位 ${id} 应在 ${range} m 内可见`);
+    assert.equal(sees(id, range + 4), false, `单位 ${id} 应在 ${range} m 外隐蔽`);
+  }
+  assert.equal(sees(7, 1500), false);
+  assert.equal(sees(7, 1500, { firing: true }), true);
+  assert.equal(sees(7, 1700, { firing: true }), false);
+  assert.equal(sees(8, 390, { inBuilding: true }), true);
+  assert.equal(sees(8, 410, { inBuilding: true }), false);
+  const forest = field([[205, 11]]);
+  assert.equal(sees(8, 390, {}, forest), true);
+  assert.equal(sees(8, 410, {}, forest), false);
+});
 
 test("回放的敌军和补给堆共用穿林判定，近距不能只看平面投影", async (t) => {
   await fixtures(t);

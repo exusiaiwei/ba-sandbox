@@ -62,7 +62,7 @@ export interface ViewshedOptions {
   ignoreFootprints?: readonly RubbleFootprint[];
   /** 固定翼等豁免林地衰减的目标 */
   ignoreForest?: boolean;
-  /** 外圈目标隐蔽倍率 M = stealth * cover / reveal（默认 1.0 = 开阔载具） */
+  /** 外圈观瞄除数 = 掩护倍率 / (UnitDef.stealth × 暴露倍率)，默认 1.0 对应开阔载具 */
   outerMul?: number;
   /** 内圈目标隐蔽倍率（可选，如 3.0 = 隐蔽 3 侦察/狙击，对应游戏内 ALT 绿线） */
   innerMul?: number;
