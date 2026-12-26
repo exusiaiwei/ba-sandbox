@@ -9,8 +9,8 @@ import { DEFAULT_VISION_RULES } from "../src/vision-rules.ts";
 
 const slug = "black-coast";
 const load = name => readFile(new URL("../public/" + name, import.meta.url));
-const [units, metadata, heights, cover] = await Promise.all([
-  load("units.json"), ...["map.json", "height.png", "landcover.png"].map(f => load(`maps/${slug}/${f}`)),
+const [units, metadata, heights, cover, buildings] = await Promise.all([
+  load("units.json"), ...["map.json", "height.png", "landcover.png", "buildings.bin"].map(f => load(`maps/${slug}/${f}`)),
 ]);
 const info = JSON.parse(metadata);
 const rgba = data => sharp(data).toColourspace("srgb").ensureAlpha().raw().toBuffer();
@@ -26,7 +26,8 @@ function revision(...parts) {
   return hash.digest("hex").slice(0, 16);
 }
 const plan = createPlanningSession({
-  id: "original", map, mapRevision: revision(metadata, heights, cover),
+  id: "original", map, mapRevision: revision(metadata, heights, cover, buildings),
+  buildingData: buildings.buffer.slice(buildings.byteOffset, buildings.byteOffset + buildings.byteLength),
   environment: { id: revision(units, JSON.stringify(DEFAULT_VISION_RULES)), catalog },
 });
 
@@ -54,3 +55,15 @@ rows.回看原方案 = describe(plan.query(query));
 trial.execute({ type: "undo" });
 rows.副本撤销 = describe(trial.query(query));
 console.table(rows);
+
+// 黑色海岸住宅区。高楼完整时可越过前排建筑，塌后仍可驻守，观察点随之降低。
+const block = plan.fork("block");
+block.execute({ type: "update", id: "observer", patch: { pts: [[3370, 3530]] } });
+block.execute({ type: "garrison", unitId: "target", buildingId: 1368 });
+const point = block.observe().marks.find(m => m.id === "target").pts[0];
+const residential = { 目标驻楼: describe(block.query(query)) };
+block.execute({ type: "toggleRubble", point, id: "ruin", at: block.observe().revision });
+residential.目标留在残骸 = describe(block.query(query));
+block.execute({ type: "undo" });
+residential.撤销拆楼 = describe(block.query(query));
+console.table(residential);
