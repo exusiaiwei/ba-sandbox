@@ -1,0 +1,16 @@
+{
+  "name": "Freedom Arrow",
+  "version": "0.9.15",
+  "gameVersion": "1.5.0.2",
+  "sha256": "556fed571eee5db991a4538ec1f4cba8baf36e56270c88938f348df9f9f8c153",
+  "rulesId": "ba-vision/1",
+  "nations": ["cn", "eu", "other", "ru", "us"],
+  "rules": {
+    "forestCover": 3,
+    "buildingCover": 3.5,
+    "forestOpacity": -7000000,
+    "forestMultiplay": 100000,
+    "maxAntiVisible": 1.5,
+    "minDetectDist": 45
+  }
+}
