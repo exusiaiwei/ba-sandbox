@@ -8,7 +8,8 @@ import { Minis } from "./minis";
 import { parseRoomKey, Room } from "./room";
 import { RoomChat } from "./chat";
 import { iconMode, initIcons, setIconMode, type IconMode } from "./icons";
-import { DEFAULT_SMOKE_R, formatDist, Overlay, smokePuffs, UI_SCALE } from "./overlay";
+import { formatDist, Overlay, UI_SCALE } from "./overlay";
+import { planningInputs } from "./scene-inputs";
 import { ReplayPlayer } from "./replay-view";
 import { COLORS, Store, type Mark, type MarkColor } from "./store";
 import { initFlight } from "./flight-ui";
@@ -297,16 +298,9 @@ view.onFrame(() => {
 function redrawMarks() {
   if (slug) {
     const list = store.forMap(slug);
-    const rubbleIds: number[] = [];
-    for (const m of list) {
-      if (m.type !== "rubble") continue;
-      const idx = m.bldIdx !== undefined && scenery.hasBuilding(m.bldIdx)
-        ? m.bldIdx
-        : scenery.findBuilding(m.pts[0][0], m.pts[0][1], 25, { includeNonEnterable: true, includeDestroyed: true })?.idx;
-      if (idx !== undefined) rubbleIds.push(idx);
-    }
-    manualRubbleIds = rubbleIds;
-    manualSmokes = list.filter((m) => m.type === "smoke").flatMap((m) => smokePuffs(m.pts, m.r ?? DEFAULT_SMOKE_R));
+    const inputs = planningInputs(list, scenery);
+    manualRubbleIds = inputs.rubbleIds;
+    manualSmokes = inputs.smokes;
     if (hf) {
       syncAllRubble();
       syncAllSmokes();

@@ -1,5 +1,5 @@
 // 地图清单与资源加载。格式说明见 scripts/build_maps.py。
-import { assetUrl } from "./assets";
+import { assetUrl } from "./assets.ts";
 import type { BuildingType, TreeType } from "./scenery";
 
 export interface MapEntry {
@@ -88,7 +88,19 @@ export async function loadMap(slug: string): Promise<MapData> {
       return new Uint32Array();
     }),
   ]);
-  const hp = pixels(hImg);
+  try {
+    return { info, ...decodeMapGrids(info, pixels(hImg), pixels(lcImg)), roadPatches, tactical: tac };
+  } finally {
+    hImg.close();
+    lcImg.close();
+  }
+}
+
+/** 网页和无头读取器共用 RGBA 栅格解码，避免高度或地物分类差一格。 */
+export function decodeMapGrids(info: MapInfo, hp: Uint8ClampedArray | Uint8Array, lp: Uint8ClampedArray | Uint8Array) {
+  if (hp.length !== info.height.w * info.height.h * 4 || lp.length !== info.landcover.w * info.landcover.h * 4) {
+    throw new Error("地图栅格尺寸与清单不一致");
+  }
   const n = info.height.w * info.height.h;
   const height = new Float32Array(n);
   const building = new Float32Array(n);
@@ -96,10 +108,7 @@ export async function loadMap(slug: string): Promise<MapData> {
     height[i] = info.height.base + (hp[i * 4] * 256 + hp[i * 4 + 1]) / 100;
     building[i] = hp[i * 4 + 2] / 4;
   }
-  const lp = pixels(lcImg);
   const landcover = new Uint8Array(info.landcover.w * info.landcover.h);
   for (let i = 0; i < landcover.length; i++) landcover[i] = lp[i * 4];
-  hImg.close();
-  lcImg.close();
-  return { info, height, building, landcover, roadPatches, tactical: tac };
+  return { height, building, landcover };
 }
