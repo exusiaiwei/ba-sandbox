@@ -63,7 +63,7 @@ export function setupEditorControls({ store, editor, tools, unitUI, overlay, rou
     updateLectureControls();
   }
 
-  store.onStatus(updateEditingControls);
+  store.onStatus(() => { updateEditingControls(); unitUI.syncCardPermissions(); });
   store.onDocChange(() => { setTool("pan"); unitUI.select(null); tools.clearMeasure(); });
   function setTool(t: Tool) {
     if (blockedTool(t)) return;

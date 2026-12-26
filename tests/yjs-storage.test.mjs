@@ -273,3 +273,15 @@ test("独立更新、显式手势、同值更新和撤销分支在两个后端�
   both(drag("a", 33, "first"), 33);
   both({ type: "undo" }, 31);
 });
+
+test("同一毫秒的标绘在删除重加和撤销后仍按相同顺序观察", t => {
+  const store = fixture(t);
+  const scene = scenario(store);
+  const memory = createScenario({ id: store.sceneId, map: "coast" });
+  for (const command of [put(mark("b")), put(mark("a")), { type: "remove", id: "b" },
+    put(mark("b")), { type: "undo" }, { type: "undo" }, { type: "redo" }, { type: "redo" }]) {
+    assert.equal(scene.execute(command), memory.execute(command));
+    assert.deepEqual(scene.observe(), memory.observe());
+  }
+  assert.deepEqual(scene.observe().marks.map(m => m.id), ["b", "a"]);
+});

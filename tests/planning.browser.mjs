@@ -80,6 +80,19 @@ try {
   await page.locator('#unitCard [data-mod="814"]').selectOption("3346");
   local.execute({ type: "update", id: infantry.id, patch: { mods: { 814: 3346 } } });
   const vehicle = { id: "vehicle", unitId: 235, map: slug, type: "unit", pts: [[hit.x + 180, hit.y]], at: 1, color: "enemy" };
+  // 模拟已打开卡片的房间在原地失去写权限，纯显示控件仍能用。
+  assert.deepEqual(await page.evaluate(() => {
+    const previous = sb.store.status;
+    const inspect = () => {
+      sb.unitUI.syncCardPermissions();
+      const disabled = q => document.querySelector("#unitCard " + q).disabled;
+      return [disabled('[data-mod="814"]'), disabled('[data-act="del"]'), disabled('[data-opt="rings"]')];
+    };
+    sb.store.status = "obsolete";
+    const locked = inspect();
+    sb.store.status = previous;
+    return [locked, inspect()];
+  }), [[true, true, false], [false, false, false]]);
   const query = { type: "visibility", from: infantry.id, to: vehicle.id };
   local.execute({ type: "put", mark: vehicle });
   await page.evaluate(mark => sb.editor.planning.execute({ type: "put", mark }), vehicle);
