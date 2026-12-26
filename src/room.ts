@@ -378,8 +378,8 @@ export class Room {
   }
 
   leave() {
+    if (!this.store.leaveRoom()) return;
     this.currentTitle = "";
-    this.store.leaveRoom();
     this.onRoomChange?.();
     void this.refreshLobby();
   }

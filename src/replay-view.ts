@@ -93,7 +93,9 @@ export interface ReplayHost {
     activate(privateOnly: boolean): void;
     release(): void;
   }>;
-  onModeChange(active: boolean): void;
+  enterReplay(): void;
+  /** 先安装原规划图。返回的回调在播放器释放后切回规划文档与操作。 */
+  restorePlanningMap(): () => void;
   onCatalogChange(env: Environment): void;
   setLoading(text: string | null): void;
 }
@@ -186,7 +188,7 @@ export class ReplayPlayer {
     this.bindUI();
     store.beforePlanChange = () => {
       this.cancelLoad();
-      if (this.active) this.exit();
+      return !this.active || this.exit();
     };
     store.onDocChange(() => {
       this.detachRoomSync?.();
@@ -643,7 +645,7 @@ export class ReplayPlayer {
     this.playback.open({ durationMs, fightId, scope: session?.binding.replay }, fromRemote);
     this.store.leaveShared();
     if (session) this.store.enterShared(session);
-    this.host.onModeChange(true);
+    this.host.enterReplay();
     this.updatePermissions();
     this.filterPlayerId = null;
     this.selectedNetId = null;
@@ -785,7 +787,16 @@ export class ReplayPlayer {
 
   exit(silent = false) {
     const wasPrivate = this.isPrivate;
-    if (!silent) this.cancelLoad();
+    let commit: (() => void) | undefined;
+    if (!silent) {
+      this.cancelLoad();
+      try {
+        commit = this.host.restorePlanningMap();
+      } catch (error) {
+        alert("恢复规划地图失败，复盘已保留，可重试退出。 " + (error as Error).message);
+        return false;
+      }
+    }
     this.stopLoop();
     this.clearScrubFrame();
     this.playback.close();
@@ -820,11 +831,12 @@ export class ReplayPlayer {
     this.overlay.setCapOwners(null);
     this.overlay.clearSelection();
     this.overlay.setMeasure(null);
-    if (!silent) {
-      this.host.onModeChange(false);
+    if (commit) {
+      commit();
       if (wasPrivate) this.updatePermissions();
     }
     this.view.requestRender();
+    return true;
   }
 
   togglePlay(fromRemote = false) {
