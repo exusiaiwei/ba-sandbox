@@ -58,7 +58,7 @@ export class Store {
   private docListeners: (() => void)[] = [];
   private statusListeners: ((s: SyncStatus) => void)[] = [];
   private inviteListeners: (() => void)[] = [];
-  beforePlanChange?: () => void;
+  beforePlanChange?: () => boolean;
 
   constructor() {
     this.active.storage.attach(this.canWrite, this.fire);
@@ -136,7 +136,10 @@ export class Store {
   private activateLocal(plan: LocalPlan) {
     const previous = this.current;
     const last = this.local;
-    this.beforePlanChange?.();
+    if (this.beforePlanChange?.() === false) {
+      void plan.close();
+      throw new DOMException("保留当前复盘", "AbortError");
+    }
     this.current = plan;
     this.local = this.plan = target(plan.doc);
     this.show(this.local);
@@ -160,18 +163,21 @@ export class Store {
       const link = await RoomSession.connect(room, this.site.envId, request.signal);
       if (request.signal.aborted) { link.close(); request.signal.throwIfAborted(); }
       const next = target(link.doc, link);
-      this.replacePlan(next);
+      if (!this.replacePlan(next)) {
+        link.close();
+        throw new DOMException("保留当前复盘", "AbortError");
+      }
       if (carry.length) next.storage.merge(carry, false);
     } finally { if (this.joining === request) this.joining = undefined; }
   }
 
   leaveRoom() {
     this.joining?.abort();
-    if (this.plan !== this.local) this.replacePlan(this.local);
+    return this.plan === this.local || this.replacePlan(this.local);
   }
 
   private replacePlan(next: Target) {
-    this.beforePlanChange?.();
+    if (this.beforePlanChange?.() === false) return false;
     this.leaveShared();
     const old = this.plan;
     old.connection?.invitations.unobserve(this.inviteChanged);
@@ -179,6 +185,7 @@ export class Store {
     next.connection?.invitations.observe(this.inviteChanged);
     this.show(next);
     old.connection?.close();
+    return true;
   }
 
   async prepareShared(invite: ReplayInvitation, create: boolean, signal: AbortSignal, env: Environment) {

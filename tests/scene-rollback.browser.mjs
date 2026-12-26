@@ -145,6 +145,39 @@ try {
   assert.deepEqual(errors, []);
   assert.deepEqual(dialogs, []);
   console.log("同图连续镜头更新以最后一帧为准");
+
+  // 反向切换也必须能回滚。故障发生时回放批注仍不能参与物理烟幕计算。
+  await page.evaluate(() => {
+    sb.room.following = null;
+    sb.store.provider = null;
+    sb.store.status = "local";
+  });
+  await page.setInputFiles("#replayFile", fileURLToPath(new URL("./fixtures/black-coast.synthetic.replay.zip", import.meta.url)));
+  await page.waitForFunction(() => sb.replay.isPrivate && !sb.replay.pending);
+  await page.evaluate(() => {
+    const { editor, overlay, replay } = sb;
+    if (replay.playing) replay.togglePlay();
+    editor.add({ map: "black-coast", type: "smoke", color: "own", pts: [[111, 222]], r: 45 });
+    overlay.setMap = (hf, info) => {
+      window.setMap(hf, info);
+      if (info.slug === "vyborg") throw new Error("test exit");
+    };
+  });
+  const retained = await snapshot();
+  await page.evaluate(() => document.getElementById("rpExitBtn").click());
+  assert.match(dialogs.shift(), /恢复规划地图失败.*test exit/);
+  assert.deepEqual(await snapshot(), retained);
+  assert.ok(await page.evaluate(() => sb.editor.privateReplay && sb.replay.active &&
+    !sb.store.sceneStorage.writable && !document.getElementById("replayDock").hidden));
+  await page.evaluate(() => {
+    sb.overlay.setMap = window.setMap;
+    document.getElementById("rpExitBtn").click();
+  });
+  assert.ok(await page.evaluate(() => !sb.replay.active && !sb.editor.privateReplay &&
+    sb.view.hf.data.info.slug === "vyborg" && sb.store.sceneStorage.writable));
+  assert.deepEqual(errors, []);
+  assert.deepEqual(dialogs, []);
+  console.log("恢复原规划图失败时保留复盘、批注和退出按钮，再次退出成功");
 } finally {
   await browser?.close();
   await vite.close();

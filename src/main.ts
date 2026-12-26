@@ -177,7 +177,11 @@ const replay = new ReplayPlayer(view, overlay, scenery, store, {
       },
     };
   },
-  onModeChange: switchReplay,
+  enterReplay: () => switchReplay(true),
+  restorePlanningMap() {
+    const back = scenes.restore();
+    return () => switchReplay(false, back);
+  },
   onCatalogChange(env) {
     // 换表保留当前录像的批注和撤销栈，取消上个目录留下的临时手势和量测。
     editor.invalidate();
@@ -281,14 +285,13 @@ function redrawMarks() {
 }
 editor.onChange(redrawMarks);
 
-function switchReplay(active: boolean) {
+function switchReplay(active: boolean, back?: ReturnType<typeof bookmark>) {
   closePopovers();
   grid.reset();
   view.stopFlight();
   $("replayBtn").classList.toggle("on", active);
   setTool("pan");
   tools.clearMeasure();
-  const back = active ? undefined : scenes.restore();
   plans?.cancel();
   if (!active) {
     bindScene(site);
@@ -403,7 +406,7 @@ $<HTMLSelectElement>("mapSel").onchange = (e) => {
   if (replay.locked) return;
   const target = (e.target as HTMLSelectElement).value;
   replay.cancelLoad();
-  if (replay.active) replay.exit();
+  if (replay.active && !replay.exit()) return;
   if (!store.watchingLecture) openMap(target);
 };
 for (const b of $("viewSeg").querySelectorAll<HTMLButtonElement>("button")) b.onclick = () => setMode(b.dataset.v as ViewMode);
@@ -465,7 +468,7 @@ addEventListener("hashchange", () => {
   if (h.room && h.room !== store.room?.key) room.join(h.room);
   if (h.map && h.map !== slug && !replay.locked) {
     replay.cancelLoad();
-    if (replay.active) replay.exit();
+    if (replay.active && !replay.exit()) { writeHash(); return; }
     if (!store.watchingLecture) openMap(h.map);
   }
   if (h.view && h.view !== view.mode) setMode(h.view);
