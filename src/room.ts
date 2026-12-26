@@ -362,7 +362,7 @@ export class Room {
   }
 
   async join(key: string, title = "") {
-    if (this.store.room?.key === key) return;
+    if (this.store.room?.key === key && this.store.status !== "obsolete" && !this.store.readOnly) return;
     await this.connect(key, title || this.lobbyRooms.find((x) => x.key === key)?.title || "");
   }
 
@@ -460,7 +460,9 @@ export class Room {
       }
     };
     $("roomLeave").onclick = () => {
-      if (confirm("离开房间？房间里的内容会保留，之后用同一个链接还能回来。")) this.leave();
+      const message = this.store.status === "obsolete" ? "未同步内容不会自动提交。请先在「方案」中导出，仍要离开吗？"
+        : "离开房间？房间里的内容会保留，之后用同一个链接还能回来。";
+      if (confirm(message)) this.leave();
     };
     this.renderPanel();
   }
@@ -479,7 +481,7 @@ export class Room {
 
   private renderStatus() {
     const s = this.store.status;
-    const text = { local: "本地方案", connecting: "连接中…", connected: "已连接", disconnected: "已断开，重连中…", obsolete: "实例已变更，请导出后重新加入" }[s] + (s === "connected" && this.store.readOnly ? " · 只读" : "");
+    const text = { local: "本地方案", connecting: "连接中…", connected: "已连接", disconnected: "已断开，重连中…", obsolete: "实例或权限已变更，已停止同步。请在「方案」导出后重新加入" }[s] + (s === "connected" && this.store.readOnly ? " · 只读" : "");
     $("roomStatus").textContent = text;
     $("roomBtn").dataset.status = s;
     $("roomBtn").title = this.store.room ? `房间：${text}` : "多人房间";

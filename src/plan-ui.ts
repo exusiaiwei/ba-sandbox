@@ -20,12 +20,17 @@ export function setupPlans(store: Store, site: Environment, replaying: () => boo
   let operation: AbortController | undefined;
   let revision = 0;
   let active: string | undefined;
+  const recoverNotes = () => !!store.shared && store.status === "obsolete";
   function refresh() {
     const id = ++revision;
     const plan = store.localPlan;
     const blocked = replaying();
     el("planLibrary").hidden = !!store.room || blocked;
-    el<HTMLButtonElement>("exportBtn").disabled = blocked;
+    const exportBtn = el<HTMLButtonElement>("exportBtn");
+    const notes = recoverNotes();
+    exportBtn.disabled = blocked && !notes;
+    exportBtn.querySelector("span")!.textContent = notes ? "导出复盘批注 JSON" : "导出方案 JSON";
+    exportBtn.querySelector("small")!.textContent = notes ? "仅批注，可导入本机方案" : "含所有地图标注";
     el<HTMLButtonElement>("importBtn").disabled = blocked || store.readOnly;
     if (store.room || blocked || !plan) return;
     void Promise.all([store.plans.all(), store.plans.legacy().catch(() => null)]).then(([entries, legacy]) => {
@@ -118,9 +123,9 @@ export function setupPlans(store: Store, site: Environment, replaying: () => boo
     });
   };
   el("exportBtn").onclick = () => {
-    if (replaying()) return;
+    if (replaying() && !recoverNotes()) return;
     close();
-    run(async () => download(store.exportJSON()));
+    run(async () => download(recoverNotes() ? store.exportAnnotations() : store.exportJSON()));
   };
   el("importBtn").onclick = () => {
     if (replaying() || store.readOnly) return;
