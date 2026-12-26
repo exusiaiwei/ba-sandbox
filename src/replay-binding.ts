@@ -2,7 +2,7 @@
 import type { Environment } from "./environment.ts";
 import type { ReplayScope } from "./room-protocol.ts";
 import type { MapInfo } from "./maps.ts";
-import { bindReplay, matchReplayMap, trackBaseDef, type ParsedReplay, type RawReplay, type ReplayHeader } from "./replay.ts";
+import { bindReplay, checkReplayProfile, matchReplayMap, trackBaseDef, type ParsedReplay, type RawReplay, type ReplayHeader } from "./replay.ts";
 
 export interface ReplayBinding {
   readonly environment: Environment;
@@ -14,6 +14,7 @@ export interface ReplayBinding {
 }
 
 export function replayMap(header: ReplayHeader, env: Environment) {
+  checkReplayProfile(header);
   if (!env.capabilities.replay) throw new Error("此环境不支持回放");
   const scene = matchReplayMap({ mapSceneName: header.mapSceneName, mapName: "" }, env.maps);
   const name = matchReplayMap({ mapSceneName: "", mapName: header.mapName }, env.maps);

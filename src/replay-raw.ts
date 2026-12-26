@@ -3,6 +3,9 @@ import { packCrit } from "./unit-status.ts";
 import { ZipReader } from "./zip.ts";
 
 export interface ReplayHeader {
+  /** 扩展声明独立于录像客户端版本。未声明时不根据单位编号猜测。 */
+  modName?: string;
+  modVersion?: string;
   clientVersion?: string;
   fightId: number;
   mapSceneName: string;
@@ -232,6 +235,10 @@ function quatYaw(qx: number, qy: number, qz: number, qw: number): number {
 }
 
 interface RawMeta {
+  modName?: string;
+  modVersion?: string;
+  ModName?: string;
+  ModVersion?: string;
   fightId?: number;
   mapId?: number;
   mapName?: string;
@@ -246,6 +253,8 @@ interface RawPlayers {
 }
 
 interface RawModel {
+  ModName?: string;
+  ModVersion?: string;
   ClientVersion?: string;
   Id?: number;
   MapId?: number;
@@ -287,6 +296,14 @@ function decodeBase64Bytes(s: string | undefined): Uint8Array {
 // 预读头信息时已经解过 replay_model.json，同一包交给解码器时不用再解压。
 const peekedModels = new WeakMap<ZipReader, RawModel>();
 
+function declared(...values: unknown[]) {
+  for (const value of values) {
+    if (value == null || value === "") continue;
+    if (typeof value !== "string") throw new Error("无法识别录像扩展声明");
+    if (value.trim()) return value.trim();
+  }
+}
+
 /** 仅预读元数据，供选图与版本匹配。 */
 export async function peekReplayZip(buf: ArrayBuffer): Promise<{ zip: ZipReader; header: ReplayHeader }> {
   const zip = new ZipReader(new Uint8Array(buf));
@@ -299,6 +316,8 @@ export async function peekReplayZip(buf: ArrayBuffer): Promise<{ zip: ZipReader;
   peekedModels.set(zip, model);
   const header: ReplayHeader = {
     clientVersion: model.ClientVersion,
+    modName: declared(meta.modName, meta.ModName, model.ModName),
+    modVersion: declared(meta.modVersion, meta.ModVersion, model.ModVersion),
     fightId: meta.fightId ?? model.Id ?? 0,
     mapSceneName: meta.mapSceneName ?? meta.mapName ?? "",
     mapName: meta.mapName ?? meta.mapSceneName ?? "",

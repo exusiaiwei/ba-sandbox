@@ -49,3 +49,20 @@ test("普通本机表入口拒绝独立机制，实验拒绝相邻版本、替�
   await assert.rejects(bind({ nations: ["us","ru"] }), /单位表/);
   await assert.rejects(bindPlanningProfile(base, profile, encode({ ...data, url: "untrusted" })), /内容/);
 });
+
+test("实验清单缺字段时不可默认为原版，异步校验只读取调用瞬间的版本、阵营和规则", async () => {
+  for (const invalid of [{ rules: null }, { rules: [] }, { rules: undefined }, { nations: "third,us" }, { nations: [] }]) {
+    await assert.rejects(bindPlanningProfile(base, { ...profile, ...invalid }, bytes), /清单/);
+  }
+  const expected = await bindPlanningProfile(base, profile, bytes);
+  const copy = structuredClone(profile), original = structuredClone(base);
+  const pending = bindPlanningProfile(original, copy, bytes);
+  copy.version = "0.9";
+  copy.nations.length = 0;
+  copy.rules.forestCover = 10;
+  original.rulesRevision = "stale";
+  const result = await pending;
+  assert.equal(result.environment.id, expected.environment.id);
+  assert.equal(result.rulesRevision, base.rulesRevision);
+  assert.equal(result.environment.rules.forestCover, 3);
+});

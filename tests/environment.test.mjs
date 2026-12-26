@@ -126,3 +126,12 @@ test("本机表校验覆盖默认挂载、专精引用、装备数值和可显�
   }
   assert.throws(() => validateUnitData({ ...sample(), artillerySmoke: { 3: { r: bad } } }), /炮击烟幕/);
 });
+
+test("本机换表不继承上一份目录绑定的战斗卡", async t => {
+  online(t);
+  const a = await site.loadSiteEnvironment();
+  const armed = { ...a, capabilities: { ...a.capabilities, combat: true } };
+  const b = await bindLocalUnits(armed, bytes(sample()));
+  assert.deepEqual(b.capabilities, { planning: true, replay: true, combat: false });
+  assert.equal(armed.capabilities.combat, true);
+});

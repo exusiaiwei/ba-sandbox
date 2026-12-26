@@ -347,8 +347,13 @@ function bindShots(raw: RawReplay, catalog: ReplayCatalog, mapH: number, units: 
   return { shots, smokes, artySmokes };
 }
 
+export function checkReplayProfile(header: ReplayHeader) {
+  if (header.modName || header.modVersion) throw new Error("录像声明了独立扩展，缺少匹配的复盘环境，不能沿用站点规则");
+}
+
 /** 用所选目录和地图绑定同一份解码数据。只共享只读关键帧，投影、玩家统计和单位查询各自独立。 */
 export function bindReplay(raw: RawReplay, catalog: ReplayCatalog, mapH: number, caps: readonly Cap[] = []): ParsedReplay {
+  checkReplayProfile(raw.header);
   const { matchStartSec, records, transformFrames, caps: rawCaps, buildingDestroys: rawBldDestroys } = raw;
   const finalDuration = raw.header.durationMs;
   const specNames = new Map(catalog.specs.map(s => [s.id, s.shortZh]));
