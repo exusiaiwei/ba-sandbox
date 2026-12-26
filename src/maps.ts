@@ -1,6 +1,14 @@
 // 地图清单与资源加载。格式说明见 scripts/build_maps.py。
 import { assetUrl } from "./assets.ts";
-import type { BuildingType, TreeType } from "./scenery";
+import type { BuildingType } from "./buildings.ts";
+
+export interface TreeType {
+  name: string;
+  height: number;
+  radius: number;
+  kind: "broadleaf" | "birch" | "conifer" | "bush";
+  fall: boolean;
+}
 
 export interface MapEntry {
   slug: string;

@@ -2,83 +2,16 @@
 // 数据来自游戏的摆放表，外形只用包围盒和简单几何体，不用游戏模型。
 import * as THREE from "three";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
-import type { HeightField, RubbleFootprint } from "./heightfield";
+import type { HeightField } from "./heightfield";
 import { detailedCrown } from "./canopy";
 import { grassTexture } from "./grass";
 import { facadeStyle, wallBase, FACADE_VERTEX, FACADE_FRAG } from "./facade";
 import type { Layers } from "./view";
-import { mapAsset, type MapInfo, type MapSource } from "./maps";
-
-export type BuildingShape = "box" | "cyl" | "sphere";
-
-export interface BuildingType {
-  name: string;
-  cls: string;
-  /** 体块：中心 xyz、半尺寸 xyz（预制体局部坐标，已换算到沙盘坐标系） */
-  boxes: number[][];
-  /** false 表示不可驻军的大型实心构筑物（油罐、气罐、集装箱、城墙等）；缺省为 true */
-  enterable?: boolean;
-  /** 几何体外形，缺省为 "box" */
-  shape?: BuildingShape;
-  /** 游戏实测完整态观察点高度（ShootPosition 或碰撞盒中点，预制体局部米） */
-  eye?: number;
-  /** 完整态步兵容量 */
-  cap?: number;
-  /** 建筑结构耐久 */
-  dur?: number;
-  /** 塌后真实残骸碰撞盒高度（预制体局部米） */
-  ruinH?: number;
-  /** 塌后残骸观察点高度（预制体局部米；0 = 不可进人废墟） */
-  ruinEye?: number;
-  /** 塌后残骸步兵容量 */
-  ruinCap?: number;
-  /** 塌后是否仍可进人（游戏内 82/91 种可进人，船/堡垒/飞机等 9 种不可进人） */
-  ruinEnterable?: boolean;
-}
-
-export interface BuildingHit {
-  idx: number;
-  x: number;
-  y: number;
-  /** 完整态最高体块的世界顶高 */
-  top: number;
-  /** 完整态楼高（离地米） */
-  intactH: number;
-  /** 塌后真实残骸高度（离地米，供 LOS 遮挡） */
-  ruinH: number;
-  /** 当前状态下供兵模落脚的可视高度（离地米；不可进人时为 0） */
-  standH: number;
-  /** 当前真实视野眼高（离地米；不可进人时为 0） */
-  eye: number;
-  /** 完整态真实视野眼高（离地米） */
-  intactEye: number;
-  /** 塌后真实视野眼高（离地米；不可进人废墟为 0） */
-  ruinEye: number;
-  cap: number;
-  intactCap: number;
-  ruinCap: number;
-  dur: number;
-  dist: number;
-  name: string;
-  /** 完整态是否可进人 */
-  enterable: boolean;
-  /** 塌后是否仍可进人 */
-  ruinEnterable: boolean;
-  /** 当前状态是否可驻守 */
-  canEnterNow: boolean;
-  /** 游戏内是否带 RemainInitializer（可真实倒塌） */
-  gameDestructible: boolean;
-  destroyed: boolean;
-  footprints: RubbleFootprint[];
-}
-
-export interface TreeType {
-  name: string;
-  height: number;
-  radius: number;
-  kind: "broadleaf" | "birch" | "conifer" | "bush";
-  fall: boolean;
-}
+import { mapAsset, type MapInfo, type MapSource, type TreeType } from "./maps";
+import { BuildingIndex, garrisonHeights, readBuildings, type BuildingOptions, type BuildingShape } from "./buildings.ts";
+import type { Mark } from "./scene-contract.ts";
+export type { BuildingHit, BuildingShape, BuildingType } from "./buildings.ts";
+export type { TreeType } from "./maps.ts";
 
 /** 楼体颜色（sRGB）：墙、原屋顶、日间沙盘屋顶 */
 const BUILDING_COLORS: Record<string, [string, string, string]> = {
@@ -222,14 +155,11 @@ export async function loadScenery(info: MapInfo, signal?: AbortSignal, source?: 
 
 export class Scenery {
   readonly group = new THREE.Group();
-  private buildings: { buckets: ShapeBucket[]; src: Float32Array; types: BuildingType[]; count: number } | null = null;
+  private buildings: { buckets: ShapeBucket[]; index: BuildingIndex } | null = null;
   private trees: { meshes: THREE.InstancedMesh[]; slots: { mesh: THREE.InstancedMesh; idx: Int32Array }[] } | null = null;
   private treeShapes = new Map<string, { near: THREE.BufferGeometry; far: THREE.BufferGeometry }>();
   private leafGrain = grassTexture();
   private treeData: { x: Float32Array; y: Float32Array; w: Float32Array; h: Float32Array; t: Uint8Array; types: TreeType[] } | null = null;
-  private destroyed = new Set<number>();
-  private destroyedSig = "";
-  private destroyedFootprints: RubbleFootprint[] = [];
   private hf: HeightField | null = null;
   private exag = 1;
   private brief = { value: false };
@@ -262,9 +192,6 @@ export class Scenery {
     this.buildings = null;
     this.trees = null;
     this.treeData = null;
-    this.destroyed.clear();
-    this.destroyedSig = "";
-    this.destroyedFootprints = [];
   }
 
   async load(info: MapInfo, hf: HeightField, exag: number, signal?: AbortSignal, source?: MapSource) {
@@ -289,7 +216,7 @@ export class Scenery {
     this.dispose();
     this.hf = hf;
     this.exag = exag;
-    if (data.buildings) this.makeBuildings(new Float32Array(data.buildings), info.buildings!.types);
+    if (data.buildings) this.makeBuildings(new BuildingIndex(readBuildings(info, data.buildings), hf));
     if (data.trees) this.makeTrees(data.trees, info, info.trees!.types);
   }
 
@@ -340,210 +267,40 @@ export class Scenery {
     if (this.trees) this.layoutTrees();
   }
 
-  hasBuilding(idx: number): boolean {
-    return !!this.buildings && idx >= 0 && idx < this.buildings.count;
+  hasBuilding(idx: number) {
+    return this.buildings?.index.hasBuilding(idx) ?? false;
   }
 
-  /** 同步被摧毁的建筑集合：坍塌为低矮焦黑废墟并返回足迹供 HeightField 抹平障碍高度 */
-  setDestroyed(indices: Iterable<number>): { changed: boolean; footprints: RubbleFootprint[]; sig: string } {
-    const valid: number[] = [];
-    const count = this.buildings?.count ?? 0;
-    for (const idx of indices) {
-      if (Number.isInteger(idx) && idx >= 0 && idx < count) valid.push(idx);
-    }
-    valid.sort((a, b) => a - b);
-    const uniq: number[] = [];
-    for (const idx of valid) if (uniq.length === 0 || uniq[uniq.length - 1] !== idx) uniq.push(idx);
-    const sig = uniq.join(",");
-    if (sig === this.destroyedSig) return { changed: false, footprints: this.destroyedFootprints, sig };
-
-    this.destroyed = new Set(uniq);
-    this.destroyedSig = sig;
-    this.destroyedFootprints = [];
-    for (const idx of uniq) this.destroyedFootprints.push(...this.footprintsOf(idx));
-    if (this.buildings) this.layoutBuildings();
-    return { changed: true, footprints: this.destroyedFootprints, sig };
+  setDestroyed(indices: Iterable<number>) {
+    const result = this.buildings?.index.setDestroyed(indices) ?? { changed: false, footprints: [], sig: "" };
+    if (result.changed) this.layoutBuildings();
+    return result;
   }
 
-  /** 计算某栋建筑完整态与塌后残骸态的真实高度、视野眼高与容量参数 */
-  private metricsOf(idx: number, refX?: number, refY?: number) {
-    const { src, types } = this.buildings!;
-    const i = idx * 8;
-    const t = types[src[i + 7]];
-    const px = src[i], pz = src[i + 1], baseWorld = src[i + 2], sy = src[i + 5];
-    const hf = this.hf!;
-    const g0 = hf.ground(refX ?? px, refY ?? pz);
-    const baseOff = baseWorld - g0;
-    let localTop = 0;
-    for (const [, cy, , , hy] of t.boxes) {
-      const top = cy + hy;
-      if (top > localTop) localTop = top;
-    }
-    const intactH = Math.max(0, baseOff + sy * localTop);
-    const enterable = t.enterable !== false;
-    const gameDestructible = enterable && t.ruinH !== undefined;
-    const intactEye = enterable
-      ? (t.eye !== undefined ? Math.max(1.6, baseOff + sy * t.eye) : Math.max(1.6, intactH * 0.5))
-      : 0;
-    const ruinEnterable = enterable && (t.ruinEnterable ?? false);
-    const rubbleHeight = hf.rules.rubbleHeight;
-    const ruinH = gameDestructible
-      ? Math.max(1.0, baseOff + sy * t.ruinH!)
-      : rubbleHeight;
-    const ruinEye = ruinEnterable
-      ? (t.ruinEye !== undefined ? Math.max(1.6, baseOff + sy * t.ruinEye) : Math.max(1.6, ruinH * 0.5))
-      : 0;
-    const intactCap = enterable ? (t.cap ?? 0) : 0;
-    const ruinCap = ruinEnterable ? (t.ruinCap ?? intactCap) : 0;
-    const dur = enterable ? (t.dur ?? 0) : 0;
-    const destroyed = this.destroyed.has(idx);
-    const visualRuinH = ruinH <= rubbleHeight
-      ? rubbleHeight
-      : Math.max(rubbleHeight + 0.5, Math.min(ruinH, intactH * 0.88));
-    const canEnterNow = enterable && (!destroyed || ruinEnterable);
-    const standH = !destroyed ? intactH : ruinEnterable ? visualRuinH : 0;
-    const eye = canEnterNow ? (destroyed ? ruinEye : intactEye) : 0;
-    const cap = canEnterNow ? (destroyed ? ruinCap : intactCap) : 0;
-    return {
-      intactH, ruinH, visualRuinH, standH,
-      eye, intactEye, ruinEye,
-      cap, intactCap, ruinCap, dur,
-      enterable, ruinEnterable, canEnterNow, gameDestructible, destroyed,
-    };
+  isDestroyedAt(x: number, y: number) {
+    return this.buildings?.index.isDestroyedAt(x, y) ?? false;
   }
 
-  /** 判断某坐标是否处于已摧毁建筑的废墟范围内 */
-  isDestroyedAt(x: number, y: number): boolean {
-    for (const f of this.destroyedFootprints) {
-      const dx = x - f.wx, dz = y - f.wz;
-      const lx = dx * f.c - dz * f.s, lz = dx * f.s + dz * f.c;
-      if (Math.abs(lx) <= f.hx + 4 && Math.abs(lz) <= f.hz + 4) return true;
-    }
-    return false;
+  garrisonAt(x: number, y: number) {
+    return this.buildings?.index.garrisonAt(x, y) ?? null;
   }
 
-  /** 查询某坐标上可供步兵驻守（或刚塌毁）的建筑状态，用于精确读取游戏 ShootPosition 观察高度 */
-  garrisonAt(x: number, y: number): BuildingHit | null {
-    return this.findBuilding(x, y, 10, { includeNonEnterable: false, includeDestroyed: true });
+  garrisonEye(mark: Pick<Mark, "pts" | "roof">) {
+    return garrisonHeights(this.buildings?.index, mark).eye;
   }
 
-  private footprintsOf(idx: number): RubbleFootprint[] {
-    if (!this.buildings || idx < 0 || idx >= this.buildings.count) return [];
-    const { src, types } = this.buildings;
-    const i = idx * 8;
-    const t = types[src[i + 7]];
-    if (!t) return [];
-    const m = this.metricsOf(idx);
-    const px = src[i], pz = src[i + 1], yaw = src[i + 3];
-    const sx = src[i + 4], sy = src[i + 5], sz = src[i + 6];
-    const c = Math.cos(yaw), s = Math.sin(yaw);
-    const shape = t.shape ?? "box";
-    const out: RubbleFootprint[] = [];
-    for (const [cx, , cz, hx, hy, hz] of t.boxes) {
-      if (hy * sy < 0.8) continue;
-      out.push({
-        wx: px + c * sx * cx + s * sz * cz,
-        wz: pz - s * sx * cx + c * sz * cz,
-        c, s,
-        hx: hx * sx,
-        hz: hz * sz,
-        shape,
-        ruinH: m.ruinH,
-      });
-    }
-    return out;
+  standHeight(mark: Pick<Mark, "pts" | "roof">) {
+    return garrisonHeights(this.buildings?.index, mark).standH;
   }
 
-  /**
-   * 找离 (x, y) 最近的建筑体块：点到体块轮廓（考虑朝向）的距离不超过 R 米就算。
-   * 默认匹配“当前可进人”的建筑（完整可进人建筑 + 塌后仍可进人的残骸，供步兵吸附）；
-   * 拆楼工具传入 includeNonEnterable / includeDestroyed。
-   */
-  findBuilding(
-    x: number,
-    y: number,
-    R: number,
-    opts?: { includeNonEnterable?: boolean; includeDestroyed?: boolean; exclude?: ReadonlySet<number> },
-  ): BuildingHit | null {
-    if (!this.buildings) return null;
-    const { src, types } = this.buildings;
-    const allowNonEnterable = opts?.includeNonEnterable ?? false;
-    const allowDestroyed = opts?.includeDestroyed ?? false;
-    const exclude = opts?.exclude;
-    let best: { idx: number; x: number; y: number; top: number; dist: number; name: string } | null = null;
-    let hit = -1;
-
-    for (let i = 0; i < src.length; i += 8) {
-      const px = src[i], pz = src[i + 1];
-      if (Math.abs(px - x) > 300 || Math.abs(pz - y) > 300) continue;
-      const t = types[src[i + 7]];
-      if (!t) continue;
-      const enterable = t.enterable !== false;
-      if (!allowNonEnterable && !enterable) continue;
-      const bIdx = i >> 3;
-      if (exclude?.has(bIdx)) continue;
-      const destroyed = this.destroyed.has(bIdx);
-      const ruinEnterable = enterable && (t.ruinEnterable ?? false);
-      if (!allowDestroyed && destroyed && !ruinEnterable) continue;
-
-      const yaw = src[i + 3], c = Math.cos(yaw), s = Math.sin(yaw);
-      const sx = src[i + 4], sy = src[i + 5], sz = src[i + 6];
-      const round = t.shape === "cyl" || t.shape === "sphere";
-      for (const [cx, cy, cz, hx, hy, hz] of t.boxes) {
-        if (hy * sy < 1.5) continue;
-        const wx = px + c * sx * cx + s * sz * cz, wz = pz - s * sx * cx + c * sz * cz;
-        const dx = x - wx, dz = y - wz;
-        const lx = dx * c - dz * s, lz = dx * s + dz * c;
-        let d: number;
-        if (round) {
-          const rx = Math.max(hx * sx, 0.5), rz = Math.max(hz * sz, 0.5);
-          const normR = Math.hypot(lx / rx, lz / rz);
-          d = normR <= 1 ? 0 : (normR - 1) * Math.min(rx, rz);
-        } else {
-          d = Math.hypot(Math.max(Math.abs(lx) - hx * sx, 0), Math.max(Math.abs(lz) - hz * sz, 0));
-        }
-        if (d <= R && (!best || d < best.dist)) {
-          best = { idx: bIdx, x: wx, y: wz, top: src[i + 2] + sy * (cy + hy), dist: d, name: t.name };
-          hit = i;
-        }
-      }
-    }
-    if (!best || hit < 0) return null;
-    // 一栋楼由多个体块组成（裙楼 + 塔楼），取该栋楼最高那块的中心和顶高
-    const t = types[src[hit + 7]], yaw = src[hit + 3], c = Math.cos(yaw), s = Math.sin(yaw);
-    const sx = src[hit + 4], sy = src[hit + 5], sz = src[hit + 6];
-    for (const [cx, cy, cz, , hy] of t.boxes) {
-      const top = src[hit + 2] + sy * (cy + hy);
-      if (top > best.top) {
-        best = { ...best, top, x: src[hit] + c * sx * cx + s * sz * cz, y: src[hit + 1] - s * sx * cx + c * sz * cz };
-      }
-    }
-    const m = this.metricsOf(best.idx, best.x, best.y);
-    return {
-      ...best,
-      intactH: m.intactH,
-      ruinH: m.ruinH,
-      standH: m.standH,
-      eye: m.eye,
-      intactEye: m.intactEye,
-      ruinEye: m.ruinEye,
-      cap: m.cap,
-      intactCap: m.intactCap,
-      ruinCap: m.ruinCap,
-      dur: m.dur,
-      enterable: m.enterable,
-      ruinEnterable: m.ruinEnterable,
-      canEnterNow: m.canEnterNow,
-      gameDestructible: m.gameDestructible,
-      destroyed: m.destroyed,
-      footprints: this.footprintsOf(best.idx),
-    };
+  findBuilding(x: number, y: number, radius: number, opts?: BuildingOptions) {
+    return this.buildings?.index.findBuilding(x, y, radius, opts) ?? null;
   }
 
   // ---------- 建筑 ----------
 
-  private makeBuildings(src: Float32Array, types: BuildingType[]) {
-    const count = src.length >> 3;
+  private makeBuildings(index: BuildingIndex) {
+    const { src, types, count } = index.data;
     const byShape: Record<BuildingShape, { bIdx: number[]; boxIdx: number[] }> = {
       box: { bIdx: [], boxIdx: [] },
       cyl: { bIdx: [], boxIdx: [] },
@@ -609,12 +366,13 @@ export class Scenery {
       });
     }
 
-    this.buildings = { buckets, src, types, count };
+    this.buildings = { buckets, index };
     this.layoutBuildings();
   }
 
   private layoutBuildings() {
-    const { buckets, src, types } = this.buildings!;
+    const { buckets, index } = this.buildings!;
+    const { src, types } = index.data;
     const e = this.exag;
     const hf = this.hf!;
     const rubbleHeight = hf.rules.rubbleHeight;
@@ -637,9 +395,9 @@ export class Scenery {
         const wz = z - s * sx * cx + c * sz * cz;
         const o = k * 16;
 
-        if (this.destroyed.has(bi)) {
+        if (index.isDestroyed(bi)) {
           dayRoof.setXYZ(k, 0, 0, 0);
-          const m = this.metricsOf(bi);
+          const m = index.metricsOf(bi);
           if (m.ruinH <= rubbleHeight) {
             const g = hf.ground(wx, wz);
             const ax = sx * 2 * hx * 1.04, az = sz * 2 * hz * 1.04;

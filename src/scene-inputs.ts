@@ -1,6 +1,6 @@
 // 规划图和本地试验使用相同的战场输入，独立于 UI、回放和房间。
 import type { SmokePuff } from "./heightfield.ts";
-import type { Mark } from "./store.ts";
+import type { Mark } from "./scene-contract.ts";
 
 /** 默认单团烟幕半径（引擎 m，界面直径 180 m） */
 export const DEFAULT_SMOKE_R = 45;
@@ -32,6 +32,13 @@ type Buildings = {
   }): { idx: number } | null | undefined;
 };
 
+/** 旧方案可能没有建筑编号，恢复建筑时与生成遮挡时使用同一个坐标回退。 */
+export function rubbleIndex(mark: Mark, buildings: Buildings) {
+  return mark.bldIdx !== undefined && buildings.hasBuilding(mark.bldIdx)
+    ? mark.bldIdx
+    : buildings.findBuilding(...mark.pts[0], 25, { includeNonEnterable: true, includeDestroyed: true })?.idx;
+}
+
 /** 仅处理本场景的标记。空列表也要产生空输入，以便撤销最后一团烟或一栋废墟。 */
 export function planningInputs(marks: readonly Mark[], buildings?: Buildings) {
   const smokes: SmokePuff[] = [];
@@ -41,9 +48,7 @@ export function planningInputs(marks: readonly Mark[], buildings?: Buildings) {
       for (const puff of smokePuffs(mark.pts, mark.r ?? DEFAULT_SMOKE_R)) smokes.push(puff);
     } else if (mark.type === "rubble") {
       if (!buildings) throw new Error("缺少该地图的建筑索引，无法解析废墟");
-      const idx = mark.bldIdx !== undefined && buildings.hasBuilding(mark.bldIdx)
-        ? mark.bldIdx
-        : buildings.findBuilding(...mark.pts[0], 25, { includeNonEnterable: true, includeDestroyed: true })?.idx;
+      const idx = rubbleIndex(mark, buildings);
       if (idx !== undefined) rubbleIds.push(idx);
     }
   }
