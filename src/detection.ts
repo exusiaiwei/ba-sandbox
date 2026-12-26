@@ -2,7 +2,7 @@
 import { FOREST, type HeightField, type VisionRules } from "./heightfield.ts";
 
 export function targetVisibility(
-  hf: HeightField, x: number, y: number, stealth: number,
+  hf: Pick<HeightField, "rules" | "cover">, x: number, y: number, stealth: number,
   airborne: boolean, inBuilding: boolean, firing: boolean,
 ): number {
   const rules = hf.rules;

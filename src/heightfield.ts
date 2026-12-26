@@ -55,6 +55,8 @@ export interface ViewshedResult {
 }
 
 export interface LosOptions {
+  /** 仅本次查询叠加的烟幕。与场景烟幕相交的部分只计一次。 */
+  extraSmokes?: readonly SmokePuff[];
   clearA?: number;
   clearB?: number;
   /** 起点/终点驻楼时的精确自身建筑足迹，避免大跨度/高层建筑屋顶反向遮挡进出视线 */
@@ -504,7 +506,7 @@ export class HeightField {
     if (ignoreA) [aMinX, aMaxX, aMinY, aMaxY] = footprintsBounds(ignoreA, igPad);
     if (ignoreB) [bMinX, bMaxX, bMinY, bMaxY] = footprintsBounds(ignoreB, igPad);
     const ignoreForest = opts.ignoreForest ?? false;
-    const hasSmokes = this.smokes.length > 0;
+    const hasSmokes = this.smokes.length > 0 || !!opts.extraSmokes?.length;
 
     // 地形和建筑按相同的水平分段双向采样，保留原有的边缘容差和地图遮挡位置。
     const n = Math.max(2, Math.ceil(dist));
@@ -544,7 +546,8 @@ export class HeightField {
           }
         }
       }
-      if (hasSmokes && this.smokeAt(x, y) && g + this.rules.smokeHeight > ray) {
+      if (hasSmokes && g + this.rules.smokeHeight > ray &&
+          (this.smokeAt(x, y) || (opts.extraSmokes && this.smokeAt(x, y, opts.extraSmokes)))) {
         smokeMeters += ds;
         if (firstSmokeAt === null && smokeMeters > 0.5) firstSmokeAt = s;
       }

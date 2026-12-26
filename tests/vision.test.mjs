@@ -238,3 +238,15 @@ test("回放两端使用实录机高加机身半高，不重复避障，升降�
   assert.equal(ray.mock.calls[0].arguments[3], ui.eye);
   assert.equal(ray.mock.calls[1].arguments[2], ui.eye);
 });
+
+test("单次查询可以叠加临时烟幕，重叠只计一次且不改变场景", () => {
+  const hf = field([]);
+  const puff = { x: 110, y: 4, r: 25 };
+  const clear = hf.lineOfSight(A, B);
+  const local = hf.lineOfSight(A, B, 2, 2, { extraSmokes: [puff] });
+  assert.equal(local.blockedBy, "烟幕");
+  assert.deepEqual(hf.lineOfSight(A, B), clear);
+  hf.setSmokes([puff]);
+  assert.deepEqual(hf.lineOfSight(A, B), local);
+  assert.deepEqual(hf.lineOfSight(A, B, 2, 2, { extraSmokes: [puff] }), local);
+});
