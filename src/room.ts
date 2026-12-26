@@ -57,6 +57,7 @@ export class Room {
   onStopFollow: (() => void) | null = null;
   /** 地图 slug → 显示名 */
   mapName: (slug: string) => string = (s) => s;
+  planningSlug?: () => string;
   private privateReplay = false;
   private lastCam = "";
   private pendingCam: string | null = null;
@@ -122,7 +123,11 @@ export class Room {
     this.lastCam = "";
   }
 
+  private detach?: () => void;
+
   private attach() {
+    this.detach?.();
+    this.detach = undefined;
     const aw = this.awareness;
     this.stopFollow();
     this.hideToast();
@@ -132,15 +137,23 @@ export class Room {
       this.onPeers?.([]);
       return;
     }
-    aw.setLocalStateField("user", { name: this.name, color: this.color });
+    aw.setLocalState({ user: { name: this.name, color: this.color } });
     if (!this.privateReplay) aw.setLocalStateField("map", this.slug());
     this.summonSeen.clear();
-    this.store.provider?.on("sync", () => this.renderLecture());
-    aw.on("change", () => {
+    const provider = this.store.provider!;
+    const sync = () => this.renderLecture();
+    const update = () => {
       this.emitPeers();
       this.watchPeers();
       this.renderMembers();
-    });
+    };
+    this.detach = () => {
+      provider.off("sync", sync);
+      aw.off("change", update);
+    };
+    provider.on("sync", sync);
+    aw.on("change", update);
+    update();
   }
 
   /** 地图切换后告诉别人自己在哪张图 */
@@ -282,15 +295,13 @@ export class Room {
     const k = this.store.room?.key;
     if (!k) return "";
     const u = new URL(location.href);
-    u.hash = `${this.slug()};room=${k}`;
+    u.hash = `${this.planningSlug?.() ?? this.slug()};room=${k}`;
     return u.href;
   }
 
   async create(carry: boolean) {
     const marks = carry ? this.store.forMap(this.slug()) : [];
-    this.currentTitle = "私密房间";
-    await this.store.joinRoom(newRoomKey(), marks);
-    this.onRoomChange?.();
+    await this.connect(newRoomKey(), "私密房间", marks);
   }
 
   async createPublic(title: string, carry: boolean) {
@@ -303,9 +314,7 @@ export class Room {
       });
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const d = (await r.json()) as { key: string; title: string };
-      this.currentTitle = d.title;
-      await this.store.joinRoom(d.key, marks);
-      this.onRoomChange?.();
+      await this.connect(d.key, d.title, marks);
     } catch (e) {
       alert(`创建公开房间失败：未连接同步服务（${(e as Error).message}）`);
     }
@@ -315,7 +324,7 @@ export class Room {
     const listEl = document.getElementById("roomLobbyList");
     if (!listEl) return;
     try {
-      const r = await fetch(new URL("ws/lobby", location.href), { cache: "no-store" });
+      const r = await fetch(new URL("ws/lobby?protocol=2", location.href), { cache: "no-store" });
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const d = (await r.json()) as { rooms?: LobbyRoom[] };
       this.lobbyRooms = d.rooms ?? [];
@@ -335,7 +344,7 @@ export class Room {
         .map((rm) => {
           const onlineTxt = rm.online > 0 ? `<span class="online">${rm.online} 人在线</span>` : `<span>空闲</span>`;
           const rpTxt = rm.replay
-            ? ` · 复盘${rm.replay.mapSlug ? ` ${esc(this.mapName(rm.replay.mapSlug))}` : ""}${rm.replay.fightId ? ` #${rm.replay.fightId}` : ""}`
+            ? ` · 复盘${rm.replay.mapSlug ? ` ${esc(this.mapName(rm.replay.mapSlug))}` : ""}${rm.replay.fightId ? ` #${esc(String(rm.replay.fightId))}` : ""}`
             : "";
           return `<div class="lobby-row">
             <div class="lobby-info">
@@ -353,9 +362,18 @@ export class Room {
 
   async join(key: string, title = "") {
     if (this.store.room?.key === key) return;
-    this.currentTitle = title || this.lobbyRooms.find((x) => x.key === key)?.title || "";
-    await this.store.joinRoom(key);
-    this.onRoomChange?.();
+    await this.connect(key, title || this.lobbyRooms.find((x) => x.key === key)?.title || "");
+  }
+
+  private async connect(key: string, title: string, marks: Mark[] = []) {
+    try {
+      await this.store.joinRoom(key, marks);
+      this.currentTitle = title;
+      this.renderPanel();
+      this.onRoomChange?.();
+    } catch (e) {
+      if ((e as Error).name !== "AbortError") alert("未加入房间，当前方案已保留。 " + (e as Error).message);
+    }
   }
 
   leave() {
@@ -460,7 +478,7 @@ export class Room {
 
   private renderStatus() {
     const s = this.store.status;
-    const text = { local: "本地方案", connecting: "连接中…", connected: "已连接", disconnected: "已断开，重连中…" }[s];
+    const text = { local: "本地方案", connecting: "连接中…", connected: "已连接", disconnected: "已断开，重连中…", obsolete: "实例已变更，请导出后重新加入" }[s] + (s === "connected" && this.store.readOnly ? " · 只读" : "");
     $("roomStatus").textContent = text;
     $("roomBtn").dataset.status = s;
     $("roomBtn").title = this.store.room ? `房间：${text}` : "多人房间";
@@ -470,15 +488,15 @@ export class Room {
     const { isLecturer, watchingLecture, lectureReady, provider } = this.store;
     const btn = $<HTMLButtonElement>("lectureToggle");
     btn.hidden = watchingLecture;
-    btn.disabled = (this.privateReplay && !isLecturer) || !lectureReady || !provider?.synced;
+    btn.disabled = this.store.readOnly || (this.privateReplay && !isLecturer) || !lectureReady || !provider?.synced;
     const label = isLecturer ? "结束讲解" : "开始讲解";
     if (btn.textContent !== label) btn.textContent = label;
     btn.classList.toggle("primary", !isLecturer);
     const hint = $("lectureHint");
-    const text = isLecturer ? "你是讲解师 · 由你控制回放与镜头"
+    const text = isLecturer ? this.store.shared ? "你是讲解师 · 控制复盘进度与镜头" : "你是讲解师 · 控制规划镜头"
       : watchingLecture ? `讲解师 · ${this.peer(this.store.lecturer!)?.name ?? "连接中…"}`
       : !provider?.synced ? "等待房间连接…" : !lectureReady ? "当前服务器未启用讲解式"
-      : "讲解师控制回放，其他人自动跟随镜头";
+      : this.store.shared ? "讲解师控制复盘进度与镜头" : "其他成员可跟随讲解师的规划镜头";
     if (hint.textContent !== text) hint.textContent = text;
     $("roomSummon").hidden = this.privateReplay || isLecturer || watchingLecture;
   }
@@ -524,7 +542,7 @@ export class Room {
     bar.classList.toggle("detached", detached);
     const title = isLecturer ? "讲解式 · 你是讲解师"
       : watchingLecture ? `讲解师 · ${this.peer(lecturer!)?.name ?? "连接中…"}` : `正在跟随 ${p!.name}`;
-    const hint = isLecturer ? "你控制回放与镜头" : detached ? "自由观察 · 进度同步"
+    const hint = isLecturer ? this.store.shared ? "你控制复盘与镜头" : "你控制规划镜头" : detached ? "自由观察"
       : watchingLecture ? "拖动或按 Esc 暂离镜头" : "拖动画面或按 Esc 退出";
     const action = isLecturer ? "结束讲解" : detached ? "跟回讲解师" : watchingLecture ? "自由观察" : "退出跟随";
     for (const [selector, text] of [["span", title], ["small", hint], ["button", action]]) {

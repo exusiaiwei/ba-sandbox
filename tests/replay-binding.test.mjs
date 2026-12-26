@@ -63,3 +63,13 @@ test("错误地图、错配修订、共享换表均被拒绝，缺失单位不�
   assert.equal(shared.raw, null);
   assert.throws(() => rebindReplayUnits(shared, local), /本机复盘/);
 });
+
+test("指定表共享需要完全匹配协商环境与地图，加入后不能单独换表", () => {
+  const grant = { replayId: "session", envId: local.envId, mapSlug: map.slug, mapRevision: "D", fileId: "recording" };
+  const shared = bindReplayScene(recording, local, map, false, grant);
+  assert.equal(trackUnitDef(shared.parsed.units[0]).name, "B");
+  assert.equal(shared.raw, null);
+  assert.throws(() => rebindReplayUnits(shared, site), /本机复盘/);
+  assert.throws(() => bindReplayScene(recording, site, map, false, grant), /不匹配/);
+  assert.throws(() => bindReplayScene(recording, local, map, false, { ...grant, mapRevision: "other" }), /不匹配/);
+});
