@@ -1,26 +1,78 @@
 import { createHash } from "node:crypto";
-import { readFileSync, readdirSync } from "node:fs";
-import { relative, join, sep } from "node:path";
+import { readFileSync, readdirSync, statSync } from "node:fs";
+import { dirname, relative, join, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
+import { SITE_PROFILE, type SiteManifest } from "./src/environment.ts";
+import type { MapEntry, MapInfo } from "./src/maps.ts";
+import { DEFAULT_VISION_RULES } from "./src/vision-rules.ts";
+import { validateUnitData } from "./src/catalog-validation.ts";
 
-// 只给随镜像发布的数据生成版本号。单张地图更新不会让其他地图的缓存失效。
-function dataVersions() {
+const root = dirname(fileURLToPath(import.meta.url));
+const dir = join(root, "public");
+const revision = (content: string | Buffer) =>
+  createHash("sha256").update(content).digest("hex").slice(0, 16);
+const json = (file: string) => JSON.parse(readFileSync(join(dir, file), "utf8"));
+
+// 按文件内容生成修订，构建与开发入口复用。单图修订包括地形、地物、占点和导航数据。
+function siteData() {
   const versions: Record<string, string> = {};
   const files = ["units.json"];
-  for (const dir of ["maps", "models"]) {
-    for (const entry of readdirSync(`public/${dir}`, { recursive: true, withFileTypes: true })) {
-      if (entry.isFile()) files.push(relative("public", join(entry.parentPath, entry.name)).split(sep).join("/"));
+  for (const folder of ["maps", "models", "game/labels"]) {
+    if (folder === "game/labels" && !statSync(join(dir, folder, "index.json"), { throwIfNoEntry: false })?.isFile()) continue;
+    for (const entry of readdirSync(join(dir, folder), { recursive: true, withFileTypes: true })) {
+      const file = join(entry.parentPath, entry.name);
+      if (entry.isFile() || (entry.isSymbolicLink() && statSync(file, { throwIfNoEntry: false })?.isFile())) {
+        files.push(relative(dir, file).split(sep).join("/"));
+      }
     }
   }
-  for (const file of files.sort()) {
-    versions[file] = createHash("sha256").update(readFileSync(`public/${file}`)).digest("hex").slice(0, 16);
+  for (const file of files.sort()) versions[file] = revision(readFileSync(join(dir, file)));
+  const resources = (prefix: string) => files.filter(f => f.startsWith(prefix)).map(f => [f, versions[f]]);
+  const implementation = (...src: string[]) => src.map(f => revision(readFileSync(join(root, "src", f))));
+  const required = (file: string) => {
+    if (!versions[file]) throw new Error(`缺少环境资源 ${file}`);
+  };
+
+  const units = validateUnitData(json("units.json"));
+  if (units.gameVersion !== SITE_PROFILE.gameVersion) throw new Error("站点单位表没有对应的正式版规则");
+  const mapRevisions: Record<string, string> = {};
+  for (const entry of json("maps/index.json") as MapEntry[]) {
+    const { slug } = entry;
+    if (!/^[a-z0-9-]+$/.test(slug) || mapRevisions[slug]) throw new Error(`地图标识无效或重复 ${slug}`);
+    const path = `maps/${slug}/`;
+    const info: MapInfo = json(path + "map.json");
+    if (slug !== info.slug || info.caps.length !== entry.caps || String(entry.size) !== String(info.size)) {
+      throw new Error(`地图索引与内容不匹配 ${slug}`);
+    }
+    for (const file of ["height.png", "landcover.png", "roads.bin", "navigation.bin"]) required(path + file);
+    if (info.tactical) required(path + "tactical.png");
+    if (info.buildings?.count) required(path + "buildings.bin");
+    if (info.trees?.count) required(path + "trees.bin");
+    mapRevisions[slug] = revision(JSON.stringify(resources(path)));
   }
-  return versions;
+  for (const model of Object.values(json("models/index.json") as Record<string, { file: string }>)) {
+    required("models/" + model.file);
+  }
+  // 外部挂载标牌可选；清单只能记录随构建发布的文件与内置军标。
+  const manifest: SiteManifest = {
+    ...SITE_PROFILE,
+    unitsRevision: versions["units.json"], mapIndexRevision: versions["maps/index.json"], mapRevisions,
+    mapSetRevision: revision(JSON.stringify([versions["maps/index.json"], Object.entries(mapRevisions).sort()])),
+    modelsRevision: revision(JSON.stringify(resources("models/"))),
+    iconsRevision: revision(JSON.stringify([implementation("icons.ts", "milsym.ts", "label-mask.ts"), resources("game/labels/")])),
+    rules: DEFAULT_VISION_RULES,
+    rulesRevision: revision(JSON.stringify(implementation(
+      "vision-rules.ts", "detection.ts", "heightfield.ts", "helicopter.ts", "fog-scan.ts", "units.ts",
+    ))),
+    decoderRevision: revision(JSON.stringify(implementation("replay-raw.ts", "replay.ts", "zip.ts", "unit-status.ts"))),
+  };
+  return { __DATA_VERSIONS__: JSON.stringify(versions), __SITE_ENVIRONMENT__: JSON.stringify(manifest) };
 }
 
 // base 用相对路径，GitHub Pages 子路径和自己的服务器都能直接放
-export default defineConfig(({ command }) => ({
-  define: { __DATA_VERSIONS__: JSON.stringify(command === "build" ? dataVersions() : {}) },
+export default defineConfig(() => ({
+  define: siteData(),
   base: "./",
   build: { target: "es2022", chunkSizeWarningLimit: 1500 },
   // 开发时 /ws 转给本机的同步服务（cd server && npm start），同时支持 HTTP（/ws/lobby、/ws/replays）与 WebSocket

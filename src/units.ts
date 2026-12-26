@@ -1,7 +1,7 @@
 // 单位库、改装解析与射程。数据见 scripts/build_units.py；距离都是引擎单位（和地图坐标一致），显示时乘 UI_SCALE。
-import type { AirLaunch } from "./cruise";
-import type { FlightAmmo } from "./flight";
-import type { HeightField } from "./heightfield";
+import type { AirLaunch } from "./cruise.ts";
+import type { FlightAmmo } from "./flight.ts";
+import type { HeightField } from "./heightfield.ts";
 import { assetUrl } from "./assets.ts";
 import { HELICOPTER_ALTITUDE, helicopterEye } from "./helicopter.ts";
 
