@@ -21,8 +21,19 @@ export function setupPlans(store: Store, site: Environment, replaying: () => boo
   let revision = 0;
   let active: string | undefined;
   const recoverNotes = () => !!store.shared && store.status === "obsolete";
+  const recover = el<HTMLButtonElement>("recoverNotes");
+  recover.onclick = () => {
+    const snapshot = store.interruptedNotes.at(-1);
+    if (!snapshot) return;
+    download(snapshot);
+    store.interruptedNotes.pop();
+    refresh();
+  };
   function refresh() {
     const id = ++revision;
+    recover.hidden = !store.interruptedNotes.length;
+    if (!recover.hidden) recover.querySelector("small")!.textContent =
+      "仅本标签页 · 余 " + store.interruptedNotes.length + " 份";
     const plan = store.localPlan;
     const blocked = replaying();
     el("planLibrary").hidden = !!store.room || blocked;

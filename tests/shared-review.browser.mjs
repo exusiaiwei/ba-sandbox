@@ -254,6 +254,15 @@ async function exercise() {
   }));
   await click(speaker, "rpExitBtn");
   assert.ok(await speaker.evaluate(() => sb.store.status === "obsolete" && sb.store.marks.size === 2));
+  // 先退出再导出也必须能取回被拒绝的批注，且不能混入原方案。
+  assert.ok(await speaker.evaluate(() => !document.getElementById("recoverNotes").hidden));
+  const recoveredFile = speaker.waitForEvent("download");
+  await click(speaker, "recoverNotes");
+  const recovered = JSON.parse(readFileSync(await (await recoveredFile).path()));
+  assert.deepEqual(recovered.marks, notes.marks);
+  assert.deepEqual(recovered.source, notes.source);
+  assert.ok(await speaker.evaluate(() => document.getElementById("recoverNotes").hidden));
+  assert.ok(!(await plan(speaker)).marks.some(m => m.label === "pending"));
   await speaker.evaluate(() => sb.room.leave());
   assert.ok(await speaker.evaluate(() => sb.store.status === "local" && sb.editor.writable && !sb.store.marks.size));
   await speaker.evaluate(key => sb.room.join(key), key);
