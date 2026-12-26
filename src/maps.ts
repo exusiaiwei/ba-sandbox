@@ -57,8 +57,8 @@ export async function loadIndex(): Promise<MapEntry[]> {
   return r.json();
 }
 
-async function bitmap(url: string): Promise<ImageBitmap> {
-  const r = await fetch(url);
+async function bitmap(url: string, signal: AbortSignal): Promise<ImageBitmap> {
+  const r = await fetch(url, { signal });
   if (!r.ok) throw new Error(`${url} 加载失败：${r.status}`);
   // 高程编码在像素里，必须关掉颜色管理和预乘
   return createImageBitmap(await r.blob(), { premultiplyAlpha: "none", colorSpaceConversion: "none" });
@@ -71,28 +71,49 @@ function pixels(img: ImageBitmap): Uint8ClampedArray {
   return g.getImageData(0, 0, img.width, img.height).data;
 }
 
-export async function loadMap(slug: string): Promise<MapData> {
+/** 成功后 tactical 位图归地图持有者，切出且不再复用地图时由持有者 close。 */
+export async function loadMap(slug: string, cancel?: AbortSignal): Promise<MapData> {
+  cancel?.throwIfAborted();
   const url = (file: string) => assetUrl(`maps/${slug}/${file}`);
-  const response = await fetch(url("map.json"));
+  const response = await fetch(url("map.json"), { signal: cancel });
   if (!response.ok) throw new Error(`地图信息加载失败（HTTP ${response.status}）`);
   const info: MapInfo = await response.json();
-  const [hImg, lcImg, tac, roadPatches] = await Promise.all([
-    bitmap(url("height.png")),
-    bitmap(url("landcover.png")),
-    info.tactical ? bitmap(url("tactical.png")) : Promise.resolve(null),
-    fetch(url("roads.bin")).then(async r => {
-      if (!r.ok) throw new Error("公路补充数据加载失败");
-      return new Uint32Array(await r.arrayBuffer());
-    }).catch(err => {
-      console.warn(err);
-      return new Uint32Array();
-    }),
-  ]);
+  cancel?.throwIfAborted();
+
+  const pending = new AbortController();
+  const signal = cancel ? AbortSignal.any([cancel, pending.signal]) : pending.signal;
+  const opened = new Set<ImageBitmap>();
+  const read = async (file: string) => {
+    const img = await bitmap(url(file), signal);
+    // createImageBitmap 不能中止，其他请求失败后它仍可能晚到。
+    if (signal.aborted) {
+      img.close();
+      signal.throwIfAborted();
+    }
+    opened.add(img);
+    return img;
+  };
   try {
-    return { info, ...decodeMapGrids(info, pixels(hImg), pixels(lcImg)), roadPatches, tactical: tac };
+    const [hImg, lcImg, tac, roadPatches] = await Promise.all([
+      read("height.png"),
+      read("landcover.png"),
+      info.tactical ? read("tactical.png") : null,
+      fetch(url("roads.bin"), { signal }).then(async r => {
+        if (!r.ok) throw new Error("公路补充数据加载失败");
+        return new Uint32Array(await r.arrayBuffer());
+      }).catch(err => {
+        signal.throwIfAborted();
+        console.warn(err);
+        return new Uint32Array();
+      }),
+    ]);
+    signal.throwIfAborted();
+    const grids = decodeMapGrids(info, pixels(hImg), pixels(lcImg));
+    if (tac) opened.delete(tac);
+    return { info, ...grids, roadPatches, tactical: tac };
   } finally {
-    hImg.close();
-    lcImg.close();
+    pending.abort();
+    for (const img of opened) img.close();
   }
 }
 

@@ -10,7 +10,7 @@ import type { Cap, MapInfo } from "./maps";
 import type { BuildingHit } from "./scenery";
 import { coversMap, estimateRoute, routeTime } from "./route";
 import { COLORS, type Mark } from "./store";
-import { observer, resolveUnit, RING_COLORS, unitDef, unitRings, type UnitDef } from "./units";
+import { observer, RING_COLORS, unitRings, type UnitCatalog, type UnitDef } from "./units";
 import { teamColor, type Team } from "./replay-colors";
 import { unitIcon } from "./icons";
 import { altitudeOf } from "./minis";
@@ -157,7 +157,7 @@ export class Overlay {
   garrisonEye: ((m: Mark) => number) | null = null;
   /** 驻楼所在建筑完整信息（用于传递精确足迹，彻底消除大型/高层建筑自身屋顶遮挡） */
   garrisonInfo: ((m: Mark) => BuildingHit | null) | null = null;
-  private lastMarks: Mark[] = [];
+  private lastMarks: readonly Mark[] = [];
   private capOwners: (-1 | 0 | 1)[] | null = null;
   private capOwnerSig = "";
   private roofNodes = new Map<string, { el: HTMLElement; pill: HTMLElement; isStack: boolean; sig: string }>();
@@ -165,7 +165,7 @@ export class Overlay {
   private hoveredRoof: string | null = null;
   private roofCloseTimer: number | undefined;
 
-  constructor(private view: View, private labelRoot: HTMLElement) {
+  constructor(private view: View, private labelRoot: HTMLElement, private catalog?: UnitCatalog) {
     ensurePlateDefs();
     for (const g of Object.values(this.groups)) view.overlay.add(g);
     view.onBeforeRender(() => this.syncArrows());
@@ -235,19 +235,30 @@ export class Overlay {
     this.rebuildObjectives();
   }
 
+  /** 即便复用同一地形和单位目录，场景的标记、交互和占领状态也互不继承。 */
+  bindScene(catalog: UnitCatalog) {
+    this.catalog = catalog;
+    this.clearScene();
+  }
+
   setMap(hf: HeightField, info: MapInfo) {
     this.hf = hf;
     this.info = info;
+    this.clearScene();
+  }
+
+  private clearScene() {
     this.capOwners = null;
     this.capOwnerSig = "";
     this.lastArrowMpp = -1;
     this.rebuildObjectives();
-    this.setMarks([]);
+    this.lastMarks = [];
+    this.clear("marks");
+    this.clearSelection();
     this.setDraft(null);
+    this.clear("remote");
     this.setPreview(null);
     this.setMeasure(null);
-    this.selected = null;
-    this.clear("selection");
     for (const r of this.roofNodes.values()) r.el.remove();
     this.roofNodes.clear();
     this.pinnedRoofs.clear();
@@ -278,7 +289,7 @@ export class Overlay {
 
   /** 选中回放中的任意单位：直接复用沙盘精确双圈视野和射程圈渲染 */
   showReplayUnit(
-    u: NonNullable<ReturnType<typeof unitDef>>,
+    u: UnitDef,
     pos: [number, number],
     eye: number,
     inBuilding: boolean,
@@ -801,6 +812,10 @@ export class Overlay {
     this.groups[key].add(beacon);
   }
 
+  private resolveMark(m: Mark) {
+    return m.unitId === undefined ? undefined : this.catalog?.resolve(m.unitId, m.mods);
+  }
+
   private drawMark(key: keyof Overlay["groups"], m: Mark) {
     const col = COLORS[m.color]?.hex ?? "#fff";
     const p0 = m.pts[0];
@@ -879,8 +894,7 @@ export class Overlay {
         this.label(key, p0[0], p0[1], "", key === "preview" ? "pin preview" : "pin", col);
         break;
       case "unit": {
-        const base = unitDef(m.unitId);
-        const u = base ? resolveUnit(base, m.mods) : undefined;
+        const u = this.resolveMark(m);
         const sel = this.selected?.id === m.id ? " sel" : "";
         const prev = key === "preview" ? " preview" : "";
         const name = u?.name ?? "未知单位";
@@ -921,12 +935,15 @@ export class Overlay {
     }
   }
 
-  setMarks(marks: Mark[]) {
+  setMarks(marks: readonly Mark[]) {
     this.lastMarks = marks;
     this.clear("marks");
     if (this.hf) for (const m of marks) this.drawMark("marks", m);
-    if (this.selected && !marks.some((m) => m.id === this.selected!.id)) this.selected = null;
-    this.rebuildSelection();
+    // 回放的选区由 showReplayUnit 独立维护，更新注记不应清掉它。
+    if (this.selected) {
+      if (!marks.some((m) => m.id === this.selected!.id)) this.selected = null;
+      this.rebuildSelection();
+    }
     this.view.requestRender();
   }
 
@@ -936,8 +953,7 @@ export class Overlay {
     this.clear("selection");
     const sel = this.selected, hf = this.hf;
     const m = sel && this.lastMarks.find((x) => x.id === sel.id);
-    const base = m && unitDef(m.unitId);
-    const u = base ? resolveUnit(base, m!.mods) : undefined;
+    const u = m && this.resolveMark(m);
     if (!sel || !m || !u || !hf) return this.view.requestRender();
     const c = m.pts[0];
     if (sel.viewshed) {
@@ -967,7 +983,7 @@ export class Overlay {
   }
 
   private viewshedParams(
-    u: NonNullable<ReturnType<typeof unitDef>>,
+    u: UnitDef,
     preset: ViewshedPreset,
     inBuilding: boolean,
     dragging: boolean,
@@ -1091,7 +1107,8 @@ export class Overlay {
         const durTxt = target.dur > 0 ? ` · 耐久 ${target.dur}` : "";
         lines.push(`<span class="bad">点击摧毁</span>${durTxt}`);
         if (target.ruinEnterable) {
-          const canopyWarn = target.intactEye >= 15 && target.ruinEye < 15 ? ` <span class="warn">跌破15m树冠</span>` : "";
+          const canopy = this.hf.rules.forestHeight;
+          const canopyWarn = target.intactEye >= canopy && target.ruinEye < canopy ? ` <span class="warn">跌破${canopy}m树冠</span>` : "";
           lines.push(`高度 ${target.intactH.toFixed(1)}→${target.ruinH.toFixed(1)} m · 眼高 ${target.intactEye.toFixed(1)}→${target.ruinEye.toFixed(1)} m${canopyWarn}`);
           lines.push(`塌后仍可驻守 · 容量 ${target.intactCap}→${target.ruinCap}`);
         } else {

@@ -1,14 +1,14 @@
 // 兵模：给每个单位标注摆一个写实模型（Sketchfab CC-BY，见 CREDITS.md），像桌游里的兵棋。
 // 地面单位按车长 × scale（默认 3 倍，顶栏可调）摆在地上，脚下一个阵营色底座；直升机和飞机悬在低空/高空，下面一根垂线和地面影子；
 // 步兵在建筑上（且开启楼顶观察）时站在楼顶。大小固定，不随镜头远近缩放；缩远后靠头顶的标牌辨认。
-import { assetUrl } from "./assets";
+import { renderAsset } from "./render-assets";
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { MeshoptDecoder } from "three/examples/jsm/libs/meshopt_decoder.module.js";
 import type { HeightField } from "./heightfield";
 import { HELICOPTER_ALTITUDE } from "./helicopter";
 import { COLORS, type Mark } from "./store";
-import { unitDef, type UnitDef } from "./units";
+import type { UnitCatalog, UnitDef } from "./units";
 import type { View } from "./view";
 
 /** 开阔地飞行高度（引擎米），固定翼为展示预设。 */
@@ -45,34 +45,35 @@ export function altitudeOf(u: UnitDef, m: Mark, hf: HeightField | null): number 
 }
 
 const loader = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder);
-let index: Record<string, ModelInfo> | null = null;
 let envMap: THREE.Texture | null = null;
+type ModelIndex = Record<string, ModelInfo>;
+const indexes = new Map<string, Promise<ModelIndex>>();
 const cache = new Map<string, Promise<THREE.Object3D | null>>();
 
-export async function loadIndex(): Promise<Record<string, ModelInfo>> {
+export function loadIndex(root?: string): Promise<ModelIndex> {
+  const url = renderAsset("models", "index.json", root);
+  let index = indexes.get(url);
   if (!index) {
-    try {
-      const r = await fetch(assetUrl("models/index.json"));
-      if (!r.ok) return {};
-      index = await r.json();
-    } catch {
+    index = fetch(url).then(r => {
+      if (!r.ok) throw new Error(`模型目录加载失败：${r.status}`);
+      return r.json() as Promise<ModelIndex>;
+    }).catch(() => {
+      indexes.delete(url);
       return {};
-    }
+    });
+    indexes.set(url, index);
   }
-  return index!;
+  return index;
 }
 
-/** 加载并缓存模型模板（所有实例共用几何体和材质） */
-export function template(key: string): Promise<THREE.Object3D | null> {
-  let p = cache.get(key);
+/** 模板仅在相同资源路径和版本内共享几何体和材质。 */
+export async function template(key: string, root?: string): Promise<THREE.Object3D | null> {
+  const info = (await loadIndex(root))[key];
+  if (!info) return null;
+  const url = renderAsset("models", info.file, root);
+  let p = cache.get(url);
   if (!p) {
-    p = loadIndex().then(async (idx) => {
-      const info = idx[key];
-      if (!info) {
-        cache.delete(key);
-        return null;
-      }
-      const g = await loader.loadAsync(assetUrl(`models/${info.file}`));
+    p = loader.loadAsync(url).then(g => {
       g.scene.traverse((o) => {
         const m = o as THREE.Mesh;
         if (!m.isMesh) return;
@@ -86,11 +87,11 @@ export function template(key: string): Promise<THREE.Object3D | null> {
       return g.scene;
     }).catch((err) => {
       // 网络中断时仍可使用标牌，下次放置或切图时再尝试加载。
-      cache.delete(key);
+      cache.delete(url);
       console.warn("模型加载失败", key, err);
       return null;
     });
-    cache.set(key, p);
+    cache.set(url, p);
   }
   return p;
 }
@@ -117,15 +118,26 @@ export class Minis {
   private baseGeo = new THREE.RingGeometry(0.34, 0.358, 56).rotateX(-Math.PI / 2).translate(0, 0.02, 0);
   private shadowGeo = new THREE.CircleGeometry(0.5, 32).rotateX(-Math.PI / 2);
 
-  constructor(private view: View) {
+  constructor(private view: View, private catalog?: UnitCatalog, private modelRoot?: string) {
     view.scene.add(this.group);
     envMap = view.envMap;
     view.onBeforeRender(() => this.layout());
   }
 
+  bindScene(catalog: UnitCatalog, modelRoot?: string) {
+    this.catalog = catalog;
+    this.modelRoot = modelRoot;
+    this.clear();
+  }
+
   setMap(hf: HeightField) {
     this.hf = hf;
-    for (const id of [...this.minis.keys()]) this.drop(id);
+    this.clear();
+  }
+
+  private clear() {
+    for (const id of this.minis.keys()) this.drop(id);
+    this.view.requestRender();
   }
 
   setVisible(on: boolean) {
@@ -138,6 +150,8 @@ export class Minis {
     const m = this.minis.get(id);
     if (!m) return;
     this.group.remove(m.root);
+    m.stem?.removeFromParent();
+    m.shadow?.removeFromParent();
     m.base?.material && (m.base.material as THREE.Material).dispose();
     m.stem?.geometry.dispose();
     (m.stem?.material as THREE.Material | undefined)?.dispose();
@@ -146,17 +160,22 @@ export class Minis {
   }
 
   /** 和标注列表同步：新增的建模型，删掉的移除，颜色变了换底座色 */
-  sync(marks: Mark[]) {
+  sync(marks: readonly Mark[]) {
     const units = marks.filter((m) => m.type === "unit");
     const keep = new Set(units.map((m) => m.id));
     for (const id of [...this.minis.keys()]) if (!keep.has(id)) this.drop(id);
     for (const m of units) {
-      const u = unitDef(m.unitId);
-      if (!u) continue;
+      const u = this.catalog?.unitDef(m.unitId);
+      if (!u) {
+        this.drop(m.id);
+        continue;
+      }
       const key = modelKey(u);
       const col = COLORS[m.color]?.hex ?? "#ffffff";
       const have = this.minis.get(m.id);
+      const len = u.type === "Infantry" ? 4 : Math.max(u.len || 6, 2);
       if (have && have.key === key) {
+        have.len = len;
         if (have.color !== col) {
           have.color = col;
           if (have.base) (have.base.material as THREE.MeshBasicMaterial).color.set(col);
@@ -165,16 +184,15 @@ export class Minis {
         continue;
       }
       if (have) this.drop(m.id);
-      this.build(m, u, key, col);
+      this.build(m, u, key, col, len);
     }
     this.view.requestRender();
   }
 
-  private build(m: Mark, u: UnitDef, key: string, col: string) {
+  private build(m: Mark, u: UnitDef, key: string, col: string, len: number) {
     const root = new THREE.Group(), body = new THREE.Group();
     root.add(body);
     const air = u.type === "Helicopter" || u.type === "Plane";
-    const len = u.type === "Infantry" ? 4 : Math.max(u.len || 6, 2);
     const mini: Mini = { root, body, base: null, stem: null, shadow: null, key, len, color: col };
     if (!air) {
       mini.base = new THREE.Mesh(
@@ -190,7 +208,7 @@ export class Minis {
     }
     this.group.add(root);
     this.minis.set(m.id, mini);
-    template(key).then((t) => {
+    template(key, this.modelRoot).then((t) => {
       if (!t || this.minis.get(m.id) !== mini) return;
       if (u.type === "Infantry") {
         // 步兵是一个班：三个人站成小三角
@@ -213,7 +231,7 @@ export class Minis {
     for (const [id, mini] of this.minis) {
       const m = (this.marks?.get(id));
       if (!m) continue;
-      const u = unitDef(m.unitId);
+      const u = this.catalog?.unitDef(m.unitId);
       if (!u) continue;
       const [x, y] = m.pts[0];
       // 固定大小：真实车长 × 放大倍数，不随镜头远近变化
@@ -246,7 +264,7 @@ export class Minis {
 
   /** 兵模顶部离地面多高（米，不含垂直夸张），名牌放在上面 */
   topOf(m: Mark): number {
-    const u = unitDef(m.unitId), hf = this.hf;
+    const u = this.catalog?.unitDef(m.unitId), hf = this.hf;
     if (!u || !hf) return 0;
     const mini = this.minis.get(m.id);
     const s = (mini?.len ?? 6) * this.scale;

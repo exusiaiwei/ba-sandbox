@@ -1,5 +1,6 @@
 // 单位图标：自己部署的版本用游戏标牌（public/game/labels，本机游戏提取、不进 git），
 // 公开版本没有这些文件，自动改用北约军标（milsymbol 生成）。
+import { renderAsset } from "./render-assets";
 import { outlineMask, softenMask } from "./label-mask";
 import { darkLabel } from "./replay-colors";
 import { symbolSVG } from "./milsym";
@@ -10,7 +11,8 @@ export type IconMode = "game" | "nato";
 
 let labels: Set<string> | null = null;
 export let iconMode: IconMode = "nato";
-const base = new URL(`${import.meta.env.BASE_URL}game/labels/`, document.baseURI).href;
+let labelRoot: string | undefined;
+let loadSequence = 0;
 
 /** 标牌名统一规则，和 scripts/extract_labels.py 的 label_key 一致 */
 export function labelKey(name: string | undefined): string {
@@ -19,14 +21,19 @@ export function labelKey(name: string | undefined): string {
 }
 
 /** 检测有没有游戏标牌；有就默认用标牌 */
-export async function initIcons(): Promise<boolean> {
+export async function initIcons(root?: string): Promise<boolean> {
+  const request = ++loadSequence;
+  let next: Set<string> | null = null;
   try {
-    const r = await fetch(`${base}index.json`);
-    if (r.ok) labels = new Set(await r.json());
+    const r = await fetch(renderAsset("game/labels", "index.json", root));
+    if (r.ok) next = new Set(await r.json());
   } catch {
-    labels = null;
+    // 没有标牌包时使用北约军标。
   }
-  if (labels?.size) iconMode = "game";
+  if (request !== loadSequence) return false;
+  labelRoot = root;
+  labels = next;
+  iconMode = labels?.size ? "game" : "nato";
   return !!labels?.size;
 }
 
@@ -38,10 +45,11 @@ export function setIconMode(m: IconMode) {
 const masks = new Map<string, string>();
 let sheet: CSSStyleSheet | null = null;
 function maskClass(key: string) {
-  const cached = masks.get(key);
+  const url = renderAsset("game/labels", `${key}.png`, labelRoot);
+  const cached = masks.get(url);
   if (cached) return cached;
   const cls = `mask-${masks.size}`;
-  masks.set(key, cls);
+  masks.set(url, cls);
   const img = new Image();
   img.onload = () => {
     const canvas = document.createElement("canvas");
@@ -61,7 +69,7 @@ function maskClass(key: string) {
     if (!sheet) sheet = document.head.appendChild(document.createElement("style")).sheet;
     sheet?.insertRule(`.gl.${cls} { --img: url("${stroke}"); --mask: url("${canvas.toDataURL()}"); }`);
   };
-  img.src = `${base}${key}.png`;
+  img.src = url;
   return cls;
 }
 
