@@ -249,6 +249,13 @@ export class UnitUI {
 
   private lastCardId: string | null = null;
 
+  syncCardPermissions() {
+    const blocked = !this.editor.writable;
+    $("unitCard").querySelectorAll<HTMLButtonElement | HTMLSelectElement | HTMLInputElement>(
+      'select[data-mod], input[data-opt="garrison"], button[data-alt], button[data-rot], button[data-color], button[data-act]:not([data-act="close"])',
+    ).forEach(control => { control.disabled = blocked; });
+  }
+
   private renderCard() {
     const card = $("unitCard");
     const id = this.overlay.selectedId;
@@ -400,6 +407,7 @@ export class UnitUI {
       el.addEventListener("click", () => this.editor.update(id!, { color: el.dataset.color as MarkColor })));
     card.querySelector<HTMLButtonElement>('[data-act="dup"]')!.onclick = () => this.duplicateSelected(m.by ?? "我");
     card.querySelector<HTMLButtonElement>('[data-act="del"]')!.onclick = () => this.deleteSelected();
+    this.syncCardPermissions();
     if (prevScroll > 0) card.scrollTop = prevScroll;
   }
 }

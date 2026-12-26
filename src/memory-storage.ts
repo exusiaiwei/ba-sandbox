@@ -4,6 +4,8 @@ import type { Mark, SceneEdit, SceneStorage } from "./scene-contract.ts";
 export function memoryStorage(initial: readonly Mark[]): SceneStorage {
   const marks = [...initial].sort((a, b) => a.at - b.at);
   const items = new Map(marks.map(m => [m.id, m]));
+  // Y.Map 在删除后重新设置同一键时保留首次插入顺序。同毫秒的标绘依此恢复原层次。
+  const order = new Map(marks.map((m, i) => [m.id, i]));
   type Change = { index: number; before?: Mark; after?: Mark };
   const history: Change[][] = [];
   let cursor = 0;
@@ -35,7 +37,10 @@ export function memoryStorage(initial: readonly Mark[]): SceneStorage {
     commit(edit: SceneEdit) {
       const changes: Change[] = [];
       if (edit.type === "insert") {
-        const index = marks.findIndex(m => m.at > edit.mark.at);
+        const mark = edit.mark;
+        if (!order.has(mark.id)) order.set(mark.id, order.size);
+        const index = marks.findIndex(m => m.at > mark.at ||
+          (m.at === mark.at && order.get(m.id)! > order.get(mark.id)!));
         changes.push({ index: index < 0 ? marks.length : index, after: edit.mark });
       } else if (edit.type === "replace") {
         const index = marks.findIndex(m => m.id === edit.mark.id);
