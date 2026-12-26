@@ -1,12 +1,12 @@
 import { flightTime, type FlightAmmo } from "./flight";
 import { UI_SCALE, type Overlay } from "./overlay";
-import { loadUnits, type UnitDef } from "./units";
+import type { UnitCatalog, UnitDef } from "./units";
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 
 // 只读本地测量，不写入房间。切换武器时复用当前两点。
-export async function initFlight(overlay: Overlay, redraw: () => void) {
-  const units = (await loadUnits()).filter(u => u.flight?.length).sort((a, b) => a.name.localeCompare(b.name));
+export function initFlight(overlay: Overlay, redraw: () => void, catalog: UnitCatalog) {
+  const units = catalog.units.filter(u => u.flight?.length).sort((a, b) => a.name.localeCompare(b.name));
   const kind = $<HTMLSelectElement>("flightKind");
   const unit = $<HTMLSelectElement>("flightUnit");
   const ammo = $<HTMLSelectElement>("flightAmmo");

@@ -1,9 +1,10 @@
 // 单位库面板、单位卡片、单位图标的拖动与选择。
 import { formatDist, VIEWSHED_PRESETS, type Overlay, type ViewshedPreset } from "./overlay";
-import { COLORS, type Mark, type MarkColor, type Store } from "./store";
+import { COLORS, type Mark, type MarkColor } from "./store";
+import type { EditorSession } from "./editor-session";
 import type { Tools } from "./tools";
 import { unitIcon } from "./icons";
-import { CAT_ORDER, CAT_ZH, eyeHeight, hasCustomMods, loadUnits, NATION_ZH, observer, resolveUnit, SPECS, specName, unitDef, unitGameVersion, type UnitDef } from "./units";
+import { CAT_ORDER, CAT_ZH, eyeHeight, hasCustomMods, NATION_ZH, observer, specName, type UnitCatalog, type UnitDef } from "./units";
 import { altitudeOf } from "./minis";
 import type { BuildingHit } from "./scenery";
 import { UI_ICONS } from "./ui-icons";
@@ -17,7 +18,7 @@ function esc(s: string) {
 }
 
 export class UnitUI {
-  private units: UnitDef[] = [];
+  private catalog!: UnitCatalog;
   private pending: number | null = null;
   private continuous = false;
   private opts: { rings: boolean; viewshed: boolean; preset: ViewshedPreset } = { rings: true, viewshed: true, preset: "dual" };
@@ -32,12 +33,12 @@ export class UnitUI {
   onExit: (() => void) | null = null;
   onRoute?: () => void;
 
-  constructor(private view: View, private overlay: Overlay, private store: Store, private tools: Tools, private slug: () => string) {}
+  constructor(private view: View, private overlay: Overlay, private editor: EditorSession, private tools: Tools, private slug: () => string) {}
 
-  async init() {
-    this.units = await loadUnits();
-    $("unitVersion").textContent = unitGameVersion;
-    const haveCats = new Set(this.units.map((u) => u.cat));
+  init(catalog: UnitCatalog) {
+    this.catalog = catalog;
+    $("unitVersion").textContent = catalog.gameVersion;
+    const haveCats = new Set(this.catalog.units.map((u) => u.cat));
     for (const c of CAT_ORDER) {
       if (!haveCats.has(c)) continue;
       const o = document.createElement("option");
@@ -67,11 +68,11 @@ export class UnitUI {
     // 单位图标：按下即选中，拖动移位；橡皮工具下点击删除
     $("labels").addEventListener("pointerdown", (e) => {
       const el = (e.target as HTMLElement).closest<HTMLElement>(".lbl.unit");
-      if (!el || e.button !== 0 || el.classList.contains("preview")) return;
+      if (this.editor.inReplay || !el || e.button !== 0 || el.classList.contains("preview")) return;
       e.preventDefault();
       e.stopPropagation();
       const id = el.dataset.id!;
-      if (this.tools.tool === "eraser") return this.store.remove([id]);
+      if (this.tools.tool === "eraser") return this.editor.remove([id]);
       this.select(id);
       // 选中会重绘图标，按下的元素随即被替换，所以拖动期间监听 window 而不是元素
       this.drag = { id, moved: false };
@@ -85,10 +86,10 @@ export class UnitUI {
         this.drag.moved = true;
         this.overlay.select(this.drag.id, { ...this.opts, dragging: true });
       }
-      const m = this.store.marks.get(this.drag.id), u = m && unitDef(m.unitId);
+      const m = this.editor.get(this.drag.id), u = m && this.catalog.unitDef(m.unitId);
       const q = u && this.snap ? this.snap(u, p) : { p };
       // 连续更新会被 UndoManager 按 300 ms 合并成一步
-      this.store.update(this.drag.id, { pts: [[Math.round(q.p[0] * 10) / 10, Math.round(q.p[1] * 10) / 10]], roof: q.roof });
+      this.editor.update(this.drag.id, { pts: [[Math.round(q.p[0] * 10) / 10, Math.round(q.p[1] * 10) / 10]], roof: q.roof });
     });
     const end = () => {
       const d = this.drag;
@@ -104,30 +105,37 @@ export class UnitUI {
     let down: [number, number] | null = null;
     this.view.canvas.addEventListener("pointerdown", (e) => {
       const idle = this.tools.tool === "pan" || (this.tools.tool === "unit" && this.pending === null);
-      down = e.button === 0 && !e.defaultPrevented && idle ? [e.clientX, e.clientY] : null;
+      down = !this.editor.inReplay && e.button === 0 && !e.defaultPrevented && idle ? [e.clientX, e.clientY] : null;
     });
     this.view.canvas.addEventListener("pointerup", (e) => {
       if (down && e.button === 0 && Math.hypot(e.clientX - down[0], e.clientY - down[1]) < 4) this.select(null);
       down = null;
     });
-    this.store.onChange(() => this.renderCard());
+    this.editor.onTargetChange(() => {
+      this.drag = null;
+      down = null;
+      this.clearPending();
+      if (this.overlay.selectedId) this.overlay.select(null);
+      this.renderCard();
+    });
+    this.editor.onChange(() => this.renderCard());
   }
 
   /** 选中单位转 15°：dir = 1 逆时针，-1 顺时针 */
   rotate(dir: number) {
     const id = this.overlay.selectedId;
-    const m = id ? this.store.marks.get(id) : undefined;
+    const m = id ? this.editor.get(id) : undefined;
     if (!m || m.type !== "unit") return false;
-    this.store.update(id!, { yaw: (m.yaw ?? 0) + (dir * Math.PI) / 12 });
+    this.editor.update(id!, { yaw: (m.yaw ?? 0) + (dir * Math.PI) / 12 });
     return true;
   }
 
   /** 删除当前选中的单位 */
   deleteSelected() {
     const id = this.overlay.selectedId;
-    const m = id ? this.store.marks.get(id) : undefined;
+    const m = id ? this.editor.get(id) : undefined;
     if (!m || m.type !== "unit") return false;
-    this.store.remove([id!]);
+    this.editor.remove([id!]);
     this.select(null);
     return true;
   }
@@ -135,13 +143,13 @@ export class UnitUI {
   /** 复制当前选中的单位到附近 */
   duplicateSelected(author: string) {
     const id = this.overlay.selectedId;
-    const m = id ? this.store.marks.get(id) : undefined;
-    const u = m && unitDef(m.unitId);
+    const m = id ? this.editor.get(id) : undefined;
+    const u = m && this.catalog.unitDef(m.unitId);
     if (!m || m.type !== "unit" || !u) return false;
     const off = Math.max(15, Math.round(this.view.metersPerPixel() * 24));
     const raw: [number, number] = [m.pts[0][0] + off, m.pts[0][1] + off];
     const q = this.snap ? this.snap(u, raw) : { p: raw };
-    const copy = this.store.add({
+    const copy = this.editor.add({
       map: m.map, type: "unit", color: m.color,
       pts: [[Math.round(q.p[0] * 10) / 10, Math.round(q.p[1] * 10) / 10]],
       unitId: m.unitId, mods: m.mods ? { ...m.mods } : undefined,
@@ -162,7 +170,7 @@ export class UnitUI {
   }
 
   setPending(id: number | null) {
-    if (this.pending === id) return;
+    if (this.pending === id || (id !== null && this.editor.inReplay)) return;
     this.pending = id;
     this.renderList();
     this.updateHint();
@@ -174,7 +182,7 @@ export class UnitUI {
   }
 
   private updateHint() {
-    const u = this.pending !== null ? unitDef(this.pending) : undefined;
+    const u = this.pending !== null ? this.catalog.unitDef(this.pending) : undefined;
     if (u) {
       $("unitHint").textContent = this.continuous
         ? `连续放置 ${u.name}（右键或 Esc 结束）`
@@ -185,7 +193,7 @@ export class UnitUI {
   }
 
   snapById(uid: number, p: [number, number]): { p: [number, number]; roof?: number } {
-    const u = unitDef(uid);
+    const u = this.catalog.unitDef(uid);
     return u && this.snap ? this.snap(u, p) : { p };
   }
 
@@ -203,7 +211,7 @@ export class UnitUI {
 
   select(id: string | null) {
     this.overlay.select(id, this.opts);
-    this.overlay.setMarks(this.store.forMap(this.slug()));
+    this.overlay.setMarks(this.editor.forMap(this.slug()));
     this.renderCard();
   }
 
@@ -211,21 +219,25 @@ export class UnitUI {
   private fillSpecs() {
     const nation = $<HTMLSelectElement>("unitNation").value;
     const sel = $<HTMLSelectElement>("unitSpec"), cur = sel.value;
-    sel.innerHTML = `<option value="">全部专精</option>` + SPECS.filter((s) => !nation || s.nation === nation)
-      .map((s) => `<option value="${s.id}">${NATION_ZH[s.nation]} · ${esc(s.nameZh)}</option>`).join("");
+    sel.innerHTML = `<option value="">全部专精</option>` + this.catalog.specs.filter((s) => !nation || s.nation === nation)
+      .map((s) => `<option value="${s.id}">${NATION_ZH[s.nation]} · ${esc(specName(s.id, this.catalog.specs))}</option>`).join("");
     if ([...sel.options].some((o) => o.value === cur)) sel.value = cur;
+  }
+
+  private specLine(u: UnitDef) {
+    return u.specs.map(id => specName(id, this.catalog.specs)).join(" / ");
   }
 
   private renderList() {
     const q = $<HTMLInputElement>("unitSearch").value.trim().toLowerCase();
     const nation = $<HTMLSelectElement>("unitNation").value, cat = $<HTMLSelectElement>("unitCat").value;
     const spec = Number($<HTMLSelectElement>("unitSpec").value) || 0;
-    const rows = this.units.filter((u) => !u.hidden && (!nation || u.nation === nation) && (!cat || u.cat === cat) && (!spec || u.specs.includes(spec))
+    const rows = this.catalog.units.filter((u) => !u.hidden && (!nation || u.nation === nation) && (!cat || u.cat === cat) && (!spec || u.specs.includes(spec))
       && (!q || u.name.toLowerCase().includes(q) || (u.baseName?.toLowerCase().includes(q) ?? false)));
     $("unitList").innerHTML = rows
       .map((u) => `<div class="uitem${u.id === this.pending ? " on" : ""}" data-id="${u.id}">
         <span class="g">${unitIcon(u, "own", 18)}</span>
-        <span>${esc(u.name)}<small>${NATION_ZH[u.nation] ?? ""} · ${CAT_ZH[u.cat] ?? u.cat} · ${u.specs.map(specName).join(" / ")}</small></span>
+        <span>${esc(u.name)}<small>${NATION_ZH[u.nation] ?? ""} · ${CAT_ZH[u.cat] ?? u.cat} · ${esc(this.specLine(u))}</small></span>
         <span class="c">${u.cost}</span></div>`)
       .join("");
   }
@@ -235,8 +247,8 @@ export class UnitUI {
   private renderCard() {
     const card = $("unitCard");
     const id = this.overlay.selectedId;
-    const m = id ? this.store.marks.get(id) : undefined;
-    const base = m && unitDef(m.unitId);
+    const m = id ? this.editor.get(id) : undefined;
+    const base = m && this.catalog.unitDef(m.unitId);
     if (!m || !base) {
       card.hidden = true;
       this.lastCardId = null;
@@ -244,7 +256,7 @@ export class UnitUI {
     }
     const prevScroll = this.lastCardId === id ? card.scrollTop : 0;
     this.lastCardId = id;
-    const u = resolveUnit(base, m.mods);
+    const u = this.catalog.resolve(base.id, m.mods)!;
     const modded = hasCustomMods(base, m.mods);
     const km = (v: number) => (v > 0 ? formatDist(v) : "—");
     const weapons = u.weapons
@@ -314,7 +326,7 @@ export class UnitUI {
 
     const eyeNoteClean = eyeNote.replace(/^（|）$/g, "");
     const visionNote = `${presetInfo.desc}。两点相距 90 m 以内免穿林衰减，更远时沿整条视线累计林厚，超过 42 m 后衰减递增。${inB ? "驻楼观察高度取自建筑数据，楼塌后随之降低。" : ""}`;
-    const specLine = u.specs.map(specName).join(" / ");
+    const specLine = this.specLine(u);
 
     card.hidden = false;
     card.innerHTML = `<div class="uc-head">
@@ -348,7 +360,7 @@ export class UnitUI {
       </div>`;
     card.querySelector<HTMLButtonElement>('[data-act="close"]')?.addEventListener("click", () => this.select(null));
     card.querySelector<HTMLButtonElement>('[data-act="resetMods"]')?.addEventListener("click", () => {
-      this.store.update(id!, { mods: undefined });
+      this.editor.update(id!, { mods: undefined });
     });
     card.querySelectorAll<HTMLSelectElement>("select[data-mod]").forEach((sel) => {
       sel.addEventListener("change", () => {
@@ -358,12 +370,12 @@ export class UnitUI {
         const next: Record<number, number> = { ...(m.mods ?? {}) };
         if (modDef && optId === modDef.def) delete next[modId];
         else next[modId] = optId;
-        this.store.update(id!, { mods: Object.keys(next).length ? next : undefined });
+        this.editor.update(id!, { mods: Object.keys(next).length ? next : undefined });
       });
     });
     card.querySelectorAll<HTMLInputElement>("input[data-opt]").forEach((el) =>
       el.addEventListener("change", () => {
-        if (el.dataset.opt === "garrison") return this.store.update(id!, { garrison: el.checked });
+        if (el.dataset.opt === "garrison") return this.editor.update(id!, { garrison: el.checked });
         this.opts[el.dataset.opt as "rings" | "viewshed"] = el.checked;
         this.overlay.select(id, this.opts);
         this.renderCard();
@@ -374,11 +386,11 @@ export class UnitUI {
       this.renderCard();
     });
     card.querySelectorAll<HTMLButtonElement>("button[data-alt]").forEach((el) =>
-      el.addEventListener("click", () => this.store.update(id!, { alt: el.dataset.alt as "low" | "high" })));
+      el.addEventListener("click", () => this.editor.update(id!, { alt: el.dataset.alt as "low" | "high" })));
     card.querySelectorAll<HTMLButtonElement>("button[data-rot]").forEach((el) =>
       el.addEventListener("click", () => this.rotate(Number(el.dataset.rot))));
     card.querySelectorAll<HTMLButtonElement>("button[data-color]").forEach((el) =>
-      el.addEventListener("click", () => this.store.update(id!, { color: el.dataset.color as MarkColor })));
+      el.addEventListener("click", () => this.editor.update(id!, { color: el.dataset.color as MarkColor })));
     card.querySelector<HTMLButtonElement>('[data-act="dup"]')!.onclick = () => this.duplicateSelected(m.by ?? "我");
     card.querySelector<HTMLButtonElement>('[data-act="del"]')!.onclick = () => this.deleteSelected();
     if (prevScroll > 0) card.scrollTop = prevScroll;

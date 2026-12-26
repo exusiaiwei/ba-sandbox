@@ -4,6 +4,9 @@ import type { Mark } from "./store.ts";
 export type ScenarioCommand =
   | { type: "put"; mark: Mark }
   | { type: "remove"; id: string }
+  | { type: "remove"; ids: readonly string[] }
+  | { type: "update"; id: string; patch: Pick<Mark, "label"> }
+  | { type: "clear" }
   | { type: "undo" }
   | { type: "redo" };
 
@@ -18,7 +21,7 @@ export interface ScenarioSnapshot {
 
 export interface Scenario {
   observe(): ScenarioSnapshot;
-  /** put 只新增标记。删除不存在的标记或没有可撤销、重做的操作时返回 false。 */
+  /** put 只新增标记，update 只编辑文字。没有实际变化时返回 false。 */
   execute(command: ScenarioCommand): boolean;
   fork(newId: string): Scenario;
 }
@@ -57,20 +60,25 @@ export function createScenario({ id, map, marks: initial = [] }: {
     return copy;
   }).sort((a, b) => a.at - b.at);
 
-  // 每次编辑只记一条标记及其位置。撤销时按原顺序恢复，包括同一时刻添加的标记。
-  type Edit = { put: boolean; mark: Mark; index: number };
+  // 只记受影响的标记及其原位置。批量删除从后往前做，撤销按原顺序插回。
+  type Edit = { index: number; before?: Mark; after?: Mark }[];
   const history: Edit[] = [];
   let cursor = 0;
   let revision = 0;
   let snapshot: ScenarioSnapshot | undefined;
 
-  function apply({ put, mark, index }: Edit, reverse = false) {
-    if (put !== reverse) {
-      marks.splice(index, 0, mark);
-      ids.add(mark.id);
-    } else {
-      marks.splice(index, 1);
-      ids.delete(mark.id);
+  function apply(edit: Edit, reverse = false) {
+    for (let i = 0; i < edit.length; i++) {
+      const { index, before, after } = edit[reverse ? i : edit.length - 1 - i];
+      const from = reverse ? after : before, to = reverse ? before : after;
+      if (from && to) marks[index] = to;
+      else if (to) {
+        marks.splice(index, 0, to);
+        ids.add(to.id);
+      } else if (from) {
+        marks.splice(index, 1);
+        ids.delete(from.id);
+      }
     }
     revision++;
     snapshot = undefined;
@@ -92,12 +100,25 @@ export function createScenario({ id, map, marks: initial = [] }: {
       if (command.type === "put") {
         const mark = copyMark(command.mark);
         const index = marks.findIndex(m => m.at > mark.at);
-        edit = { put: true, mark, index: index < 0 ? marks.length : index };
-      } else if (command.type === "remove") {
+        edit = [{ after: mark, index: index < 0 ? marks.length : index }];
+      } else if (command.type === "update") {
         checkId(command.id);
+        // 单位、坐标等变更需要环境校验，不能从通用的文字编辑入口绕过。
+        const { label } = command.patch;
+        if (Object.keys(command.patch).some(k => k !== "label") ||
+            (label !== undefined && typeof label !== "string")) throw new Error("场景只支持编辑标记文字");
         const index = marks.findIndex(m => m.id === command.id);
-        if (index < 0) return false;
-        edit = { put: false, mark: marks[index], index };
+        if (index < 0 || !("label" in command.patch) || marks[index].label === label) return false;
+        const before = marks[index];
+        edit = [{ index, before, after: Object.freeze({ ...before, label }) }];
+      } else if (command.type === "remove" || command.type === "clear") {
+        const remove = command.type === "clear" ? null : new Set("id" in command ? [command.id] : command.ids);
+        remove?.forEach(checkId);
+        edit = [];
+        marks.forEach((before, index) => {
+          if (!remove || remove.has(before.id)) edit.push({ index, before });
+        });
+        if (!edit.length) return false;
       } else {
         throw new Error("未知场景操作");
       }

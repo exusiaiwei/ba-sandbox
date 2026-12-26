@@ -2,8 +2,9 @@ import { assetUrl } from "./assets";
 import { formatDist, type Overlay } from "./overlay";
 import { estimateRoute, gameSpeed, routeTime, setRoadMode, type Point, type RoadMode, type RoutePlan } from "./route";
 import { makeGrid, snapPoint, type MoveMode, type NavGrid, type NavInit, type PathReply, type PathRequest, type PathResult } from "./navigation";
-import type { Mark, MarkColor, Store } from "./store";
-import { loadUnits, resolveUnit, unitDef, type UnitDef } from "./units";
+import type { Mark, MarkColor } from "./store";
+import type { EditorSession } from "./editor-session";
+import type { UnitCatalog, UnitDef } from "./units";
 import type { View } from "./view";
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -28,6 +29,7 @@ export class RouteUI {
   private legs: Leg[] = [];
   private mode: MoveMode = "move";
   private selected?: UnitDef;
+  private catalog!: UnitCatalog;
   private grid?: NavGrid;
   private worker?: Worker;
   private serial = 0;
@@ -35,8 +37,11 @@ export class RouteUI {
   private notice = "";
   private saveWhenReady = false;
 
-  constructor(private view: View, private overlay: Overlay, private store: Store,
+  constructor(private view: View, private overlay: Overlay, private editor: EditorSession,
     private base: () => { map: string; color: MarkColor; by: string }, private exit: () => void) {
+    editor.onTargetChange(() => {
+      if (!this.panel.hidden) this.exit(); // close() 终止寻路 Worker 和待保存的路线
+    });
     this.graphMode.checked = true;
     this.graphMode.onchange = () => {
       this.stopWorker();
@@ -74,14 +79,15 @@ export class RouteUI {
     }
   }
 
-  async init() {
-    const units = (await loadUnits()).filter(mobile).sort((a, b) => a.name.localeCompare(b.name));
+  init(catalog: UnitCatalog) {
+    this.catalog = catalog;
+    const units = catalog.units.filter(mobile).sort((a, b) => a.name.localeCompare(b.name));
     for (const u of units) this.vehicle.add(new Option(u.name, String(u.id)));
   }
 
   private get preset() {
     if (!this.vehicle.value) return undefined;
-    return this.vehicle.value === "selected" ? this.selected : unitDef(Number(this.vehicle.value));
+    return this.vehicle.value === "selected" ? this.selected : this.catalog.unitDef(Number(this.vehicle.value));
   }
 
   private fill(u: UnitDef) {
@@ -90,12 +96,13 @@ export class RouteUI {
   }
 
   open(mark?: Mark) {
+    if (this.editor.inReplay) return;
     this.panel.hidden = false;
     this.vehicle.querySelector('[value="selected"]')?.remove();
     this.selected = undefined;
-    const u = mark?.type === "unit" && unitDef(mark.unitId);
+    const u = mark?.type === "unit" && this.catalog.unitDef(mark.unitId);
     if (u && mobile(u) && mark.map === this.base().map) {
-      this.selected = resolveUnit(u, mark.mods);
+      this.selected = this.catalog.resolve(u.id, mark.mods)!;
       this.vehicle.add(new Option(this.selected.name + " · 已选", "selected"), 1);
       this.vehicle.value = "selected";
       this.fill(this.selected);
@@ -239,7 +246,7 @@ export class RouteUI {
       this.saveWhenReady = true;
       return this.render();
     }
-    this.store.add({ ...this.base(), type: "arrow", pts, route });
+    this.editor.add({ ...this.base(), type: "arrow", pts, route });
     this.exit();
   }
 

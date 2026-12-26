@@ -1,6 +1,7 @@
 // 绘图工具与指针交互。
 import { DEFAULT_SMOKE_R, DEFAULT_SUPPLY_R, pathLength, smokePuffs, UI_SCALE, type Overlay } from "./overlay";
-import type { Mark, MarkColor, Store } from "./store";
+import type { Mark, MarkColor } from "./store";
+import type { EditorSession } from "./editor-session";
 import type { View } from "./view";
 
 export type Tool = "pan" | "pen" | "arrow" | "area" | "ring" | "mark" | "unit" | "smoke" | "supply" | "demolish" | "measure" | "route" | "eraser";
@@ -79,7 +80,12 @@ export class Tools {
   private rdown: [number, number] | null = null;
   private lastHover: P | null = null;
 
-  constructor(private view: View, private overlay: Overlay, private store: Store, private host: ToolHost) {
+  constructor(private view: View, private overlay: Overlay, private editor: EditorSession, private host: ToolHost) {
+    editor.onTargetChange(() => {
+      this.cancel();
+      this.clearMeasure();
+      this.lastHover = null;
+    });
     const c = view.canvas;
     c.addEventListener("pointerdown", (e) => this.down(e));
     c.addEventListener("pointermove", (e) => this.move(e));
@@ -94,7 +100,7 @@ export class Tools {
     c.addEventListener("contextmenu", (e) => e.preventDefault());
     addEventListener("keydown", (e) => {
       if (e.key === "Shift") this.setTempPan("shift", true);
-      else if (e.code === "Space" && !document.body.classList.contains("replay-mode") && !(e.target as HTMLElement)?.closest?.("input, select, textarea")) {
+      else if (e.code === "Space" && !this.editor.inReplay && !(e.target as HTMLElement)?.closest?.("input, select, textarea")) {
         e.preventDefault();
         this.setTempPan("space", true);
       }
@@ -233,18 +239,18 @@ export class Tools {
       case "ring":
         if (!this.ringR) break;
         // ringR 是界面距离，换回引擎单位存储
-        this.store.add({ map: this.host.map(), type: "ring", color: this.color, pts: [round(p)], r: this.ringR / UI_SCALE, by: this.host.author() });
+        this.editor.add({ map: this.host.map(), type: "ring", color: this.color, pts: [round(p)], r: this.ringR / UI_SCALE, by: this.host.author() });
         this.host.afterPlace(e.altKey);
         break;
       case "supply":
-        this.store.add({ map: this.host.map(), type: "supply", color: this.color, pts: [round(p)], r: DEFAULT_SUPPLY_R, by: this.host.author() });
+        this.editor.add({ map: this.host.map(), type: "supply", color: this.color, pts: [round(p)], r: DEFAULT_SUPPLY_R, by: this.host.author() });
         this.host.afterPlace(e.altKey);
         break;
       case "unit": {
         const uid = this.host.pendingUnit();
         if (uid === null) break;
         const q = this.host.snapUnit(uid, p);
-        const m = this.store.add({
+        const m = this.editor.add({
           map: this.host.map(), type: "unit", color: this.color,
           pts: [round(q.p)], unitId: uid, roof: q.roof, by: this.host.author(),
         });
@@ -253,11 +259,13 @@ export class Tools {
       }
       case "mark": {
         const r = this.view.canvas.getBoundingClientRect();
-        const keep = e.altKey;
+        const keep = e.altKey, current = this.editor.capture();
+        const map = this.host.map();
         this.overlay.setPreview(null);
         this.host.askLabel(e.clientX - r.left, e.clientY - r.top, "").then((label) => {
+          if (!current() || map !== this.host.map()) return;
           if (label !== null)
-            this.store.add({ map: this.host.map(), type: "mark", color: this.color, pts: [round(p)], label: label || undefined, by: this.host.author() });
+            this.editor.add({ map, type: "mark", color: this.color, pts: [round(p)], label: label || undefined, by: this.host.author() });
           this.host.afterPlace(keep && label !== null);
         });
         break;
@@ -323,19 +331,19 @@ export class Tools {
       case "arrow": {
         const pts = simplify(d.pts, 1.5 * mpp);
         if (pts.length >= 2 && pathLength(pts) > 6 * mpp)
-          this.store.add({ ...base, type: this.tool, pts: pts.map(round) });
+          this.editor.add({ ...base, type: this.tool, pts: pts.map(round) });
         break;
       }
       case "area": {
         const p = this.at(e) ?? d.start;
         const r = Math.hypot(p[0] - d.start[0], p[1] - d.start[1]);
-        if (r > 6 * mpp) this.store.add({ ...base, type: "area", pts: [round(d.start)], r: Math.round(r) });
+        if (r > 6 * mpp) this.editor.add({ ...base, type: "area", pts: [round(d.start)], r: Math.round(r) });
         break;
       }
       case "smoke": {
         const p = this.at(e) ?? d.start;
         const len = Math.hypot(p[0] - d.start[0], p[1] - d.start[1]);
-        this.store.add({
+        this.editor.add({
           ...base,
           color: "neutral",
           type: "smoke",
@@ -359,7 +367,7 @@ export class Tools {
   hit(p: P): Mark | null {
     const tol = 10 * this.view.metersPerPixel();
     let best: Mark | null = null, bestScore = Infinity;
-    for (const m of this.store.forMap(this.host.map())) {
+    for (const m of this.editor.forMap(this.host.map())) {
       let s = Infinity;
       const c = m.pts[0];
       const dc = Math.hypot(p[0] - c[0], p[1] - c[1]);
@@ -383,7 +391,7 @@ export class Tools {
 
   private eraseAt(p: P) {
     const m = this.hit(p);
-    if (m) this.store.remove([m.id]);
+    if (m) this.editor.remove([m.id]);
   }
 
   private async editLabel(e: MouseEvent) {
@@ -393,8 +401,9 @@ export class Tools {
     const m = this.hit(p);
     if (!m || m.type === "rubble") return;
     const r = this.view.canvas.getBoundingClientRect();
+    const current = this.editor.capture();
     const label = await this.host.askLabel(e.clientX - r.left, e.clientY - r.top, m.label ?? "");
-    if (label !== null) this.store.update(m.id, { label: label || undefined });
+    if (current() && m.map === this.host.map() && label !== null) this.editor.update(m.id, { label: label || undefined });
   }
 
   /** 地图切换或视角切换后，测距线需要重画 */
