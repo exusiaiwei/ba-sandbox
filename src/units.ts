@@ -154,34 +154,105 @@ const SPEC_FULL_FALLBACK: Record<number, string> = {
   16: "波罗的海营",
 };
 
-let defs: Map<number, UnitDef> | null = null;
-let list: UnitDef[] = [];
-export let SPECS: Spec[] = [];
-export let unitGameVersion = "";
-type SmokeAmmo = Record<number, { r: number; durMs: number; speed: number }>;
-let artillerySmoke: SmokeAmmo = {};
+export type SmokeAmmo = Record<number, { r: number; durMs: number; speed: number }>;
+
+export interface UnitCatalogData {
+  gameVersion?: string;
+  units: readonly UnitDef[];
+  specs: readonly Spec[];
+  artillerySmoke?: SmokeAmmo;
+}
+
+export interface UnitCatalog {
+  /** 早期导出表没有版本字段，空字符串表示未知。 */
+  readonly gameVersion: string;
+  readonly units: readonly UnitDef[];
+  readonly specs: readonly Spec[];
+  unitDef(id: number | undefined): UnitDef | undefined;
+  resolve(id: number, mods?: Record<number, number>): UnitDef | undefined;
+  replaySmokeAmmo(clientVersion?: string): SmokeAmmo;
+}
+
+/** 单位、挂载和弹药均来自 JSON。只在构建目录时冻结，共享查询结果无需反复复制。 */
+function freezeData<T>(data: T): T {
+  if (data && typeof data === "object" && !Object.isFrozen(data)) {
+    Object.freeze(data);
+    for (const value of Object.values(data)) freezeData(value);
+  }
+  return data;
+}
 
 /** 1.3 正式服炮击烟幕统一持续 60 秒，1.5 起按弹种计时。 */
-export function replaySmokeAmmo(clientVersion?: string, current = artillerySmoke): SmokeAmmo {
+function smokeForReplay(clientVersion: string | undefined, current: SmokeAmmo): SmokeAmmo {
   if (!/^1\.3\.0(?:\.\d+)?$/.test(clientVersion ?? "")) return current;
   return Object.fromEntries(Object.entries(current).map(([id, a]) => [id, { ...a, durMs: 60000 }]));
 }
 
-export async function loadUnits(): Promise<UnitDef[]> {
-  if (defs) return list;
-  const r = await fetch(assetUrl("units.json"));
+function indexCatalog(data: UnitCatalogData): UnitCatalog {
+  if (!Array.isArray(data?.units) || !Array.isArray(data.specs)) throw new Error("单位数据缺少单位表或专精表");
+  const { units, specs, gameVersion = "", artillerySmoke = {} } = data;
+  freezeData(artillerySmoke);
+  const defs = new Map<number, UnitDef>();
+  for (const unit of units) {
+    if (!Number.isInteger(unit.id) || defs.has(unit.id)) throw new Error(`无效或重复的单位 ID：${unit.id}`);
+    defs.set(unit.id, unit);
+  }
+  return Object.freeze({
+    gameVersion,
+    units: freezeData(units),
+    specs: freezeData(specs),
+    unitDef(id: number | undefined) {
+      return id === undefined ? undefined : defs.get(id);
+    },
+    resolve(id: number, mods?: Record<number, number>) {
+      const base = defs.get(id);
+      return base && resolveUnit(base, mods);
+    },
+    replaySmokeAmmo(clientVersion?: string) {
+      return smokeForReplay(clientVersion, artillerySmoke);
+    },
+  });
+}
+
+/** 从调用方持有的表创建独立快照。 */
+export function createUnitCatalog(data: UnitCatalogData): UnitCatalog {
+  return indexCatalog(structuredClone(data));
+}
+
+/** 加载指定数据，不发布到默认单位库。响应体已经是独立副本。 */
+export async function loadUnitCatalog(url: string | URL, signal?: AbortSignal): Promise<UnitCatalog> {
+  signal?.throwIfAborted();
+  const r = await fetch(url, { signal });
   if (!r.ok) throw new Error(`单位数据加载失败：${r.status}`);
-  const d: { gameVersion: string; specs: Spec[]; units: UnitDef[]; artillerySmoke: SmokeAmmo } = await r.json();
-  unitGameVersion = d.gameVersion;
-  artillerySmoke = d.artillerySmoke;
-  list = d.units;
-  SPECS = d.specs.map((s) => ({
-    ...s,
-    nameZh: s.id === 12 ? "国民近卫军" : s.nameZh,
-    shortZh: SPEC_SHORT[s.id] ?? s.shortZh ?? s.nameZh.slice(0, 2),
-  }));
-  defs = new Map(list.map((u) => [u.id, u]));
-  return list;
+  const data = await r.json();
+  signal?.throwIfAborted();
+  return indexCatalog(data);
+}
+
+// 原有编辑器和回放入口只使用站点默认目录。并发调用共享一次请求，失败后可重试。
+let defaultCatalog: UnitCatalog | undefined;
+let defaultLoad: Promise<UnitDef[]> | undefined;
+export let SPECS: Spec[] = [];
+export let unitGameVersion = "";
+
+export function replaySmokeAmmo(clientVersion?: string, current?: SmokeAmmo): SmokeAmmo {
+  return current ? smokeForReplay(clientVersion, current) : defaultCatalog?.replaySmokeAmmo(clientVersion) ?? {};
+}
+
+export function loadUnits(): Promise<UnitDef[]> {
+  return defaultLoad ??= loadUnitCatalog(assetUrl("units.json")).then(catalog => {
+    SPECS = catalog.specs.map((s) => ({
+      ...s,
+      nameZh: s.id === 12 ? "国民近卫军" : s.nameZh,
+      shortZh: SPEC_SHORT[s.id] ?? s.shortZh ?? s.nameZh.slice(0, 2),
+    }));
+    defaultCatalog = catalog;
+    unitGameVersion = catalog.gameVersion;
+    return [...catalog.units];
+  }).catch(error => {
+    defaultLoad = undefined;
+    throw error;
+  });
 }
 
 /** 专精全称（例如「国民近卫军」「近卫坦克旅」「美国海军陆战队」） */
@@ -196,7 +267,7 @@ export function specShort(id: number): string {
 }
 
 export function unitDef(id: number | undefined): UnitDef | undefined {
-  return id === undefined ? undefined : defs?.get(id);
+  return defaultCatalog?.unitDef(id);
 }
 
 /** 判断某单位是否存在非默认改装 */
