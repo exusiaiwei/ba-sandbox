@@ -66,3 +66,10 @@ test("实验清单缺字段时不可默认为原版，异步校验只读取调�
   assert.equal(result.rulesRevision, base.rulesRevision);
   assert.equal(result.environment.rules.forestCover, 3);
 });
+
+test("静态参数清单不能声明新雷达算法或额外事件协议", async () => {
+  for (const added of [{ radarAlgorithm: "custom" }, { eventStream: "extra/1" }]) {
+    await assert.rejects(bindPlanningProfile(base, { ...profile, ...added }, bytes), /独立适配/);
+  }
+  assert.equal((await bindPlanningProfile(base, profile, bytes)).environment.rules.forestCover, 3);
+});
