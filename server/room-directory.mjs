@@ -53,6 +53,26 @@ export class RoomDirectory {
       this.records.set(key, record);
       this.count += record.docs.length;
     }
+    this.activationFile = path.join(dataDir, "active-generation");
+    if (fs.existsSync(this.activationFile)) {
+      const active = JSON.parse(fs.readFileSync(this.activationFile, "utf8"));
+      if (!validGeneration(active.generation) || !Number.isSafeInteger(active.since) || active.since < 0) {
+        throw Error("房间代次记录无效");
+      }
+      this.active = active;
+    }
+  }
+
+  // 撤掉配置也可能是一次回切。记住实际启用的代次，让宽限期跨重启且不随重启延长。
+  activate(policy) {
+    if (this.active?.generation !== policy.generation) {
+      const since = this.active || this.records.size ? Date.now() : 0;
+      const next = { generation: policy.generation, since };
+      fs.writeFileSync(this.activationFile + ".tmp", JSON.stringify(next), { mode: 0o600 });
+      fs.renameSync(this.activationFile + ".tmp", this.activationFile);
+      this.active = next;
+    }
+    return policy;
   }
 
   // 运维可原子替换 DATA_DIR/room-policy.json，无需修改客户端的大厅链接。
@@ -63,14 +83,14 @@ export class RoomDirectory {
       const file = fs.statSync(this.policyPath, { throwIfNoEntry: false });
       if (!file) {
         this.cached = undefined;
-        return { generation: "initial", readOnly: false };
+        return this.activate({ generation: "initial", readOnly: false });
       }
       if (this.cached?.ino === file.ino && this.cached?.ctime === file.ctimeMs) return this.cached.value;
       const { generation = "initial", envId, readOnly = false } = JSON.parse(fs.readFileSync(this.policyPath, "utf8"));
       if (!validGeneration(generation) || (envId !== undefined && !isEnv(envId)) || typeof readOnly !== "boolean") {
         throw Error();
       }
-      const value = { generation, envId, readOnly };
+      const value = this.activate({ generation, envId, readOnly });
       this.cached = { ino: file.ino, ctime: file.ctimeMs, value };
       return value;
     } catch {
@@ -184,7 +204,7 @@ export class RoomDirectory {
       const index = path.join(this.dir, key + ".json");
       const reservedAt = fs.statSync(index).mtimeMs;
       // 刚回切到旧代次时给予完整保留期，避免服务重启即清掉归档。
-      const frozen = active.readOnly || record.generation !== active.generation || this.cached?.ctime >= cutoff;
+      const frozen = active.readOnly || record.generation !== active.generation || this.active?.since >= cutoff || this.cached?.ctime >= cutoff;
       const file = d => path.join(this.dir, storageId(record, d) + ".ydoc");
       const keep = d => frozen || rooms.has(storageId(record, d)) ||
         (fs.statSync(file(d), { throwIfNoEntry: false })?.mtimeMs ?? reservedAt) >= cutoff;
