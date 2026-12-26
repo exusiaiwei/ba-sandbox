@@ -1,0 +1,121 @@
+// node --experimental-strip-types tests/planning.browser.mjs [Playwright index.mjs]
+// 真实 DOM、地图、鼠标事件、IndexedDB。利用同一地图在 Node 独立解码并执行对应命令。
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { createServer } from "vite";
+import sharp from "sharp";
+import { createUnitCatalog } from "../src/units.ts";
+import { decodeMapGrids } from "../src/maps.ts";
+import { HeightField } from "../src/heightfield.ts";
+import { BuildingIndex, readBuildings } from "../src/buildings.ts";
+import { createPlanningSession } from "../src/planning-session.ts";
+
+const { chromium } = await import(process.argv[2] || "playwright");
+const root = new URL("../", import.meta.url);
+const slug = "black-coast";
+const resource = file => readFileSync(new URL("public/" + file, root));
+const catalog = createUnitCatalog(JSON.parse(resource("units.json")));
+const read = file => resource("maps/" + slug + "/" + file);
+const info = JSON.parse(read("map.json"));
+const rgba = file => sharp(read(file)).toColourspace("srgb").ensureAlpha().raw().toBuffer();
+const map = { info, ...decodeMapGrids(info, await rgba("height.png"), await rgba("landcover.png")) };
+const buildingData = Uint8Array.from(read("buildings.bin")).buffer;
+const buildings = new BuildingIndex(readBuildings(info, buildingData), new HeightField(map));
+const local = createPlanningSession({ id: "local", environment: { id: "site", catalog }, map,
+  mapRevision: "coast", buildingData });
+const point = (x, y) => [Math.round(x * 10) / 10, Math.round(y * 10) / 10];
+const vite = await createServer({ root: fileURLToPath(root), logLevel: "silent",
+  plugins: process.env.TEST_WEBGL === "lite" ? [{
+    name: "test-small-surface",
+    transform(code, id) {
+      if (id.endsWith("/src/view.ts")) return code.replace("const MAX_SEGMENTS = 1024", "const MAX_SEGMENTS = 128");
+    },
+  }] : [],
+  server: { host: "127.0.0.1", port: 0, hmr: false, watch: null } });
+let browser;
+try {
+  await vite.listen();
+  browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH,
+    args: ["--enable-unsafe-swiftshader", "--use-angle=swiftshader"] });
+  const errors = [];
+  const page = await browser.newPage({ viewport: { width: 1370, height: 900 } });
+  page.setDefaultTimeout(120000);
+  await page.addInitScript(() => localStorage.setItem("ba-sandbox:prefs", JSON.stringify({
+    layers: { trees: false, shadows: false, buildings: false },
+  })));
+  page.on("pageerror", e => { console.error(e); errors.push(e.message); });
+  page.on("dialog", async d => { errors.push(d.message()); await d.dismiss(); });
+  await page.goto(vite.resolvedUrls.local[0] + "#" + slug, { waitUntil: "domcontentloaded" });
+  await page.waitForFunction(() => window.sb?.view.hf && document.getElementById("loading").hidden);
+  assert.deepEqual(errors, []);
+  // 在可交互的地图中心选择一栋可驻守、可摧毁的建筑，避开单位面板。
+  const candidates = Array.from({ length: info.buildings.count }, (_, i) => buildings.building(i))
+    .filter(b => b?.canEnterNow && b.gameDestructible && buildings.garrisonAt(b.x, b.y)?.idx === b.idx)
+    .map(({ idx, x, y }) => ({ idx, x, y }));
+  const hit = await page.evaluate(rows => {
+    const view = sb.view, canvas = view.canvas;
+    const rect = canvas.getBoundingClientRect();
+    for (const b of rows) {
+      const p = view.project(b.x, b.y), x = p.x + rect.left, y = p.y + rect.top;
+      if (x < 480 || x > 900 || y < 190 || y > 640 || document.elementFromPoint(x, y) !== canvas) continue;
+      const at = view.pick(p.x, p.y);
+      if (at && sb.scenery.findBuilding(...at, 25)?.idx === b.idx &&
+          sb.scenery.findBuilding(...at, 18, { includeNonEnterable: true, includeDestroyed: true })?.idx === b.idx)
+        return { ...b, cx: x, cy: y };
+    }
+  }, candidates);
+  assert.ok(hit, "找不到可直接点击的建筑");
+  await page.locator('#toolBtns [data-t="unit"]').click();
+  await page.locator('#unitList [data-id="57"]').click();
+  await page.mouse.click(hit.cx, hit.cy);
+  const infantry = await page.evaluate(() => sb.editor.planning.observe().marks[0]);
+  assert.equal(infantry.unitId, 57);
+  const snap = local.query({ type: "snap", unitId: 57, point: [hit.x, hit.y] });
+  assert.equal(infantry.roof, snap.roof);
+  assert.deepEqual(infantry.pts, [point(...snap.p)]);
+  local.execute({ type: "put", mark: { ...infantry, pts: [[20, 20]], roof: undefined } });
+  local.execute({ type: "garrison", unitId: infantry.id, buildingId: hit.idx });
+  assert.deepEqual(local.observe().marks[0].pts, infantry.pts);
+  await page.locator('#unitCard [data-mod="814"]').selectOption("3346");
+  local.execute({ type: "update", id: infantry.id, patch: { mods: { 814: 3346 } } });
+  const vehicle = { id: "vehicle", unitId: 235, map: slug, type: "unit", pts: [[hit.x + 180, hit.y]], at: 1, color: "enemy" };
+  const query = { type: "visibility", from: infantry.id, to: vehicle.id };
+  local.execute({ type: "put", mark: vehicle });
+  await page.evaluate(mark => sb.editor.planning.execute({ type: "put", mark }), vehicle);
+  async function check(destroyed) {
+    const result = await page.evaluate(query => {
+      const session = sb.editor.planning;
+      const mark = sb.editor.get(query.from);
+      return { weapon: session.query({ type: "unit", id: mark.id }).weapons.at(-1).n,
+        destroyed: sb.scenery.garrisonAt(...mark.pts[0]).destroyed,
+        eye: session.query({ type: "observer", id: mark.id }).eye, sceneEye: sb.scenery.garrisonEye(mark),
+        rubble: sb.view.hf.rubbleSignature, visibility: session.query(query),
+        label: document.querySelector('#labels [data-id="' + mark.id + '"]') !== null };
+    }, query);
+    assert.equal(result.weapon, "M3 MAAWS");
+    assert.equal(result.destroyed, destroyed);
+    assert.equal(result.rubble, destroyed ? String(hit.idx) : "");
+    assert.equal(result.label, true);
+    assert.equal(result.eye, local.query({ type: "observer", id: infantry.id }).eye);
+    if (result.sceneEye > 0) assert.equal(result.eye, Math.max(1.6, catalog.unitDef(57).h || 2, result.sceneEye));
+    assert.deepEqual(result.visibility, local.query(query));
+  }
+  await check(false);
+  await page.locator('#toolBtns [data-t="demolish"]').click();
+  await page.mouse.click(hit.cx, hit.cy);
+  local.execute({ type: "toggleRubble", point: [hit.x, hit.y], id: "ruin", at: 2 });
+  await check(true);
+  await page.locator("#undoBtn").click();
+  local.execute({ type: "undo" });
+  await check(false);
+  console.log("浏览器与 Node 驻楼、改装、拆楼和撤销已验证，准备刷新");
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await page.waitForFunction(() => window.sb?.view.hf && document.getElementById("loading").hidden);
+  await check(false);
+  assert.deepEqual(errors, []);
+  console.log("黑海岸实图通过，DOM 放置、驻楼、改装、拆楼、撤销、刷新与无头通视一致", hit.idx);
+} finally {
+  await browser?.close();
+  await vite.close();
+}

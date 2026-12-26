@@ -1,34 +1,40 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import * as Y from "yjs";
+import { readFileSync } from "node:fs";
+import { createUnitCatalog } from "../src/units.ts";
+import { createPlanningSession } from "../src/planning-session.ts";
 import { EditorSession } from "../src/editor-session.ts";
 import { Store } from "../src/store.ts";
 
 const map = "coast";
 const mark = (type = "mark") => ({ map, type, color: "own", pts: [[12, 14]] });
 
-// 沿用 Store 的实际写入方法、文档和 UndoManager，只跳过 IndexedDB 与网络初始化。
+const catalog = createUnitCatalog(JSON.parse(readFileSync(new URL("../public/units.json", import.meta.url))));
+const env = { envId: "current", catalog, capabilities: { planning: true }, mapRevisions: { coast: "v1", other: "v2" } };
+function terrain(slug = map) {
+  const shape = { w: 600, h: 60, px: 1 }, n = shape.w * shape.h;
+  return { info: { size: [shape.w, shape.h], slug, height: shape, landcover: shape },
+    height: new Float32Array(n), building: new Float32Array(n), landcover: new Uint8Array(n) };
+}
+
+// 真实 Store 与 EditorSession。只替代本地持久化和地图加载。
 function fixture(t) {
-  const plan = Object.create(Store.prototype);
-  plan.listeners = [];
-  plan.docListeners = [];
-  function open() {
-    const doc = plan.doc = new Y.Doc();
-    t.after(() => doc.destroy());
-    plan.marks = doc.getMap("marks");
-    plan.undo = new Y.UndoManager(plan.marks, { captureTimeout: 300 });
-    const changed = () => plan.listeners.forEach(fn => fn());
-    plan.marks.observe(changed);
-    for (const fn of plan.docListeners) fn();
-    changed();
+  const plan = new Store();
+  t.after(() => plan.doc.destroy());
+  const editor = new EditorSession(plan);
+  const grid = terrain();
+  editor.bindMap(grid, env);
+  async function open() {
+    const doc = new Y.Doc();
+    await plan.changeLocal(async () => ({ doc, plan: { documentId: doc.guid }, close: () => doc.destroy() }));
   }
-  open();
-  return { plan, editor: new EditorSession(plan), open };
+  return { plan, editor, open, grid };
 }
 
 test("规划拖动仍走原文档，回放画笔、改字、橡皮和清空不改原文档或撤销栈", t => {
   const { plan, editor } = fixture(t);
-  const u = editor.add({ ...mark("unit"), unitId: 7 });
+  const u = editor.add({ ...mark("unit"), unitId: 57 });
   editor.update(u.id, { pts: [[24, 28]] });
   assert.equal(plan.undo.undoStack.length, 2);
   editor.undo.undo();
@@ -70,7 +76,7 @@ test("规划拖动仍走原文档，回放画笔、改字、橡皮和清空不�
   assert.deepEqual(editor.get(u.id).pts, [[24, 28]]);
 });
 
-test("复盘时房间变更不重绘批注，退出后读取最新文档及其撤销栈", t => {
+test("复盘时房间变更不重绘批注，退出后读取最新文档及其撤销栈", async t => {
   const { plan, editor, open } = fixture(t);
   const original = editor.add(mark());
   let redraws = 0;
@@ -79,19 +85,23 @@ test("复盘时房间变更不重绘批注，退出后读取最新文档及其�
   const smoke = editor.add(mark("smoke"));
   plan.doc.transact(() => plan.marks.delete(original.id), "remote");
   assert.equal(redraws, 2);
-  open();
-  const updated = plan.add(mark("arrow"));
+  await open();
+  const updated = { ...mark("arrow"), id: "remote", at: 1 };
+  plan.doc.transact(() => plan.marks.set(updated.id, updated), "remote");
   assert.equal(redraws, 2);
   assert.deepEqual(editor.forMap(map), [smoke]);
   assert.equal(editor.get(updated.id), undefined);
   editor.leaveReplay();
   assert.equal(redraws, 3);
   assert.deepEqual(editor.forMap(map), [updated]);
+  assert.equal(editor.undo.canUndo(), false);
+  editor.add(mark("pen"));
   editor.undo.undo();
-  assert.equal(plan.marks.size, 0);
+  assert.equal(plan.marks.size, 1);
+  assert.deepEqual(plan.marks.get(updated.id), updated);
 });
 
-test("切图、换房和切换回放令旧输入失效，每次打开同一回放也从空白批注开始", t => {
+test("切图、换房和切换回放令旧输入失效，每次打开同一回放也从空白批注开始", async t => {
   const { editor, open } = fixture(t);
   let interrupted = 0;
   editor.onTargetChange(() => interrupted++);
@@ -101,7 +111,7 @@ test("切图、换房和切换回放令旧输入失效，每次打开同一回�
   editor.invalidate();
   assert.equal(start(), false);
   const beforeRoom = editor.capture();
-  open();
+  await open();
   assert.equal(beforeRoom(), false);
   const beforeReplay = editor.capture();
   editor.enterReplay(map, "same-replay");
@@ -204,4 +214,66 @@ test("真实绘图工具切换目标后丢弃拖动、橡皮和迟到的新增�
   await input.promise;
   assert.equal(placed, 1);
   assert.deepEqual(editor.forMap(map), [original]);
+});
+
+test("同一串部署、改装、放烟和撤销经编辑器与内存入口得到相同战术结果", t => {
+  const { editor, grid, plan } = fixture(t);
+  const local = createPlanningSession({ id: "local", environment: env, map: grid, mapRevision: "v1" });
+  const browser = editor.planning;
+  const query = { type: "visibility", from: "vehicle", to: "team" };
+  const put = (id, x, unitId) => ({ type: "put", mark: {
+    ...mark("unit"), unitId, pts: [[x, 14]], id, at: x,
+  } });
+  for (const command of [put("vehicle", 10, 235), put("team", 290, 57),
+    { type: "update", id: "team", patch: { mods: { 814: 3346 }, yaw: 2, color: "enemy" } },
+    { type: "put", mark: { ...mark("smoke"), id: "puff", at: 3, pts: [[150, 14]] } },
+    { type: "undo" }, { type: "redo" }, { type: "remove", ids: ["puff", "puff"] }]) {
+    assert.equal(browser.execute(command), local.execute(command));
+    assert.deepEqual(browser.observe().marks, local.observe().marks);
+    assert.deepEqual(editor.forMap(map), local.observe().marks);
+    if (!editor.get("team")) continue;
+    assert.deepEqual(browser.query(query), local.query(query));
+    assert.deepEqual(browser.query({ type: "unit", id: "team" }), local.query({ type: "unit", id: "team" }));
+  }
+  const trial = browser.fork("trial");
+  const saved = Y.encodeStateAsUpdate(plan.doc);
+  assert.equal(trial.execute({ type: "undo" }), false);
+  trial.execute({ type: "clear" });
+  assert.equal(trial.observe().marks.length, 0);
+  assert.deepEqual(Y.encodeStateAsUpdate(plan.doc), saved);
+  assert.equal(browser.query(query).detected, true);
+  assert.throws(() => { editor.get("team").pts[0][0] = 50; });
+  for (const patch of [{ unitId: 99 }, { id: "other" }, { pts: [[-1, 0]] }, { mods: { 814: -1 } }]) {
+    assert.throws(() => editor.update("team", patch));
+    assert.throws(() => local.execute({ type: "update", id: "team", patch }));
+  }
+  assert.deepEqual(Y.encodeStateAsUpdate(plan.doc), saved);
+});
+
+test("过期的规划句柄不能跨图、跨文档或通过私看修改原方案", async t => {
+  const { editor, grid, plan, open } = fixture(t);
+  const original = editor.add(mark());
+  const a = editor.planning;
+  const trial = a.fork("independent");
+  editor.bindMap(terrain("other"), env);
+  assert.equal(editor.get(original.id), undefined);
+  assert.throws(() => a.execute({ type: "clear" }));
+  assert.equal(editor.update(original.id, { label: "cross-map" }), false);
+  assert.equal(editor.remove([original.id]), false);
+  assert.throws(() => editor.planning.execute({ type: "put", mark: { ...original, map: "other" } }));
+  editor.bindMap(grid, env);
+  const b = editor.planning;
+  editor.enterReplay(map);
+  assert.equal(plan.sceneStorage.writable, false);
+  assert.throws(() => b.execute({ type: "undo" }));
+  assert.throws(() => editor.planning);
+  editor.leaveReplay();
+  assert.equal(plan.sceneStorage.writable, true);
+  assert.throws(() => b.observe());
+  assert.deepEqual(editor.get(original.id), original);
+  const c = editor.planning;
+  await open();
+  assert.throws(() => c.execute({ type: "clear" }));
+  assert.equal(editor.forMap(map).length, 0);
+  assert.deepEqual(trial.observe().marks, [original]);
 });

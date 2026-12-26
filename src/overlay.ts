@@ -10,10 +10,10 @@ import type { Cap, MapInfo } from "./maps";
 import type { BuildingHit } from "./scenery";
 import { coversMap, estimateRoute, routeTime } from "./route";
 import { COLORS, type Mark } from "./store";
-import { observer, RING_COLORS, unitRings, type UnitCatalog, type UnitDef } from "./units";
+import { RING_COLORS, unitRings, type UnitCatalog, type UnitDef } from "./units";
 import { teamColor, type Team } from "./replay-colors";
 import { unitIcon } from "./icons";
-import { altitudeOf } from "./minis";
+import type { PlanningObserver } from "./scene-contract";
 import { buildPlateInnerHtml, ensurePlateDefs, layoutRoofSquads, MAN_ICON_SVG, renderFlankIconsHtml } from "./plate-hud";
 import "./plate-hud.css";
 import { smokeRingTexture } from "./smoke-tex";
@@ -153,8 +153,8 @@ export class Overlay {
   showObjectives = true;
   /** 兵模顶部高度（由 Minis 提供），单位名牌放在兵模上方 */
   unitTop: ((m: Mark) => number) | null = null;
-  /** 驻楼真实观察点高度（ShootPosition / 碰撞盒中点；建筑彻底塌毁或未驻楼返回 0） */
-  garrisonEye: ((m: Mark) => number) | null = null;
+  /** 规划视野只读取当前场景的观察点，回放观察点由录像时间轴提供。 */
+  planningObserver?: (id: string) => PlanningObserver;
   /** 驻楼所在建筑完整信息（用于传递精确足迹，彻底消除大型/高层建筑自身屋顶遮挡） */
   garrisonInfo: ((m: Mark) => BuildingHit | null) | null = null;
   private lastMarks: readonly Mark[] = [];
@@ -957,14 +957,8 @@ export class Overlay {
     if (!sel || !m || !u || !hf) return this.view.requestRender();
     const c = m.pts[0];
     if (sel.viewshed) {
-      const air = altitudeOf(u, m, hf);
-      const bld = u.type === "Infantry" ? (this.garrisonInfo?.(m) ?? null) : null;
-      const gEye = bld
-        ? (bld.canEnterNow ? bld.eye : 0)
-        : (this.garrisonEye ? this.garrisonEye(m) : m.roof);
-      const obs = observer(u, hf, c, m.garrison ?? true, air > 0 ? air : undefined, gEye);
-      const ignoreFootprints = obs?.inBuilding && bld?.canEnterNow ? bld.footprints : undefined;
-      const vs = this.viewshedParams(u, sel.preset, obs?.inBuilding ?? false, sel.dragging ?? false, ignoreFootprints);
+      const obs = u.type === "Plane" ? undefined : this.planningObserver?.(m.id);
+      const vs = this.viewshedParams(u, sel.preset, obs?.inBuilding ?? false, sel.dragging ?? false, obs?.footprints);
       if (obs && vs.optics > 0) {
         this.viewshedMesh(c, obs.eye, vs.optics, vs.opts, COLORS[m.color]?.hex ?? "#fff");
       }

@@ -1,7 +1,7 @@
 // 规划内核的边界。无 DOM、Yjs 和网络依赖。距离均为引擎米。
 import type { RoutePlan } from "./route.ts";
 import type { UnitDef } from "./units.ts";
-import type { LosResult } from "./heightfield.ts";
+import type { LosResult, RubbleFootprint } from "./heightfield.ts";
 
 export type MarkType = "pen" | "arrow" | "area" | "ring" | "mark" | "unit" | "smoke" | "supply" | "rubble";
 export type MarkColor = "own" | "enemy" | "warn" | "route" | "neutral";
@@ -102,6 +102,13 @@ export interface Visibility {
   los: LosResult;
 }
 
+export type ObserverQuery = { type: "observer"; id: string };
+export interface PlanningObserver {
+  eye: number;
+  inBuilding: boolean;
+  footprints?: readonly RubbleFootprint[];
+}
+
 export type SnapQuery = { type: "snap"; unitId: number; point: [number, number] };
 export type SnapResult = { p: [number, number]; roof?: number };
 
@@ -109,6 +116,7 @@ export interface PlanningSession extends Scenario {
   observe(): ScenarioSnapshot & { readonly environmentId: string; readonly mapRevision: string };
   execute(command: PlanningCommand): boolean;
   query(request: { type: "unit"; id: string }): UnitDef;
+  query(request: ObserverQuery): PlanningObserver;
   query(request: VisibilityQuery): Visibility;
   query(request: SnapQuery): SnapResult;
   fork(id: string): PlanningSession;

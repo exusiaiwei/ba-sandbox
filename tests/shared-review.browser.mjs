@@ -93,16 +93,23 @@ async function share(p, useTable) {
 
 async function exercise() {
   const [planner, speaker, guest, old] = await Promise.all(Array.from({ length: 4 }, client));
-  await planner.evaluate(() => sb.store.add({ map: "ignalina-powerplant", type: "unit", color: "own",
+  await planner.evaluate(() => sb.editor.add({ map: "ignalina-powerplant", type: "unit", color: "own",
     unitId: 57, mods: { 814: 3346 }, pts: [[3222, 3300]] }));
   await Promise.all([speaker, guest, old].map(p => wait(p, () => sb.store.marks.size === 1)));
   const before = await plan(planner);
   await old.evaluate(() => {
     sb.store.provider.disconnect();
-    sb.store.add({ type: "mark", color: "own", map: "ignalina-powerplant", pts: [[10, 10]], label: "offline" });
+    sb.editor.add({ type: "mark", color: "own", map: "ignalina-powerplant", pts: [[10, 10]], label: "offline" });
   });
   await speaker.evaluate(() => { window.saved = { doc: sb.store.doc, undo: sb.store.undo }; });
+  await speaker.evaluate(() => { window.stalePlanner = sb.editor.planning; });
   const first = await share(speaker, true);
+  assert.ok(await speaker.evaluate(() => {
+    try { stalePlanner.execute({ type: "clear" }); return false; } catch { /* 旧会话必须失效 */ }
+    try { sb.editor.add({ type: "unit", unitId: 57, map: "black-coast", color: "enemy", pts: [[12, 12]] }); }
+    catch { return sb.store.marks.size === 0 && !sb.editor.undo.canUndo(); }
+    return false;
+  }));
   console.log("发出跨表复盘邀请");
   await wait(guest, () => !!sb.store.invitation?.unitsRevision);
   assert.deepEqual(await plan(planner), before);
@@ -124,7 +131,7 @@ async function exercise() {
   assert.ok(await guest.evaluate(() => sb.store.marks.size === 0 && sb.view.hf.data.info.slug === "black-coast"));
   await speaker.evaluate(() => sb.editor.add({ type: "smoke", color: "neutral", map: "black-coast", pts: [[230, 240]] }));
   await wait(guest, () => sb.store.marks.size === 1);
-  await planner.evaluate(() => sb.store.add({ type: "rubble", bldIdx: 0, color: "warn", map: "ignalina-powerplant", pts: [[110, 200]] }));
+  await planner.evaluate(() => sb.editor.add({ type: "rubble", bldIdx: 0, color: "warn", map: "ignalina-powerplant", pts: [[110, 200]] }));
   await wait(speaker, () => saved.doc.getMap("marks").size === 2);
   assert.ok(await speaker.evaluate(() => sb.view.hf.rubbleSignature === "" && sb.view.hf.smokePuffs.length === 0));
   console.log("已验证双表解释、标绘隔离与地形");

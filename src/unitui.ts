@@ -4,7 +4,7 @@ import { COLORS, type Mark, type MarkColor } from "./store";
 import type { EditorSession } from "./editor-session";
 import type { Tools } from "./tools";
 import { unitIcon } from "./icons";
-import { CAT_ORDER, CAT_ZH, eyeHeight, hasCustomMods, NATION_ZH, observer, specName, type UnitCatalog, type UnitDef } from "./units";
+import { CAT_ORDER, CAT_ZH, eyeHeight, hasCustomMods, NATION_ZH, specName, type UnitCatalog, type UnitDef } from "./units";
 import { altitudeOf } from "./minis";
 import type { BuildingHit } from "./scenery";
 import { UI_ICONS } from "./ui-icons";
@@ -23,9 +23,6 @@ export class UnitUI {
   private continuous = false;
   private opts: { rings: boolean; viewshed: boolean; preset: ViewshedPreset } = { rings: true, viewshed: true, preset: "dual" };
   private drag: { id: string; moved: boolean } | null = null;
-  /** 位置吸附（步兵进楼/进残骸），由主程序提供 */
-  snap: ((u: UnitDef, p: [number, number]) => { p: [number, number]; roof?: number }) | null = null;
-  /** 单位所在建筑状态（用于显示真实 ShootPosition、容量与塌后视野变化） */
   garrisonInfo: ((m: Mark) => BuildingHit | null) | null = null;
   /** 待放单位变化时通知主程序同步输入状态 */
   onPendingChange: (() => void) | null = null;
@@ -81,13 +78,14 @@ export class UnitUI {
       if (!this.drag) return;
       const r = this.view.canvas.getBoundingClientRect();
       const p = this.view.pick(e.clientX - r.left, e.clientY - r.top);
-      if (!p) return;
+      if (!p || !this.view.hf?.inside(...p)) return;
       if (!this.drag.moved) {
         this.drag.moved = true;
         this.overlay.select(this.drag.id, { ...this.opts, dragging: true });
       }
-      const m = this.editor.get(this.drag.id), u = m && this.catalog.unitDef(m.unitId);
-      const q = u && this.snap ? this.snap(u, p) : { p };
+      const m = this.editor.get(this.drag.id);
+      if (m?.unitId === undefined) return;
+      const q = this.snapById(m.unitId, p);
       // 连续更新会被 UndoManager 按 300 ms 合并成一步
       this.editor.update(this.drag.id, { pts: [[Math.round(q.p[0] * 10) / 10, Math.round(q.p[1] * 10) / 10]], roof: q.roof });
     });
@@ -142,13 +140,20 @@ export class UnitUI {
 
   /** 复制当前选中的单位到附近 */
   duplicateSelected(author: string) {
+    if (!this.editor.writable || this.editor.inReplay) return false;
     const id = this.overlay.selectedId;
     const m = id ? this.editor.get(id) : undefined;
     const u = m && this.catalog.unitDef(m.unitId);
     if (!m || m.type !== "unit" || !u) return false;
     const off = Math.max(15, Math.round(this.view.metersPerPixel() * 24));
     const raw: [number, number] = [m.pts[0][0] + off, m.pts[0][1] + off];
-    const q = this.snap ? this.snap(u, raw) : { p: raw };
+    const hf = this.view.hf;
+    if (!hf) return false;
+    if (!hf.inside(...raw)) {
+      raw[0] = Math.max(0, m.pts[0][0] - off);
+      raw[1] = Math.max(0, m.pts[0][1] - off);
+    }
+    const q = this.snapById(u.id, raw);
     const copy = this.editor.add({
       map: m.map, type: "unit", color: m.color,
       pts: [[Math.round(q.p[0] * 10) / 10, Math.round(q.p[1] * 10) / 10]],
@@ -193,8 +198,7 @@ export class UnitUI {
   }
 
   snapById(uid: number, p: [number, number]): { p: [number, number]; roof?: number } {
-    const u = this.catalog.unitDef(uid);
-    return u && this.snap ? this.snap(u, p) : { p };
+    return this.editor.planning.query({ type: "snap", unitId: uid, point: p });
   }
 
   placed(id: string, keepByKey: boolean) {
@@ -256,7 +260,7 @@ export class UnitUI {
     }
     const prevScroll = this.lastCardId === id ? card.scrollTop : 0;
     this.lastCardId = id;
-    const u = this.catalog.resolve(base.id, m.mods)!;
+    const u = this.editor.planning.query({ type: "unit", id: m.id });
     const modded = hasCustomMods(base, m.mods);
     const km = (v: number) => (v > 0 ? formatDist(v) : "—");
     const weapons = u.weapons
@@ -275,7 +279,9 @@ export class UnitUI {
     const bld = u.type === "Infantry" ? (this.garrisonInfo?.(m) ?? null) : null;
     const gEye = bld ? (bld.canEnterNow ? bld.eye : 0) : (m.roof && m.roof > 2 ? m.roof : 0);
     const demolishedWreck = u.type === "Infantry" && !!bld && bld.destroyed && !bld.canEnterNow;
-    const obs = this.view.hf ? observer(u, this.view.hf, m.pts[0], m.garrison ?? true, air > 0 ? air : undefined, gEye) : null;
+    // 固定翼仅展示预设高度，不参与规划通视。
+    const obs = u.type === "Plane" ? { eye: air, inBuilding: false }
+      : this.editor.planning.query({ type: "observer", id: m.id });
     const inB = u.type === "Infantry" && gEye > 0;
     const curAlt = m.alt ?? (u.type === "Plane" ? "high" : "low");
     const presetInfo = VIEWSHED_PRESETS.find((p) => p.id === this.opts.preset) ?? VIEWSHED_PRESETS[0];
