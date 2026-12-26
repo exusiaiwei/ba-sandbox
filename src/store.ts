@@ -105,8 +105,14 @@ export class Store {
     if (lecture) for (const f of this.lectureListeners) f();
   };
 
+  // 断开同步时保留纯批注快照。退出/换片不销毁唯一副本，不落盘也不回灌房间。
+  readonly interruptedNotes: string[] = [];
+
   private show(next: Target) {
     if (this.active === next) return;
+    if (this.shared && this.status === "obsolete" && this.marks.size) {
+      this.interruptedNotes.push(this.exportAnnotations());
+    }
     if (this.active.connection) this.active.connection.onState = undefined;
     this.active.storage.detach();
     this.active = next;

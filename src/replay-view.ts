@@ -502,6 +502,7 @@ export class ReplayPlayer {
     const synced = this.playback.connected;
     el.hidden = false;
     el.classList.toggle("ok", synced);
+    if (this.store.status === "obsolete") { el.textContent = "同步已停止 · 批注可在方案中导出"; return; }
     if (this.store.readOnly) { el.textContent = "共享复盘 · 只读"; return; }
     if (synced && this.store.lecturer !== null) {
       el.textContent = this.store.isLecturer ? "讲解式 · 你控制时间轴" : "讲解式 · 时间轴由讲解师控制";
