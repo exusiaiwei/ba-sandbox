@@ -73,9 +73,9 @@ export class ReplayCatalogUI {
     revisions.textContent = `单位 ${env.unitsRevision.slice(0, 8)} · 地图 ${env.mapRevisions[map.slug].slice(0, 8)} · 规则 ${env.rulesRevision.slice(0, 8)}`;
     revisions.title = [env.envId, map.slug, env.mapRevisions[map.slug], env.unitsRevision, env.rulesId, env.rulesRevision, env.decoderId, env.decoderRevision].join("\n");
     const notes = [];
-    if (local) notes.push("仅替换单位表，地图和规则沿用站点版本。");
+    if (local) notes.push(`本机表含 ${env.catalog.units.length} 个单位，地图和规则沿用站点版本。`);
     if (mismatch || !recorded || !env.gameVersion) notes.push("版本未核实，视野与战报推算仅供参考。");
-    if (local && !Object.keys(env.catalog.replaySmokeAmmo(recorded)).length) notes.push("此表缺少炮击烟幕数据。");
+    if (local && !Object.keys(env.catalog.replaySmokeAmmo(recorded)).length) notes.push("此表缺少炮击烟幕数据，无法按弹种推算烟幕。");
     if (missingUnits) notes.push(`${missingUnits} 种单位在表中缺失。`);
     if (unmatchedLoadouts) notes.push(`${unmatchedLoadouts} 个单位的部分挂载无法核对。`);
     if (!raw) notes.push(local ? "已核对共享复盘所用的本机表。" : "共享回放使用站点单位表。");

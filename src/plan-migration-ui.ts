@@ -53,8 +53,10 @@ export async function previewMigration(doc: MigrationDocument, site: Environment
     el(".pm-policy").textContent = !hasUnits ? "" : preserve
       ? "优先保留原武器和能力，无法唯一对应的配装会单独保留。"
       : "未改装的槽位使用新版默认值，手动选择的挂载仍逐项核对。";
-    el(".pm-source span").textContent = table
-      ? "原单位表 · " + (table === site ? "站点" : "本机") + " " + table.unitsRevision.slice(0, 8)
+    const description = el(".pm-source span");
+    description.title = table?.unitsRevision ?? revision ?? "";
+    description.textContent = table
+      ? `原单位表 · ${table === site ? "站点" : "本机"} ${table.unitsRevision.slice(0, 8)} · ${table.catalog.units.length} 个单位 · ${table.gameVersion || "游戏版本未知"}`
       : revision ? "需原单位表 " + revision.slice(0, 8) : "原单位表未知";
     report = previewPlan(doc, site, {
       mode: preserve ? "preserve" : "defaults", source: table,
@@ -72,7 +74,9 @@ export async function previewMigration(doc: MigrationDocument, site: Environment
       group.append(summary);
       const counts = new Map<string, number>();
       for (const row of rows) {
-        const label = (maps.get(row.map) ?? row.map) + " / " + row.label;
+        const original = Object.hasOwn(doc.mapRevisions, row.map) ? doc.mapRevisions[row.map] : null;
+        const map = maps.get(row.map) ?? row.map;
+        const label = (original ? map + " · " + original.slice(0, 8) : map) + " / " + row.label;
         const key = label + "\n" + row.detail;
         counts.set(key, (counts.get(key) ?? 0) + 1);
       }
@@ -125,8 +129,10 @@ export async function previewMigration(doc: MigrationDocument, site: Environment
       if (!selected) return;
       pending?.abort();
       const request = pending = new AbortController();
-      save.disabled = true;
+      // 换文件期间或校验失败时，不把上次成功读取的表显示成新结果。
+      table = undefined;
       error.textContent = "正在读取原单位表…";
+      render();
       try {
         const next = await bindLocalUnits(site, await selected.arrayBuffer(), request.signal);
         request.signal.throwIfAborted();
