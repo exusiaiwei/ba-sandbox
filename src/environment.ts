@@ -125,5 +125,6 @@ export async function bindLocalUnits(base: Environment, data: ArrayBuffer, signa
   signal?.throwIfAborted();
   return assemble({
     ...base, source: "local", channel: "local", catalog, gameVersion: catalog.gameVersion, unitsRevision,
+    capabilities: Object.freeze({ ...base.capabilities, combat: false }),
   }, signal);
 }

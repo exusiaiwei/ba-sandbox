@@ -73,3 +73,24 @@ test("指定表共享需要完全匹配协商环境与地图，加入后不能�
   assert.throws(() => bindReplayScene(recording, site, map, false, grant), /不匹配/);
   assert.throws(() => bindReplayScene(recording, local, map, false, { ...grant, mapRevision: "other" }), /不匹配/);
 });
+
+test("扩展录像与原版使用同图同单位时保留声明，选图与直接绑定均拒绝静默回退", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { peekReplayZip, decodeReplayRaw, bindReplay } = await import("../src/replay.ts");
+  const fixture = readFileSync(new URL("./fixtures/black-coast.synthetic.replay.zip", import.meta.url));
+  // 替换合成样本的未压缩元数据，保持字节长度与目录中其他记录的位置。
+  const start = fixture.indexOf('{"mapSceneName"'), end = fixture.indexOf("}", start) + 1;
+  assert.ok(start > 0 && end > start);
+  for (const marker of [{ modName: "Example", modVersion: "0.9" }, { ModVersion: "1" }]) {
+    const bytes = Uint8Array.from(fixture);
+    const json = JSON.stringify({ mapSceneName: "Delta", ...marker });
+    assert.ok(json.length <= end - start);
+    bytes.set(Buffer.from(json.padEnd(end - start)), start);
+    const { header, zip } = await peekReplayZip(bytes.buffer);
+    assert.equal(header.modVersion, marker.modVersion ?? marker.ModVersion);
+    assert.throws(() => replayMap(header, site), /扩展/);
+    const raw = await decodeReplayRaw(zip, header);
+    assert.throws(() => bindReplayScene(raw, local, map, true), /扩展/);
+    assert.throws(() => bindReplay(raw, site.catalog, 10), /扩展/);
+  }
+});
