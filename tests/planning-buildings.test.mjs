@@ -187,3 +187,49 @@ test("旋转多体块按命中楼体的最高处驻守，缩放和地基偏差�
   assert.equal(index.setDestroyed([]).changed, true);
   assert.equal(index.garrisonAt(100, 40).eye, 29);
 });
+
+test("当前视图与规划只持有一份动态地形，副本另建，拒绝误接其他地图或规则", () => {
+  const options = setup();
+  const terrain = new HeightField(options.map);
+  const plan = createPlanningSession({ ...options, terrain });
+  plan.execute(demolish(250));
+  plan.execute({ type: "put", mark: smoke });
+  plan.query(query);
+  assert.equal(terrain.rubbleSignature, "1");
+  assert.equal(terrain.smokePuffs.length, 1);
+  const fork = plan.fork("trial");
+  fork.execute(demolish(250));
+  fork.execute({ type: "remove", id: smoke.id });
+  assert.equal(fork.query(query).los.blockedBy, "建筑");
+  assert.equal(terrain.rubbleSignature, "1");
+  assert.equal(terrain.smokePuffs.length, 1);
+  assert.throws(() => createPlanningSession({ ...setup(), terrain }), /地图或视野规则/);
+  const environment = { ...options.environment, rules: { ...terrain.rules, smokeHeight: 5 } };
+  assert.throws(() => createPlanningSession({ ...options, terrain, environment }), /地图或视野规则/);
+});
+
+test("图边与重叠实楼的吸附、按编号驻楼及拆楼均保留原楼号", () => {
+  for (const [slug, point, idx] of [["kaliningrad", [4834, 10], 227], ["daugavpils", [4821, 2647], 3095]]) {
+    const read = name => readFileSync(new URL("../public/maps/" + slug + "/" + name, import.meta.url));
+    const info = JSON.parse(read("map.json"));
+    const buildingData = Uint8Array.from(read("buildings.bin")).buffer;
+    // 这里只验证平面选楼。使用实图的尺寸和体块，小型平地代替高程栅格。
+    info.height = info.landcover = { w: 4, h: 4, px: Math.max(...info.size) / 4 };
+    const map = { info, height: new Float32Array(16), building: new Float32Array(16), landcover: new Uint8Array(16) };
+    const hf = new HeightField(map);
+    const buildings = new BuildingIndex(readBuildings(info, buildingData), hf);
+    const plan = createPlanningSession({ id: "real", map, buildingData, mapRevision: "r", environment: { id: "env", catalog } });
+    assert.equal(buildings.findBuilding(...point, 25)?.idx, idx);
+    const { p, roof } = plan.query({ type: "snap", point, unitId: 57 });
+    assert.ok(hf.inside(...p));
+    assert.ok(roof !== undefined);
+    assert.equal(buildings.garrisonAt(...p)?.idx, idx);
+    plan.execute({ type: "put", mark: { ...from, map: slug, pts: [p], roof } });
+    plan.execute({ ...garrison, buildingId: idx });
+    assert.deepEqual(plan.observe().marks[0].pts, [p]);
+    assert.ok(plan.execute({ ...demolish(0), point }));
+    const r = plan.fork("copy").observe().marks.at(-1);
+    assert.equal(r.bldIdx, idx);
+    assert.ok(hf.inside(...r.pts[0]));
+  }
+});

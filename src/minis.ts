@@ -7,7 +7,8 @@ import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { MeshoptDecoder } from "three/examples/jsm/libs/meshopt_decoder.module.js";
 import type { HeightField } from "./heightfield";
 import { HELICOPTER_ALTITUDE } from "./helicopter";
-import { COLORS, type Mark } from "./store";
+import { COLORS } from "./mark-colors.ts";
+import type { Mark } from "./scene-contract.ts";
 import type { UnitCatalog, UnitDef } from "./units";
 import type { View } from "./view";
 

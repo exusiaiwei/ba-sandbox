@@ -9,13 +9,14 @@ export class YjsSceneStorage implements SceneStorage {
   private view?: { canWrite: () => boolean; changed: () => void };
   private version = 0;
   private readonly dragOrigin = {};
-  private dragged?: string;
+  private dragged?: { id: string; dragId: string };
 
   constructor(doc: Y.Doc) {
     this.doc = doc;
     this.marks = doc.getMap<Mark>("marks");
     this.history = new Y.UndoManager(this.marks, {
-      captureTimeout: 300,
+      // 手势由调用方标识，不按消息频率猜测。离散提交、换目标、远端编辑均显式停止合并。
+      captureTimeout: Infinity,
       trackedOrigins: new Set([null, this.dragOrigin]),
       // applyUpdate 即便不传 origin 也不能进入本地撤销栈。
       captureTransaction: tx => tx.local,
@@ -73,10 +74,10 @@ export class YjsSceneStorage implements SceneStorage {
 
   commit(edit: SceneEdit) {
     if (!this.writable) return;
-    const drag = edit.type === "replace" && edit.drag;
-    if (drag && this.dragged !== edit.mark.id) {
+    const drag = edit.type === "replace" && edit.dragId;
+    if (drag && (this.dragged?.id !== edit.mark.id || this.dragged.dragId !== drag)) {
       this.history.stopCapturing();
-      this.dragged = edit.mark.id;
+      this.dragged = { id: edit.mark.id, dragId: drag };
     }
     this.doc.transact(() => {
       if (edit.type === "delete") {

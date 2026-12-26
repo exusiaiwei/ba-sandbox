@@ -1,6 +1,7 @@
 // 工具事件转换为场景命令。编辑器不拥有标记、事务或撤销栈。
 import { createPlanningSession } from "./planning-session.ts";
 import { createScenario } from "./scenario.ts";
+import type { HeightField } from "./heightfield.ts";
 import type { Environment } from "./environment.ts";
 import type { MapData } from "./maps.ts";
 import type { Mark, MarkPatch, PlanningSession, Scenario, ScenarioCommand } from "./scene-contract.ts";
@@ -10,7 +11,7 @@ type Documents = Pick<Store, "sceneId" | "sceneStorage" | "shared" | "onChange" 
 
 export class EditorSession {
   private readonly documents: Documents;
-  private site?: { map: MapData; environment: Environment; buildingData?: ArrayBuffer };
+  private site?: { map: MapData; environment: Environment; buildingData?: ArrayBuffer; terrain?: HeightField };
   private plan?: PlanningSession;
   private privateNotes?: Scenario;
   private sharedNotes?: Scenario;
@@ -28,8 +29,8 @@ export class EditorSession {
     });
   }
 
-  bindMap(map: MapData, environment: Environment, buildingData?: ArrayBuffer) {
-    this.site = { map, environment, buildingData };
+  bindMap(map: MapData, environment: Environment, buildingData?: ArrayBuffer, terrain?: HeightField) {
+    this.site = { map, environment, buildingData, terrain };
     this.invalidate();
   }
 
@@ -126,7 +127,7 @@ export class EditorSession {
     return mark;
   }
 
-  update(id: string, patch: MarkPatch) { return this.apply({ type: "update", id, patch }); }
+  update(id: string, patch: MarkPatch, dragId?: string) { return this.apply({ type: "update", id, patch, dragId }); }
   remove(ids: string[]) { return this.apply({ type: "remove", ids }); }
   clearMap(map: string) {
     if (this.target()?.observe().map === map) this.apply({ type: "clear" });

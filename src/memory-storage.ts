@@ -7,6 +7,7 @@ export function memoryStorage(initial: readonly Mark[]): SceneStorage {
   type Change = { index: number; before?: Mark; after?: Mark };
   const history: Change[][] = [];
   let cursor = 0;
+  let lastDrag: string | undefined;
   let revision = 0;
   function apply(changes: Change[], reverse = false) {
     // 删除从后往前做，恢复时从前往后插回。
@@ -29,8 +30,8 @@ export function memoryStorage(initial: readonly Mark[]): SceneStorage {
     list: map => marks.filter(m => m.map === map),
     canUndo: () => cursor > 0,
     canRedo: () => cursor < history.length,
-    undo: () => cursor > 0 && apply(history[--cursor], true),
-    redo: () => cursor < history.length && apply(history[cursor++]),
+    undo() { lastDrag = undefined; return cursor > 0 && apply(history[--cursor], true); },
+    redo() { lastDrag = undefined; return cursor < history.length && apply(history[cursor++]); },
     commit(edit: SceneEdit) {
       const changes: Change[] = [];
       if (edit.type === "insert") {
@@ -45,9 +46,16 @@ export function memoryStorage(initial: readonly Mark[]): SceneStorage {
           if (ids.has(before.id)) changes.push({ index, before });
         });
       }
-      history.length = cursor;
-      cursor++;
-      history.push(changes);
+      const dragId = edit.type === "replace" ? edit.dragId : undefined;
+      const previous = history[cursor - 1]?.[0];
+      if (dragId && dragId === lastDrag && previous?.after?.id === changes[0].after?.id) {
+        previous.after = changes[0].after;
+      } else {
+        history.length = cursor;
+        cursor++;
+        history.push(changes);
+      }
+      lastDrag = dragId;
       apply(changes);
     },
   };

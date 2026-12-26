@@ -4,7 +4,8 @@ import { renderAsset } from "./render-assets";
 import { outlineMask, softenMask } from "./label-mask";
 import { darkLabel } from "./replay-colors";
 import { symbolSVG } from "./milsym";
-import { COLORS, type MarkColor } from "./store";
+import { COLORS } from "./mark-colors.ts";
+import type { MarkColor } from "./scene-contract.ts";
 import type { UnitDef } from "./units";
 
 export type IconMode = "game" | "nato";

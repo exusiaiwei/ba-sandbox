@@ -1,9 +1,9 @@
 // 预览不操作 Store。只有经确认的 marks 才能写入新文档。无法确认的标记保留原始值。
 import type { Environment } from "./environment.ts";
-import { estimateRoute } from "./route.ts";
-import type { Mark } from "./store.ts";
+import { markProblem } from "./mark-validation.ts";
+import type { Mark } from "./scene-contract.ts";
 import { resolveUnit, type UnitDef, type UnitModOpt, type Weapon } from "./units.ts";
-import { unresolvedReference, type PlanOrigin as Origin, type UnresolvedMark } from "./plan-document.ts";
+import type { PlanOrigin as Origin, UnresolvedMark } from "./plan-document.ts";
 
 export interface MigrationDocument extends Origin {
   marks: readonly Mark[];
@@ -149,7 +149,7 @@ export function previewPlan(doc: MigrationDocument, target: Environment, options
       report.unresolved.push({ mark: structuredClone(mark), envId: doc.envId, mapRevision: oldRevision, reason });
     };
     if (!entry || !target.mapRevisions[map]) { reject("站点缺少此地图"); continue; }
-    const reason = unresolvedReference(mark);
+    const reason = markProblem(mark);
     if (reason) { reject(reason); continue; }
     const notes: string[] = [];
     if (oldRevision !== target.mapRevisions[map]) {
@@ -161,7 +161,6 @@ export function previewPlan(doc: MigrationDocument, target: Environment, options
       if (!options.trustLegacyCoordinates) { reject("原方案缺少地图修订"); continue; }
       notes.push("按站点同名地图解释坐标");
     }
-    if (mark.route && !estimateRoute(mark.pts, mark.route)) { reject("路线采样或车速无效"); continue; }
     let next = mark;
     if (mark.type === "unit") {
       const to = target.catalog.unitDef(mark.unitId);

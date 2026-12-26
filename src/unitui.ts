@@ -1,6 +1,7 @@
 // 单位库面板、单位卡片、单位图标的拖动与选择。
 import { formatDist, VIEWSHED_PRESETS, type Overlay, type ViewshedPreset } from "./overlay";
-import { COLORS, type Mark, type MarkColor } from "./store";
+import { COLORS } from "./mark-colors.ts";
+import type { Mark, MarkColor } from "./scene-contract.ts";
 import type { EditorSession } from "./editor-session";
 import type { Tools } from "./tools";
 import { unitIcon } from "./icons";
@@ -22,7 +23,7 @@ export class UnitUI {
   private pending: number | null = null;
   private continuous = false;
   private opts: { rings: boolean; viewshed: boolean; preset: ViewshedPreset } = { rings: true, viewshed: true, preset: "dual" };
-  private drag: { id: string; moved: boolean } | null = null;
+  private drag: { id: string; moved: boolean; dragId: string } | null = null;
   garrisonInfo: ((m: Mark) => BuildingHit | null) | null = null;
   /** 待放单位变化时通知主程序同步输入状态 */
   onPendingChange: (() => void) | null = null;
@@ -72,7 +73,7 @@ export class UnitUI {
       if (this.tools.tool === "eraser") return this.editor.remove([id]);
       this.select(id);
       // 选中会重绘图标，按下的元素随即被替换，所以拖动期间监听 window 而不是元素
-      this.drag = { id, moved: false };
+      this.drag = { id, moved: false, dragId: crypto.randomUUID() };
     });
     addEventListener("pointermove", (e) => {
       if (!this.drag) return;
@@ -86,8 +87,8 @@ export class UnitUI {
       const m = this.editor.get(this.drag.id);
       if (m?.unitId === undefined) return;
       const q = this.snapById(m.unitId, p);
-      // 连续更新会被 UndoManager 按 300 ms 合并成一步
-      this.editor.update(this.drag.id, { pts: [[Math.round(q.p[0] * 10) / 10, Math.round(q.p[1] * 10) / 10]], roof: q.roof });
+      // 同一次按下到松开只占一个撤销步骤
+      this.editor.update(this.drag.id, { pts: [[Math.round(q.p[0] * 10) / 10, Math.round(q.p[1] * 10) / 10]], roof: q.roof }, this.drag.dragId);
     });
     const end = () => {
       const d = this.drag;

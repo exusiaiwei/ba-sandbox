@@ -108,3 +108,13 @@ test("未知旧档显式指定解释目录和坐标后才可复制，废墟索�
   assert.equal(report.source.unitsRevision, target.unitsRevision);
   assert.equal(report.unresolved[0].mark.bldIdx, 6);
 });
+
+test("无效烟幕与车速在迁移预览中保留原件，不能直接带入新档", () => {
+  const marks = [
+    { ...mark, id: "smoke", type: "smoke", r: 0 },
+    { ...mark, id: "path", type: "arrow", pts: [[0, 0], [1, 1]], route: { speed: [0, 0], legs: [{ roadFraction: 0 }] } },
+  ];
+  const report = previewPlan({ ...doc, marks }, target, { mode: "defaults", source });
+  assert.deepEqual(report.marks, []);
+  assert.deepEqual(report.unresolved.map(m => m.mark), marks);
+});

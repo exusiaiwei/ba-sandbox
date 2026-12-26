@@ -1,7 +1,7 @@
 // 文件只描述方案与来源。解析未知版本不等于选择当前环境解释它。
 import type { Environment } from "./environment.ts";
-import { estimateRoute } from "./route.ts";
-import type { Mark } from "./store.ts";
+import { markProblem, validateMark } from "./mark-validation.ts";
+import type { Mark } from "./scene-contract.ts";
 
 export interface PlanOrigin {
   documentId: string;
@@ -27,7 +27,6 @@ export interface PlanDocument extends PlanOrigin {
   unresolved?: UnresolvedMark[];
 }
 
-import { validateMark } from "./mark-validation.ts";
 
 const text = (v: unknown) => typeof v === "string" && v.trim().length > 0;
 const record = (v: unknown) => !!v && typeof v === "object" && !Array.isArray(v);
@@ -95,16 +94,6 @@ export function serializePlan(plan: PlanDocument): string {
   return JSON.stringify(validatePlan(plan), null, 1);
 }
 
-/** 当前规划还没有这些实体，不能悄悄把乘员当成地面单位。 */
-export function unresolvedReference(mark: Mark): string | undefined {
-  if (["carrierId", "transportId", "passengers", "cargo", "transport", "cargoIds"].some(k => Object.hasOwn(mark, k))) {
-    return "运输关系需重新核对";
-  }
-  if (["capId", "captureId", "capIndex", "objectiveId"].some(k => Object.hasOwn(mark, k))) {
-    return "占点引用需重新核对";
-  }
-}
-
 /** 仅兼容的方案可以直接合并或打开。迁移工具可以先解析文件，另行核对目录。 */
 export function assertPlanCompatible(plan: PlanDocument, site: Environment): void {
   validatePlan(plan);
@@ -114,9 +103,8 @@ export function assertPlanCompatible(plan: PlanDocument, site: Environment): voi
     if (site.mapRevisions[slug] !== rev) throw new Error(`方案地图修订不匹配（${slug}）`);
   }
   for (const m of plan.marks) {
-    const reason = unresolvedReference(m);
+    const reason = markProblem(m);
     if (reason) throw new Error(reason);
-    if (m.route && !estimateRoute(m.pts, m.route)) throw new Error("路线采样或车速无效");
     if (m.type !== "unit") continue;
     const def = site.catalog.unitDef(m.unitId);
     if (!def) throw new Error(`当前单位表缺少单位 #${m.unitId}`);

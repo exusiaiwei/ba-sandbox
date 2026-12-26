@@ -43,7 +43,7 @@ export type ScenarioCommand =
   | { type: "put"; mark: Mark }
   | { type: "remove"; id: string }
   | { type: "remove"; ids: readonly string[] }
-  | { type: "update"; id: string; patch: MarkPatch }
+  | { type: "update"; id: string; patch: MarkPatch; dragId?: string }
   | { type: "clear" }
   | { type: "undo" }
   | { type: "redo" };
@@ -64,10 +64,10 @@ export interface Scenario {
   fork(newId: string): Scenario;
 }
 
-/** 一次提交是一个撤销步骤。只有连续拖动同一单位才可以合并。 */
+/** 一次提交是一个撤销步骤。只有同一手势连续拖动同一单位才合并。 */
 export type SceneEdit =
   | { type: "insert"; mark: Mark }
-  | { type: "replace"; mark: Mark; drag: boolean }
+  | { type: "replace"; mark: Mark; dragId?: string }
   | { type: "delete"; ids: readonly string[] };
 
 /** 每个后端绑定一个文档。场景负责单图作用域和业务校验，存储负责事务及本地历史。 */

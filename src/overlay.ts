@@ -9,7 +9,8 @@ import { FOREST, type HeightField, type LosResult, type RubbleFootprint, type Vi
 import type { Cap, MapInfo } from "./maps";
 import type { BuildingHit } from "./scenery";
 import { coversMap, estimateRoute, routeTime } from "./route";
-import { COLORS, type Mark } from "./store";
+import { COLORS } from "./mark-colors.ts";
+import type { Mark } from "./scene-contract.ts";
 import { RING_COLORS, unitRings, type UnitCatalog, type UnitDef } from "./units";
 import { teamColor, type Team } from "./replay-colors";
 import { unitIcon } from "./icons";

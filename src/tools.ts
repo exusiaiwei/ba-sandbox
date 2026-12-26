@@ -1,6 +1,6 @@
 // 绘图工具与指针交互。
 import { DEFAULT_SMOKE_R, DEFAULT_SUPPLY_R, pathLength, smokePuffs, UI_SCALE, type Overlay } from "./overlay";
-import type { Mark, MarkColor } from "./store";
+import type { Mark, MarkColor } from "./scene-contract.ts";
 import type { EditorSession } from "./editor-session";
 import type { View } from "./view";
 
