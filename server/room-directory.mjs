@@ -35,6 +35,8 @@ export class RoomDirectory {
     this.dir = path.join(dataDir, "scenes");
     this.policyPath = path.join(dataDir, "room-policy.json");
     this.replays = path.join(dataDir, "replays");
+    // 旧服务只认识 replays/。被复盘引用的不可变录像在 scenes/ 下保留第二个名字。
+    this.pins = path.join(this.dir, "replays");
     this.canCreate = canCreate;
     this.isFull = isFull;
     fs.mkdirSync(this.dir, { recursive: true });
@@ -93,6 +95,24 @@ export class RoomDirectory {
     return record;
   }
 
+  // 与旧服务交替运行时，任一路径都可能首先存在。跨文件系统只能复制。
+  retainReplay(fileId) {
+    const name = fileId + ".replay.zip";
+    const upload = path.join(this.replays, name);
+    const pin = path.join(this.pins, name);
+    const available = fs.existsSync(upload), retained = fs.existsSync(pin);
+    if (available === retained) return available;
+    if (!retained) fs.mkdirSync(this.pins, { recursive: true });
+    const [source, dest] = available ? [upload, pin] : [pin, upload];
+    try { fs.linkSync(source, dest); }
+    catch (e) {
+      if (!["EXDEV", "EPERM", "ENOTSUP", "EMLINK"].includes(e.code)) throw e;
+      fs.copyFileSync(source, dest + ".tmp");
+      fs.renameSync(dest + ".tmp", dest);
+    }
+    return true;
+  }
+
   negotiate(roomId, request) {
     const { protocol, format, envId, scope: type, instanceId, replay, create = false } = request ?? {};
     if (protocol !== 2 || format !== 2) reject(409, "房间协议或文档格式不匹配");
@@ -122,11 +142,13 @@ export class RoomDirectory {
         reject(409, "复盘的录像、使用环境或地图修订不匹配");
       }
       if (!existing && !create) reject(404, "复盘不存在");
-      if (!fs.existsSync(path.join(this.replays, target.fileId + ".replay.zip"))) reject(404, "回放文件不存在或已过期");
-      if (existing) doc = existing;
-      else {
+      if (!existing) {
         reserve();
         if (this.isFull(storageId(record, doc))) reject(403, "规划文档只读");
+      }
+      if (!this.retainReplay(target.fileId)) reject(404, "回放文件不存在或已过期");
+      if (existing) doc = existing;
+      else {
         doc = makeDoc(target);
         this.save({ ...record, docs: [...record.docs, doc] });
       }
@@ -179,6 +201,13 @@ export class RoomDirectory {
         this.records.delete(key);
       }
       for (const d of record.docs) if (!docs.includes(d)) fs.rmSync(file(d), { force: true });
+    }
+    // 先按所有代次、房间和复盘汇总，最后一份引用过期才释放。升级时也补齐早期版本缺少的链接。
+    for (const id of retainedFiles) this.retainReplay(id);
+    for (const file of fs.existsSync(this.pins) ? fs.readdirSync(this.pins) : []) {
+      if (/^[0-9a-f]{32}\.replay\.zip$/.test(file) && !retainedFiles.has(file.slice(0, 32))) {
+        fs.unlinkSync(path.join(this.pins, file));
+      }
     }
     return { retainedFiles, retainedRooms };
   }

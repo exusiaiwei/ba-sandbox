@@ -5,6 +5,7 @@ import { once } from "node:events";
 import { mkdtemp, readdir, readFile, rename, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { readVarUint } from "lib0/decoding";
@@ -40,9 +41,15 @@ async function fixture(t) {
       env: { ...process.env, PORT: "0", SYNC_HOST: "127.0.0.1", DEFAULT_ROOMS: "", DATA_DIR: data },
       stdio: ["ignore", "pipe", "inherit"],
     });
-    const [line] = await once(server.stdout, "data");
-    origin = "http://127.0.0.1:" + /端口 (\d+)/.exec(String(line))[1];
-    globalThis.location = { href: origin + "/" };
+    // 启动时可能先打印过期清理报告。
+    for await (const line of createInterface({ input: server.stdout })) {
+      const match = /端口 (\d+)/.exec(line);
+      if (!match) continue;
+      origin = "http://127.0.0.1:" + match[1];
+      globalThis.location = { href: origin + "/" };
+      return;
+    }
+    throw new Error("测试服务未启动");
   }
 
   async function stop() {
@@ -321,4 +328,34 @@ test("客户端核对回包，既不借用其他文档与地址，也不回退�
   request.mock.mockImplementation(async () => new Response(null, { status: 404 }));
   await assert.rejects(negotiateRoom(room, envA), { status: 404 });
   assert(request.mock.calls.every(c => c.arguments[0] === "https://example.test/board/ws/v2/" + room.id));
+});
+
+test("旧服务清理公共大厅与上传目录后，恢复有效复盘和公开入口，过期后释放引用", timeout, async t => {
+  const f = await fixture(t);
+  const { room, data } = f;
+  await fetch(f.origin + "/ws/lobby", { method: "POST", body: JSON.stringify({ key: room.key, title: "公开战局" }) });
+  const a = await negotiateRoom(room, envA);
+  const body = "PK" + "0".repeat(60);
+  const upload = await fetch(f.origin + "/ws/replays/" + room.id, { method: "POST", headers: headers(room), body });
+  const { fileId } = await upload.json();
+  const replay = { replayId: randomUUID(), fileId, envId: envB, mapSlug: "black-coast", mapRevision: "a".repeat(16) };
+  const opts = { instanceId: a.instanceId, replay };
+  const b = await negotiateRoom(room, envA, { ...opts, create: true });
+  const zip = join(data, "replays", fileId + ".replay.zip");
+  const pin = join(data, "scenes", "replays", fileId + ".replay.zip");
+  const lobby = async () => (await (await fetch(f.origin + "/ws/lobby?protocol=2")).json()).rooms;
+  await f.stop();
+  await writeFile(join(data, "lobby.json"), "[]");
+  await rm(zip);
+  await f.start();
+  assert.equal((await lobby())[0].title, "公开战局");
+  assert.equal((await negotiateRoom(room, envA, opts)).documentId, b.documentId);
+  const response = await fetch(f.origin + "/ws/replays/" + room.id + "/" + fileId, { headers: headers(room) });
+  assert.equal(await response.text(), body);
+  await f.stop();
+  const past = new Date(Date.now() - 40 * 86400_000);
+  for (const file of [zip, pin, join(data, "scenes", room.id + ".initial.json")]) await utimes(file, past, past);
+  await f.start();
+  assert.deepEqual(await lobby(), []);
+  for (const file of [zip, pin]) await assert.rejects(readFile(file), { code: "ENOENT" });
 });
