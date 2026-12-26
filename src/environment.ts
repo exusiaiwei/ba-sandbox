@@ -115,7 +115,11 @@ export async function loadSiteEnvironment(signal?: AbortSignal): Promise<Environ
 
 export async function bindLocalUnits(base: Environment, data: ArrayBuffer, signal?: AbortSignal): Promise<Environment> {
   signal?.throwIfAborted();
-  const table = validateUnitData(decode(data, "本机单位表"));
+  const input = decode(data, "本机单位表");
+  if (input && ["modName", "modVersion", "mechanics"].some(k => Object.hasOwn(input, k))) {
+    throw new Error("此表声明了独立扩展或机制，需要匹配的环境，不能沿用站点规则");
+  }
+  const table = validateUnitData(input);
   const catalog = createUnitCatalog(table);
   const unitsRevision = await revision(data);
   signal?.throwIfAborted();

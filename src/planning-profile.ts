@@ -1,0 +1,51 @@
+// 构建者提供审核过的数据声明。外部文件只能提供匹配的单位表，不加载脚本、远程资源或协议。
+import { validateUnitData } from "./catalog-validation.ts";
+import { createUnitCatalog } from "./units.ts";
+import { createVisionRules, type VisionRules } from "./vision-rules.ts";
+import type { PlanningEnvironment } from "./planning-session.ts";
+import type { SiteManifest } from "./environment.ts";
+
+export interface PlanningProfile {
+  readonly name: string;
+  readonly version: string;
+  readonly gameVersion: string;
+  readonly sha256: string;
+  readonly rulesId: string;
+  readonly nations: readonly string[];
+  readonly rules: Partial<VisionRules>;
+}
+
+async function digest(bytes: ArrayBuffer) {
+  const hash = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(hash), x => x.toString(16).padStart(2, "0")).join("");
+}
+
+/** 仅提供部署和静态通视。调用者仍须指定底图及其修订，不能冒充站点或共享复盘环境。 */
+export async function bindPlanningProfile(
+  base: Pick<SiteManifest, "rulesId" | "rulesRevision" | "rules">, profile: PlanningProfile, data: ArrayBuffer,
+) {
+  if (base.rulesId !== "ba-vision/1" || profile.rulesId !== base.rulesId || !base.rulesRevision) {
+    throw new Error("缺少该目录需要的视野规则");
+  }
+  const bytes = data.slice(0);
+  const pkg = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+  if (!profile.name?.trim() || !profile.version?.trim() || !profile.gameVersion?.trim() ||
+      pkg?.modName !== profile.name || pkg.modVersion !== profile.version || pkg.gameVersion !== profile.gameVersion) {
+    throw new Error("扩展名称、版本或游戏构建不匹配");
+  }
+  const rules = createVisionRules({ ...base.rules, ...profile.rules });
+  const unitsRevision = await digest(bytes);
+  if (unitsRevision !== profile.sha256) throw new Error("扩展单位表与已登记内容不符");
+  if (!Array.isArray(pkg.units)) throw new Error("缺少扩展单位表");
+  // 不可摆放的脚本实体可能缺少可用观瞄/机动属性，保留排除数量，不为其编造属性。
+  const units = pkg.units.filter((u: unknown) => (u as { hidden?: boolean })?.hidden !== true);
+  const catalog = createUnitCatalog(validateUnitData({ ...pkg, units }, profile.nations));
+  const signature = [profile.name, profile.version, unitsRevision, base.rulesId, base.rulesRevision,
+    Object.entries(rules).sort()];
+  const id = "planning-" + await digest(new TextEncoder().encode(JSON.stringify(signature)).buffer);
+  const environment: PlanningEnvironment = Object.freeze({ id, catalog, rules });
+  return Object.freeze({
+    environment, excluded: pkg.units.length - units.length, unitsRevision, rulesRevision: base.rulesRevision,
+    capabilities: Object.freeze({ planning: true, replay: false, combat: false }),
+  });
+}

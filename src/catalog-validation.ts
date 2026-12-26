@@ -5,7 +5,7 @@ const validId = (v: number) => Number.isSafeInteger(v) && v >= 0;
 const scalar = (v: number) => Number.isFinite(v) && Math.abs(v) <= Number.MAX_SAFE_INTEGER;
 const count = (v: number) => scalar(v) && v >= 0;
 const text = (v: string) => typeof v === "string" && !/[<>\0]/.test(v);
-const nation = (v: string) => v === "us" || v === "ru";
+
 const tuple = (values: number[], length: number) =>
   Array.isArray(values) && values.length === length && values.every(count);
 const optional = <T>(value: T | undefined, valid: (v: T) => boolean) => value === undefined || valid(value);
@@ -31,7 +31,8 @@ function weapons(rows: Weapon[]) {
 }
 
 /** 只接受沙盘单位表格式。规则、地图、资源路径等由站点控制。 */
-export function validateUnitData(value: unknown): UnitCatalogData {
+export function validateUnitData(value: unknown, nations: readonly string[] = ["us", "ru"]): UnitCatalogData {
+  const nation = (v: string) => typeof v === "string" && /^[a-z][a-z0-9_-]{0,23}$/.test(v) && nations.includes(v);
   const data = value as UnitCatalogData;
   check(data && Array.isArray(data.units) && data.units.length && Array.isArray(data.specs), "缺少单位表或专精表");
   const { units, specs, gameVersion, artillerySmoke } = data;

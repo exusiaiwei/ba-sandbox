@@ -59,7 +59,7 @@ export interface UnitDef {
   name: string;
   /** 未叠加默认改型名时的原始底盘 HUDName（仅当默认配置改名时存在） */
   baseName?: string;
-  nation: "ru" | "us";
+  nation: string;
   cat: "Recon" | "Infantry" | "Combat" | "Support" | "Helicopters" | "Air";
   role: string;
   type: "Vehicle" | "Infantry" | "Helicopter" | "Plane";
@@ -98,7 +98,7 @@ export interface UnitDef {
 
 export interface Spec {
   id: number;
-  nation: "ru" | "us";
+  nation: string;
   name: string;
   nameZh: string;
   shortZh: string;
@@ -118,7 +118,7 @@ export const CAT_ZH: Record<UnitDef["cat"], string> = {
 export const CAT_GLYPH: Record<UnitDef["cat"], string> = {
   Recon: "◇", Infantry: "✕", Combat: "◼", Support: "◎", Helicopters: "⌖", Air: "✈",
 };
-export const NATION_ZH = { ru: "俄", us: "美" };
+export const NATION_ZH: Readonly<Record<string, string>> = { ru: "俄", us: "美" };
 
 /** 规范化全部 12 个专精简写（俄：近坦/机步/摩步/国近/VDV/海步；美：装甲/斯崔克/特种/空降/马润/波罗的海） */
 export const SPEC_SHORT: Record<number, string> = {
