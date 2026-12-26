@@ -7,7 +7,7 @@ import { detailedCrown } from "./canopy";
 import { grassTexture } from "./grass";
 import { facadeStyle, wallBase, FACADE_VERTEX, FACADE_FRAG } from "./facade";
 import type { Layers } from "./view";
-import { mapAsset, type MapInfo, type MapSource, type TreeType } from "./maps";
+import { loadMapBuffer, type MapInfo, type MapSource, type TreeType } from "./maps";
 import { BuildingIndex, garrisonHeights, readBuildings, type BuildingOptions, type BuildingShape } from "./buildings.ts";
 import type { Mark } from "./scene-contract.ts";
 export type { BuildingHit, BuildingShape, BuildingType } from "./buildings.ts";
@@ -139,9 +139,7 @@ interface ShapeBucket {
 export async function loadScenery(info: MapInfo, signal?: AbortSignal, source?: MapSource) {
   signal?.throwIfAborted();
   const read = async (file: string, bytes: number) => {
-    const r = await fetch(mapAsset(info.slug, file, source), { signal });
-    if (!r.ok) throw new Error(`${file} 加载失败（HTTP ${r.status}）`);
-    const buf = await r.arrayBuffer();
+    const buf = await loadMapBuffer(info.slug, file, signal, source);
     if (buf.byteLength !== bytes) throw new Error(`${file} 与地图清单不匹配`);
     return buf;
   };

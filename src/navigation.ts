@@ -3,7 +3,7 @@ import { gameSpeed, FOREST_TIME_FACTOR, type Point } from "./route.ts";
 
 export type MoveMode = "move" | "fast";
 export interface NavGrid { w: number; h: number; px: number; cells: Uint8Array }
-export interface NavInit { grid: NavGrid; graphs?: { url: string; slug: string } }
+export interface NavInit { grid: NavGrid; graphs?: { source: Blob | string; slug: string } }
 export interface PathRequest { startHeight: number; elevation: number; id: number; a: Point; b: Point; mode: MoveMode; speed: [number, number]; baseline?: PathResult }
 interface TerrainMix { roadFraction: number; forestFraction: number }
 export interface PathResult extends TerrainMix { path: Point[]; source?: "direct" | "local" | "main" | "roads" | "fallback" }
