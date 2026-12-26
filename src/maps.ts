@@ -37,6 +37,12 @@ export interface MapInfo {
   trees: { count: number; types: TreeType[] } | null;
 }
 
+/** 路径由站点装配者提供，不从录像或方案文件解析。 */
+export interface MapSource {
+  readonly mapRevision: string;
+  readonly mapRoot?: string;
+}
+
 export interface MapData {
   info: MapInfo;
   /** 视线高度（米），行优先，行 0 = 北 */
@@ -46,13 +52,34 @@ export interface MapData {
   /** 地物分类：0 开阔 1 水 2 林 3 路 4 建筑 */
   landcover: Uint8Array;
   roadPatches: Uint32Array;
+  /** 寻路图与地表、建筑沿用同一套资源。 */
+  navigationUrl?: string;
   tactical: ImageBitmap | null;
 }
 
 export const COVER_NAMES = ["开阔地", "水面", "林地", "道路", "建筑", "湿地/浅水", "硬化地面"];
 
-export async function loadIndex(): Promise<MapEntry[]> {
-  const r = await fetch(assetUrl("maps/index.json"));
+function mapUrl(path: string, source?: MapSource): string {
+  if (source?.mapRoot === undefined) return assetUrl(`maps/${path}`);
+  const root = new URL(source.mapRoot, document.baseURI);
+  if (root.origin !== new URL(document.baseURI).origin || root.username || root.password) {
+    throw new Error("地图目录必须位于本站");
+  }
+  if (!root.pathname.endsWith("/")) root.pathname += "/";
+  const url = new URL(path, root);
+  url.search = root.search;
+  url.searchParams.set("mapRev", source.mapRevision);
+  return url.href;
+}
+
+export function mapAsset(slug: string, file: string, source?: MapSource): string {
+  if (!/^[a-z0-9][a-z0-9_-]*$/i.test(slug)) throw new Error("无效的地图标识");
+  return mapUrl(`${slug}/${file}`, source);
+}
+
+export async function loadIndex(signal?: AbortSignal, source?: MapSource): Promise<MapEntry[]> {
+  signal?.throwIfAborted();
+  const r = await fetch(mapUrl("index.json", source), { signal });
   if (!r.ok) throw new Error(`地图清单加载失败：${r.status}`);
   return r.json();
 }
@@ -72,13 +99,14 @@ function pixels(img: ImageBitmap): Uint8ClampedArray {
 }
 
 /** 成功后 tactical 位图归地图持有者，切出且不再复用地图时由持有者 close。 */
-export async function loadMap(slug: string, cancel?: AbortSignal): Promise<MapData> {
+export async function loadMap(slug: string, cancel?: AbortSignal, source?: MapSource): Promise<MapData> {
   cancel?.throwIfAborted();
-  const url = (file: string) => assetUrl(`maps/${slug}/${file}`);
+  const url = (file: string) => mapAsset(slug, file, source);
   const response = await fetch(url("map.json"), { signal: cancel });
   if (!response.ok) throw new Error(`地图信息加载失败（HTTP ${response.status}）`);
   const info: MapInfo = await response.json();
   cancel?.throwIfAborted();
+  if (info.slug !== slug) throw new Error("底图与请求的地图名称不符");
 
   const pending = new AbortController();
   const signal = cancel ? AbortSignal.any([cancel, pending.signal]) : pending.signal;
@@ -110,7 +138,7 @@ export async function loadMap(slug: string, cancel?: AbortSignal): Promise<MapDa
     signal.throwIfAborted();
     const grids = decodeMapGrids(info, pixels(hImg), pixels(lcImg));
     if (tac) opened.delete(tac);
-    return { info, ...grids, roadPatches, tactical: tac };
+    return { info, ...grids, roadPatches, navigationUrl: url("navigation.bin"), tactical: tac };
   } finally {
     pending.abort();
     for (const img of opened) img.close();

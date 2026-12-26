@@ -16,7 +16,7 @@ const { Overlay } = await vite.ssrLoadModule("/src/overlay.ts");
 const { Minis, template } = await vite.ssrLoadModule("/src/minis.ts");
 const icons = await vite.ssrLoadModule("/src/icons.ts");
 const { Scenery, loadScenery } = await vite.ssrLoadModule("/src/scenery.ts");
-const { loadMap } = await vite.ssrLoadModule("/src/maps.ts");
+const { loadMap, mapAsset } = await vite.ssrLoadModule("/src/maps.ts");
 
 const plane = { id: 1, name: "Jet", type: "Plane", nation: "us", weapons: [], vision: [50, 0, 0] };
 const catalog = createUnitCatalog({ units: [plane], specs: [] });
@@ -135,8 +135,11 @@ test("建筑加载可取消，缓存的原图可重复装载且不带入旧废�
 function mapImages(t) {
   const info = { tactical: true, height: { w: 1, h: 1, base: 0 }, landcover: { w: 1, h: 1 } };
   const images = new Map();
-  t.mock.method(globalThis, "fetch", async url => ({
-    ok: true, json: async () => info, blob: async () => url.split("/").pop(), arrayBuffer: async () => new ArrayBuffer(0),
+  const fetch = t.mock.method(globalThis, "fetch", async url => ({
+    ok: true,
+    json: async () => ({ slug: url.split("/").at(-2), ...info }),
+    blob: async () => url.split("/").pop(),
+    arrayBuffer: async () => new ArrayBuffer(url.includes("buildings.bin") ? 32 : url.includes("trees.bin") ? 8 : 0),
   }));
   globalThis.OffscreenCanvas = class {
     getContext() { return { drawImage() {}, getImageData: () => ({ data: new Uint8ClampedArray(4) }) }; }
@@ -147,7 +150,7 @@ function mapImages(t) {
     return img;
   };
   t.after(() => { delete globalThis.createImageBitmap; delete globalThis.OffscreenCanvas; });
-  return { info, images, closed: name => images.get(name).close.mock.callCount() };
+  return { info, images, fetch, closed: name => images.get(name).close.mock.callCount() };
 }
 
 test("地图加载仅移交战术图，解码失败时关闭全部位图", async t => {
@@ -193,4 +196,20 @@ test("一张栅格失败时已完成和稍后完成的位图都由加载器释�
   await setImmediate();
   assert.equal(closed("height.png"), 1);
   assert.equal(closed("tactical.png"), 1);
+});
+
+test("同一地图的栅格、建筑、导航都使用站点子目录与指定修订", async t => {
+  const { info, fetch } = mapImages(t);
+  const source = { mapRevision: "M1", mapRoot: "./ba/older/maps?branch=one" };
+  info.buildings = info.trees = { count: 1 };
+  const data = await loadMap("black-coast", undefined, source);
+  await loadScenery(data.info, undefined, source);
+  data.tactical.close();
+  const urls = [...fetch.mock.calls.map(c => c.arguments[0]), data.navigationUrl];
+  const files = ["map.json", "height.png", "landcover.png", "tactical.png", "roads.bin", "buildings.bin", "trees.bin", "navigation.bin"];
+  assert.deepEqual(urls, files.map(file => `https://sandbox.test/ba/older/maps/black-coast/${file}?branch=one&mapRev=M1`));
+  assert.throws(() => mapAsset("../wrong", "map.json", source), /无效/);
+  assert.throws(() => mapAsset("m", "map.json", { ...source, mapRoot: "https://other.invalid/maps" }), /本站/);
+  info.slug = "other";
+  await assert.rejects(loadMap("black-coast", undefined, source), /地图名称不符/);
 });

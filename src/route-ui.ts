@@ -1,4 +1,4 @@
-import { assetUrl } from "./assets";
+import { mapAsset } from "./maps";
 import { formatDist, type Overlay } from "./overlay";
 import { estimateRoute, gameSpeed, routeTime, setRoadMode, type Point, type RoadMode, type RoutePlan } from "./route";
 import { makeGrid, snapPoint, type MoveMode, type NavGrid, type NavInit, type PathReply, type PathRequest, type PathResult } from "./navigation";
@@ -191,8 +191,8 @@ export class RouteUI {
       try {
         if (!this.worker) {
           this.worker = new Worker(new URL("./navigation-worker.ts", import.meta.url), { type: "module" });
-          const slug = this.view.hf!.data.info.slug;
-          const url = new URL(assetUrl(`maps/${slug}/navigation.bin`), document.baseURI).href;
+          const { info: { slug }, navigationUrl } = this.view.hf!.data;
+          const url = new URL(navigationUrl ?? mapAsset(slug, "navigation.bin"), document.baseURI).href;
           const graphs = this.graphMode.checked ? {slug,url} : undefined;
           this.worker.postMessage({grid:this.grid, graphs} satisfies NavInit);
         }
