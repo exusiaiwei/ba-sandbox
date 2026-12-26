@@ -16,6 +16,7 @@ export interface PlanningEnvironment {
   readonly id: string;
   readonly catalog: UnitCatalog;
   readonly rules?: VisionRules;
+  readonly rulesRevision?: string;
 }
 
 /** 地图数组和 buildings.bin 由加载器持有并只读共享。 */
@@ -48,7 +49,7 @@ export function createPlanningSession({ id, environment, map, mapRevision, marks
     }
   }
   const data = buildingData && readBuildings(map.info, buildingData);
-  return bind({ map, mapRevision, environmentId, catalog, data }, terrain ?? new HeightField(map, rules), id, marks, storage, signal);
+  return bind({ map, mapRevision, environmentId, rulesRevision: environment.rulesRevision, catalog, data }, terrain ?? new HeightField(map, rules), id, marks, storage, signal);
 }
 
 function mapPoint(hf: HeightField, x: number, y: number): [number, number] {
@@ -78,6 +79,7 @@ interface Assets {
   map: MapData;
   mapRevision: string;
   environmentId: string;
+  rulesRevision?: string;
   catalog: UnitCatalog;
   data?: BuildingData;
 }
@@ -201,7 +203,7 @@ function bind(assets: Assets, hf: HeightField, id: string, marks: readonly Mark[
       const current = state.observe();
       if (!snapshot || current !== last) {
         last = current;
-        snapshot = Object.freeze({ ...current, environmentId, mapRevision });
+        snapshot = Object.freeze({ ...current, environmentId, mapRevision, rulesRevision: assets.rulesRevision });
       }
       return snapshot;
     },

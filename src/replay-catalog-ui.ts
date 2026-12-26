@@ -71,7 +71,7 @@ export class ReplayCatalogUI {
     el("rpRecorded").classList.toggle("warn", !!mismatch);
     const revisions = el("rpRevisions");
     revisions.textContent = `单位 ${env.unitsRevision.slice(0, 8)} · 地图 ${env.mapRevisions[map.slug].slice(0, 8)} · 规则 ${env.rulesRevision.slice(0, 8)}`;
-    revisions.title = [env.envId, map.slug, env.mapRevisions[map.slug], env.unitsRevision, env.rulesId, env.rulesRevision, env.decoderId, env.decoderRevision].join("\n");
+    revisions.title = [env.envId, env.replayEnvId, map.slug, env.mapRevisions[map.slug], env.unitsRevision, env.rulesId, env.rulesRevision, env.decoderId, env.decoderRevision].join("\n");
     const notes = [];
     if (local) notes.push(`本机表含 ${env.catalog.units.length} 个单位，地图和规则沿用站点版本。`);
     if (mismatch || !recorded || !env.gameVersion) notes.push("版本未核实，视野与战报推算仅供参考。");
