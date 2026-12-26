@@ -57,6 +57,7 @@ export class Room {
   onStopFollow: (() => void) | null = null;
   /** 地图 slug → 显示名 */
   mapName: (slug: string) => string = (s) => s;
+  private privateReplay = false;
   private lastCam = "";
   private pendingCam: string | null = null;
   private camTimer: number | null = null;
@@ -76,7 +77,7 @@ export class Room {
       if (this.following !== null) this.onStopFollow?.();
       this.lastCam = "";
       this.pendingCam = null;
-      this.following = store.watchingLecture ? store.lecturer : null;
+      this.following = !this.privateReplay && store.watchingLecture ? store.lecturer : null;
       this.lastFollowView = "";
       this.renderFollow();
       this.renderMembers();
@@ -89,21 +90,50 @@ export class Room {
     return this.store.provider?.awareness ?? null;
   }
 
-  private attach() {
-    const aw = this.awareness;
+  /** 私看时保持文档在线，停止收发前台的镜头、光标、草稿和召集。 */
+  setPrivate(active: boolean) {
+    if (active === this.privateReplay) return;
+    this.privateReplay = active;
     this.stopFollow();
+    this.clearPending();
     this.hideToast();
+    this.summonSeen.clear();
+    if (active) {
+      this.onPeers?.([]);
+      const aw = this.awareness;
+      const state = aw?.getLocalState();
+      if (aw && state) aw.setLocalState({ ...state, cursor: null, draft: null, view: null, summon: null });
+    } else {
+      this.following = this.store.watchingLecture ? this.store.lecturer : null;
+      this.lastFollowView = "";
+      this.watchPeers();
+    }
+    this.renderFollow();
+    this.renderMembers();
+  }
+
+  private clearPending() {
+    if (this.cursorTimer !== null) clearTimeout(this.cursorTimer);
+    this.cursorTimer = null;
+    this.pendingCursor = null;
     if (this.camTimer !== null) clearTimeout(this.camTimer);
     this.camTimer = null;
     this.pendingCam = null;
     this.lastCam = "";
+  }
+
+  private attach() {
+    const aw = this.awareness;
+    this.stopFollow();
+    this.hideToast();
+    this.clearPending();
     this.renderPanel();
     if (!aw) {
       this.onPeers?.([]);
       return;
     }
     aw.setLocalStateField("user", { name: this.name, color: this.color });
-    aw.setLocalStateField("map", this.slug());
+    if (!this.privateReplay) aw.setLocalStateField("map", this.slug());
     this.summonSeen.clear();
     this.store.provider?.on("sync", () => this.renderLecture());
     aw.on("change", () => {
@@ -115,6 +145,7 @@ export class Room {
 
   /** 地图切换后告诉别人自己在哪张图 */
   mapChanged() {
+    if (this.privateReplay) return;
     this.awareness?.setLocalStateField("map", this.slug());
     this.awareness?.setLocalStateField("cursor", null);
     this.emitPeers();
@@ -122,12 +153,14 @@ export class Room {
 
   /** 光标广播：最多每 60 ms 一次 */
   cursor(p: [number, number] | null) {
+    if (this.privateReplay) return;
     const aw = this.awareness;
     if (!aw) return;
     this.pendingCursor = p;
     const now = performance.now();
     const flush = () => {
       this.cursorTimer = null;
+      if (this.privateReplay || aw !== this.awareness) return;
       this.lastCursor = performance.now();
       aw.setLocalStateField("cursor", this.pendingCursor ? [Math.round(this.pendingCursor[0]), Math.round(this.pendingCursor[1])] : null);
     };
@@ -137,6 +170,7 @@ export class Room {
 
   /** 镜头广播：有变化才发，最多每 120 ms 一次 */
   camera(c: CamState) {
+    if (this.privateReplay) return;
     const aw = this.awareness;
     // 听众无需回传跟随中的镜头，避免整间房重复广播相同画面。
     if (!aw || !this.slug() || this.store.watchingLecture) return;
@@ -147,7 +181,7 @@ export class Room {
     if (str === this.lastCam) return;
     const flush = () => {
       this.camTimer = null;
-      if (!this.pendingCam || this.pendingCam === this.lastCam) return;
+      if (this.privateReplay || aw !== this.awareness || !this.pendingCam || this.pendingCam === this.lastCam) return;
       this.lastCam = this.pendingCam;
       aw.setLocalStateField("view", JSON.parse(this.pendingCam));
     };
@@ -159,6 +193,7 @@ export class Room {
 
   /** 召集：让房间里其他人收到"过来看"的提示 */
   summon() {
+    if (this.privateReplay) return;
     this.awareness?.setLocalStateField("summon", { n: ++this.summonN, map: this.slug() });
   }
 
@@ -167,6 +202,7 @@ export class Room {
   }
 
   follow(id: number) {
+    if (this.privateReplay) return;
     if (this.store.lecturer !== null && this.store.lecturer !== id) return;
     const p = this.peer(id);
     if (!p) return;
@@ -195,6 +231,7 @@ export class Room {
 
   /** 在线状态变化：处理跟随和召集 */
   private watchPeers() {
+    if (this.privateReplay) return;
     const peers = this.peers();
     if (this.store.lecturer !== null) {
       // 新成员有时先收到席位，再收到讲解师的在线状态和镜头。
@@ -218,6 +255,7 @@ export class Room {
 
   /** 正在画的线（草稿）广播；画完或取消时传 null */
   draft(m: Mark | null) {
+    if (this.privateReplay) return;
     this.awareness?.setLocalStateField("draft", m);
   }
 
@@ -233,6 +271,7 @@ export class Room {
   }
 
   private emitPeers() {
+    if (this.privateReplay) return;
     const slug = this.slug();
     this.onPeers?.(this.peers().filter((p) => p.map === slug));
   }
@@ -431,7 +470,7 @@ export class Room {
     const { isLecturer, watchingLecture, lectureReady, provider } = this.store;
     const btn = $<HTMLButtonElement>("lectureToggle");
     btn.hidden = watchingLecture;
-    btn.disabled = !lectureReady || !provider?.synced;
+    btn.disabled = (this.privateReplay && !isLecturer) || !lectureReady || !provider?.synced;
     const label = isLecturer ? "结束讲解" : "开始讲解";
     if (btn.textContent !== label) btn.textContent = label;
     btn.classList.toggle("primary", !isLecturer);
@@ -441,7 +480,7 @@ export class Room {
       : !provider?.synced ? "等待房间连接…" : !lectureReady ? "当前服务器未启用讲解式"
       : "讲解师控制回放，其他人自动跟随镜头";
     if (hint.textContent !== text) hint.textContent = text;
-    $("roomSummon").hidden = isLecturer || watchingLecture;
+    $("roomSummon").hidden = this.privateReplay || isLecturer || watchingLecture;
   }
 
   private memberHtml = "";
@@ -457,7 +496,7 @@ export class Room {
     const peers = this.peers();
     const html = me + peers.map((p) => {
       const where = p.map && p.map !== this.slug() ? ` · ${esc(this.mapName(p.map))}` : "";
-      if (this.store.lecturer !== null)
+      if (this.privateReplay || this.store.lecturer !== null)
         return `<li><i style="background:${p.color}"></i>${esc(p.name)}<small>${this.store.lecturer === p.id ? "讲解师" : where}</small></li>`;
       const on = this.following === p.id;
       return `<li><i style="background:${p.color}"></i>${esc(p.name)}<small>${where}</small><button data-id="${p.id}" class="${on ? "on" : ""}" title="画面跟着对方走：换图、移动、缩放都同步">${on ? "跟随中" : "跟随"}</button></li>`;
@@ -474,7 +513,7 @@ export class Room {
     const p = this.following !== null ? this.peer(this.following) : undefined;
     const { isLecturer, watchingLecture, lecturer } = this.store;
     const detached = watchingLecture && this.following === null;
-    bar.hidden = lecturer === null && !p;
+    bar.hidden = this.privateReplay || (lecturer === null && !p);
     this.renderLecture();
     if (bar.hidden) return;
     const color = lecturer !== null ? "var(--accent)" : p!.color;

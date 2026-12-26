@@ -355,7 +355,7 @@
             <path d="M4 20L19 5" /><path d="M13 5h6v6" /><path d="M4 14l4-4" opacity=".55" />
           </svg>
         </button>
-        <button type="button" id="rpSmokesBtn" class="icon on" aria-label="战场烟幕" title="显示/隐藏战场烟幕（含载具自烟与炮击烟幕弹，同步计入视野判定）">
+        <button type="button" id="rpSmokesBtn" class="icon on" aria-label="战场烟幕" title="显示或隐藏烟幕，视野判定始终按录像计算">
           <svg class="ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M6.5 18h11a4 4 0 0 0 .8-7.9A5.5 5.5 0 0 0 7.6 8.5 3.8 3.8 0 0 0 6.5 18z" />
           </svg>
@@ -467,6 +467,14 @@
         <button type="button" id="roomLeave" class="danger">离开房间</button>
       </div>
     </section>
+
+    <dialog id="replayScope" aria-label="回放方式">
+      <form method="dialog" class="menu-list">
+        <button value="private" autofocus><span>仅本机复盘</span><small>不上传录像，临时批注在退出时清除</small></button>
+        <button value="room" id="shareReplay"><span>共享到房间</span><small>上传录像并同步进度，标绘写入房间方案</small></button>
+        <button value="cancel"><span>取消</span></button>
+      </form>
+    </dialog>
 
     <!-- 底部左侧遥测胶囊（中央留白给即将上线的回放进度条） -->
     <footer id="status">

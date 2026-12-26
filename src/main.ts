@@ -1,7 +1,11 @@
 import "./style.css";
-import { HeightField, RUBBLE_HEIGHT, type SmokePuff } from "./heightfield";
+import { HeightField, RUBBLE_HEIGHT } from "./heightfield";
 import { COVER_NAMES, loadIndex, loadMap, type MapEntry } from "./maps";
-import { Scenery } from "./scenery";
+import { SceneSession } from "./scene-session";
+import { EditorSession } from "./editor-session";
+import { assetUrl } from "./assets";
+import { loadUnitCatalog, type UnitCatalog } from "./units";
+import { Scenery, loadScenery } from "./scenery";
 import { Backdrop } from "./backdrop";
 import { UnitUI } from "./unitui";
 import { Minis } from "./minis";
@@ -60,17 +64,19 @@ const backdrop = new Backdrop(view.scene);
 const minis = new Minis(view);
 view.onBeforeRender(() => scenery.update(view.camera.position, view.mode, view.metersPerPixel()));
 const store = new Store();
-minis.marks = { get: (id) => store.marks.get(id) }; // 进出房间会换文档，每次现取
+const editor = new EditorSession(store);
+let catalog: UnitCatalog;
+minis.marks = editor;
 overlay.unitTop = (m) => minis.topOf(m);
 let maps: MapEntry[] = [];
 let slug = "";
 let hf: HeightField | null = null;
-let loadSeq = 0;
+let mapRequest: AbortController | undefined;
 let loadingMap: Promise<void> = Promise.resolve();
 let loadingSlug = "";
 let readySlug = "";
 
-const tools = new Tools(view, overlay, store, {
+const tools = new Tools(view, overlay, editor, {
   map: () => slug,
   author: () => room?.name || "我",
   routePoint: p => route.add(p),
@@ -109,15 +115,15 @@ const tools = new Tools(view, overlay, store, {
     });
   },
   toggleDemolish: (p) => {
-    if (!hf) return;
+    if (!hf || replay.active) return;
     const b = scenery.findBuilding(p[0], p[1], 18, { includeNonEnterable: true, includeDestroyed: true });
     if (!b) return;
-    const existing = store.forMap(slug).find(
+    const existing = editor.forMap(slug).find(
       (m) => m.type === "rubble" && (m.bldIdx === b.idx || (m.bldIdx === undefined && Math.hypot(m.pts[0][0] - b.x, m.pts[0][1] - b.y) < 12)),
     );
-    if (existing) store.remove([existing.id]);
+    if (existing) editor.remove([existing.id]);
     else
-      store.add({
+      editor.add({
         map: slug,
         type: "rubble",
         color: "warn",
@@ -127,13 +133,12 @@ const tools = new Tools(view, overlay, store, {
       });
   },
 });
-const route: RouteUI = new RouteUI(view, overlay, store, () => ({
+const route: RouteUI = new RouteUI(view, overlay, editor, () => ({
   map: slug, color: tools.color, by: room?.name || "我",
 }), () => setTool("pan"));
 route.onChange = updateUndoButtons;
-store.onDocChange(() => { if (tools.tool === "route") setTool("pan"); });
 
-const unitUI = new UnitUI(view, overlay, store, tools, () => slug);
+const unitUI = new UnitUI(view, overlay, editor, tools, () => slug);
 unitUI.onPendingChange = () => tools.syncInput();
 unitUI.onExit = () => setTool("pan");
 unitUI.onRoute = () => setTool("route");
@@ -154,54 +159,71 @@ minis.effectiveRoof = standHeight;
 overlay.garrisonEye = garrisonEye;
 overlay.garrisonInfo = garrisonInfo;
 unitUI.garrisonInfo = garrisonInfo;
-let manualSmokes: SmokePuff[] = [];
-let manualRubbleIds: number[] = [];
-function syncAllSmokes() {
+// 同一张地图复用地形，只让当前场景决定通视和建筑状态。
+function syncRubble(ids: number[]) {
   if (!hf) return;
-  const rp = replay.active ? replay.activeSmokes() : [];
-  hf.setSmokes(rp.length ? [...manualSmokes, ...rp] : manualSmokes);
-}
-function syncAllRubble() {
-  if (!hf) return;
-  const rpIds = replay.active ? replay.activeDestroyedBuildings() : [];
-  const merged = rpIds.length ? [...manualRubbleIds, ...rpIds] : manualRubbleIds;
-  const r = scenery.setDestroyed(merged);
+  const r = scenery.setDestroyed(ids);
   if (r.changed) view.invalidateShadows();
   hf.setRubble(r.footprints, r.sig);
 }
+
+const scenes = new SceneSession(loadMap, loadScenery, ({ data, scenery: source }) => {
+  const info = data.info;
+  slug = info.slug;
+  hf = new HeightField(data);
+  view.setMap(hf, data);
+  backdrop.build(hf, info, view.exag);
+  scenery.install(info, hf, view.exag, source);
+  minis.setMap(hf);
+  overlay.setMap(hf, info);
+  applyLayers();
+  $<HTMLSelectElement>("mapSel").value = slug;
+  $("mapZh").textContent = info.nameZh;
+  $("mapEn").textContent = info.name;
+  $<HTMLSelectElement>("baseSel").querySelector<HTMLOptionElement>('[value="tactical"]')!.disabled = !info.tactical;
+  readySlug = slug;
+  document.title = `${info.nameZh} · 断箭战术沙盘`;
+});
+
+function bindScene(source: UnitCatalog) {
+  overlay.bindScene(source);
+  minis.bindScene(source);
+}
+
 const replay = new ReplayPlayer(view, overlay, scenery, store, {
   maps: () => maps,
   currentSlug: () => slug,
   author: () => room?.name || "我",
   onLocalCamera: () => room.stopFollow(),
-  async ensureMap(target, signal) {
-    // 分享链接打开时，进房、回放下载和初始地图加载可能同时完成。
+  async prepareMap(target, signal) {
     await loadingMap;
     signal.throwIfAborted();
-    if (target && readySlug !== target) await openMap(target, store.watchingLecture);
-    if (!readySlug || (target && readySlug !== target)) throw new Error("回放地图未加载完成");
+    if (!readySlug) throw new Error("规划地图尚未就绪");
+    const stage = await scenes.prepare(target ?? slug, signal);
+    return {
+      info: stage.info, catalog,
+      release: stage.release,
+      activate(privateOnly) {
+        const bookmark = { camera: view.getCam(), selected: overlay.selectedId };
+        stage.activate(bookmark);
+        if (privateOnly) room.setPrivate(true);
+        view.stopFlight();
+        bindScene(catalog);
+      },
+    };
   },
-  onModeChange: (active) => {
-    closePopovers();
-    $("replayBtn").classList.toggle("on", active);
-    setTool("pan");
-    unitUI.select(null);
-    tools.clearMeasure();
-    syncAllRubble();
-    syncAllSmokes();
-    redrawMarks();
-  },
-  onSmokesChanged: () => syncAllSmokes(),
-  onRubbleChanged: () => syncAllRubble(),
+  onModeChange: switchReplay,
+  onSmokesChanged: () => hf?.setSmokes(replay.activeSmokes()),
+  onRubbleChanged: () => syncRubble(replay.activeDestroyedBuildings()),
   setLoading: (text) => {
     $("loading").hidden = text === null;
     if (text !== null) $("loading").textContent = text;
   },
 });
 // 多人房间：在线成员、光标和正在画的线
-const room = new Room(store, () => slug, prefs.peer ?? {}, (peer) => savePrefs({ peer }));
+const room = new Room(store, () => editor.inReplay ? scenes.planningMap ?? slug : slug, prefs.peer ?? {}, (peer) => savePrefs({ peer }));
 const chat = new RoomChat(store, () => replay.sharedSecond);
-const grid = new GridUI(view, chat, () => !!store.room, () => {
+const grid = new GridUI(view, chat, () => !!store.room && !editor.inReplay, () => {
   room.stopFollow();
   replay.stopFollow();
 }, closePopovers, showStatus);
@@ -210,13 +232,12 @@ overlay.onDraft = (m) => room.draft(m);
 room.mapName = (s) => maps.find((m) => m.slug === s)?.nameZh ?? s;
 room.onFollow = (p) => goToPeer(p.id);
 room.onStopFollow = () => view.stopFlight();
-store.onLecture(() => {
-  for (const id of ["mapSel", "replayBtn", "replayFile"]) {
-    $<HTMLButtonElement | HTMLSelectElement | HTMLInputElement>(id).disabled = store.watchingLecture;
-  }
-  if (store.watchingLecture) $("dropOverlay").hidden = true;
+function updateLectureControls() {
+  $<HTMLSelectElement>("mapSel").disabled = replay.locked;
+  $<HTMLButtonElement>("shareReplay").disabled = store.watchingLecture;
   view.requestRender();
-});
+}
+store.onLecture(updateLectureControls);
 view.onFrame(() => store.room && room.camera(view.getCam()));
 view.onUserMove(() => {
   room.stopFollow();
@@ -226,12 +247,13 @@ view.onUserMove(() => {
 async function goToPeer(id: number) {
   const following = room.following === id;
   if (!readySlug) await loadingMap;
-  const stillHere = () => !following || room.following === id;
+  const stillHere = () => !editor.inReplay && (!following || room.following === id);
   let v = room.peer(id)?.view;
   if (!v || !v.map || !stillHere()) return;
   replay.stopFollow();
   let instant = false;
   if (v.map !== slug) {
+    if (replay.active) return;
     await openMap(v.map, true);
     v = room.peer(id)?.view;
     if (!v || v.map !== slug || !stillHere()) return;
@@ -297,13 +319,11 @@ view.onFrame(() => {
 
 function redrawMarks() {
   if (slug) {
-    const list = store.forMap(slug);
-    const inputs = planningInputs(list, scenery);
-    manualRubbleIds = inputs.rubbleIds;
-    manualSmokes = inputs.smokes;
-    if (hf) {
-      syncAllRubble();
-      syncAllSmokes();
+    const list = editor.forMap(slug);
+    if (hf && !replay.active) {
+      const inputs = planningInputs(list, scenery);
+      syncRubble(inputs.rubbleIds);
+      hf.setSmokes(inputs.smokes);
     }
     minis.sync(list);
     overlay.setMarks(list);
@@ -312,61 +332,95 @@ function redrawMarks() {
   updateUndoButtons();
 }
 function updateUndoButtons() {
-  $<HTMLButtonElement>("undoBtn").disabled = !route.last && !store.undo.canUndo();
-  $<HTMLButtonElement>("redoBtn").disabled = !store.undo.canRedo();
+  $<HTMLButtonElement>("undoBtn").disabled = !route.last && !editor.undo.canUndo();
+  $<HTMLButtonElement>("redoBtn").disabled = !editor.undo.canRedo();
 }
-store.onChange(redrawMarks);
+editor.onChange(redrawMarks);
+
+function switchReplay(active: boolean) {
+  closePopovers();
+  grid.reset();
+  view.stopFlight();
+  $("replayBtn").classList.toggle("on", active);
+  setTool("pan");
+  tools.clearMeasure();
+  const back = active ? undefined : scenes.restore();
+  if (!active) bindScene(catalog);
+  // 共享回放暂沿用原房间的协作标绘；私看只编辑当前录像的临时批注。
+  if (replay.isPrivate) editor.enterReplay(slug);
+  else if (editor.inReplay) editor.leaveReplay();
+  else {
+    editor.invalidate();
+    redrawMarks();
+  }
+  if (active) {
+    syncRubble([]);
+    hf?.setSmokes([]);
+  }
+  if (back) {
+    if (view.mode !== back.camera.mode) setMode(back.camera.mode, true);
+    view.flyTo(back.camera, true);
+    const mark = back.selected && editor.get(back.selected);
+    if (mark && mark.type === "unit" && mark.map === slug) unitUI.select(mark.id);
+  }
+  room.setPrivate(replay.isPrivate);
+  if (!replay.isPrivate) room.mapChanged();
+  $("planBtn").title = editor.inReplay ? "本机批注仅在本次复盘期间保留" : "导出、导入或清空当前地图标注";
+  for (const id of ["importBtn", "exportBtn"]) $<HTMLButtonElement>(id).disabled = editor.inReplay;
+  for (const b of $("toolBtns").querySelectorAll<HTMLButtonElement>("button")) {
+    b.disabled = blockedTool(b.dataset.t as Tool);
+    if (b.disabled) b.title = b.dataset.t === "demolish" ? "复盘中的建筑按录像变化" : "退出本机复盘后可在规划图使用";
+    else b.title = b.dataset.normalTitle ?? "";
+  }
+  updateLectureControls();
+  writeHash();
+}
 
 /** byFollow：跟随别人时自动切图（不退出跟随） */
 function openMap(s: string, byFollow = false) {
   if (s && s === loadingSlug) return loadingMap;
+  const request = new AbortController();
+  mapRequest?.abort();
+  mapRequest = request;
   loadingSlug = s;
-  loadingMap = loadScene(s, byFollow).finally(() => {
-    if (loadingSlug === s) loadingSlug = "";
+  loadingMap = loadScene(s, byFollow, request.signal).finally(() => {
+    if (mapRequest === request) loadingSlug = "";
   });
   return loadingMap;
 }
 
-async function loadScene(s: string, byFollow: boolean) {
+async function loadScene(s: string, byFollow: boolean, signal: AbortSignal) {
   if (!byFollow) room.stopFollow();
   const entry = maps.find((m) => m.slug === s) ?? maps[0];
   if (!entry) return;
   grid.reset();
   if (!$("gridPanel").hidden) closePopovers();
-  if (tools.tool === "route") setTool("pan");
-  const seq = ++loadSeq;
-  readySlug = "";
+  editor.invalidate();
   $("loading").hidden = false;
   $("loading").textContent = `加载 ${entry.nameZh}…`;
   try {
-    const data = await loadMap(entry.slug);
-    if (seq !== loadSeq) return;
-    slug = entry.slug;
-    hf = new HeightField(data);
-    view.setMap(hf, data);
-    backdrop.build(hf, data.info, view.exag);
-    minis.setMap(hf);
-    overlay.setMap(hf, data.info);
+    const stage = await scenes.prepare(entry.slug, signal);
+    try {
+      signal.throwIfAborted();
+      stage.activate();
+    } finally {
+      stage.release();
+    }
     room.mapChanged();
-    $("loading").textContent = `加载 ${entry.nameZh} 的建筑和树木…`;
-    await scenery.load(data.info, hf, view.exag);
-    if (seq !== loadSeq) return;
-    applyLayers();
     tools.clearMeasure();
     redrawMarks();
-    $<HTMLSelectElement>("mapSel").value = slug;
-    $("mapZh").textContent = entry.nameZh;
-    $("mapEn").textContent = entry.name;
-    $<HTMLOptionElement>("baseSel").querySelector<HTMLOptionElement>('[value="tactical"]')!.disabled = !data.info.tactical;
     savePrefs({ map: slug });
     writeHash();
-    readySlug = slug;
-    document.title = `${entry.nameZh} · 断箭战术沙盘`;
   } catch (err) {
-    if (seq !== loadSeq) return;
+    if (signal.aborted) return;
     console.error(err);
-    $("loading").textContent = `加载失败：${(err as Error).message}`;
-    return;
+    const message = `加载失败：${(err as Error).message}`;
+    if (!readySlug) {
+      $("loading").textContent = message;
+      return;
+    }
+    $<HTMLSelectElement>("mapSel").value = slug;
+    alert(message);
   }
   $("loading").hidden = true;
 }
@@ -380,14 +434,16 @@ function setMode(m: ViewMode, byFollow = false) {
   route.render();
   tools.redrawMeasure();
   replay.refresh3D();
-  savePrefs({ view: m });
+  if (!replay.active) savePrefs({ view: m });
   writeHash();
 }
 
 /** 网址：#地图[/3d][;room=密钥]。密钥在 # 后面，不会发给服务器 */
 function writeHash() {
   const r = store.room ? `;room=${store.room.key}` : "";
-  history.replaceState(null, "", `#${slug}${view.mode === "3d" ? "/3d" : ""}${r}`);
+  const map = scenes.planningMap ?? slug;
+  const mode = scenes.planningCamera?.mode ?? view.mode;
+  history.replaceState(null, "", `#${map}${mode === "3d" ? "/3d" : ""}${r}`);
 }
 
 function readHash(): { map?: string; view?: ViewMode; room?: string | null } {
@@ -478,7 +534,11 @@ addEventListener("pointerdown", (e) => {
 });
 
 // ---------- 工具栏 ----------
+function blockedTool(t: Tool) {
+  return (replay.active && t === "demolish") || (editor.inReplay && (t === "unit" || t === "route"));
+}
 function setTool(t: Tool) {
+  if (blockedTool(t)) return;
   closePopovers();
   if (t !== "unit") unitUI.clearPending();
   else if (replay.active) replay.setDrawerOpen(false);
@@ -489,7 +549,7 @@ function setTool(t: Tool) {
   tools.setTool(t);
   if (t === "route") {
     const id = overlay.selectedId;
-    route.open(id ? store.marks.get(id) : undefined);
+    route.open(id ? editor.get(id) : undefined);
     unitUI.select(null);
   }
   for (const b of $("toolBtns").querySelectorAll<HTMLButtonElement>("button")) b.classList.toggle("on", b.dataset.t === t);
@@ -501,7 +561,8 @@ function setTool(t: Tool) {
   $("toolBanner").hidden = !showBanner;
   if (showBanner && def) {
     $("toolBannerName").textContent = `${def.name}（${def.key}）`;
-    $("toolBannerHint").textContent = def.hint;
+    $("toolBannerHint").textContent = replay.active && t === "smoke"
+      ? "烟幕仅作批注，不改变录像中的视野判定" : def.hint;
   }
 }
 $("toolBannerExit").onclick = () => cancelAction();
@@ -542,7 +603,7 @@ for (const t of TOOLS) {
   b.className = "tbtn";
   b.dataset.t = t.id;
   b.innerHTML = `${TOOL_ICONS[t.id]}<span class="k">${t.key}</span>`;
-  b.title = `${t.name}（${t.key}）· ${t.hint}`;
+  b.title = b.dataset.normalTitle = `${t.name}（${t.key}）· ${t.hint}`;
   b.setAttribute("aria-label", `${t.name}（${t.key}）`);
   b.onclick = () => {
     setTool(t.id);
@@ -597,9 +658,11 @@ $("bar").addEventListener("click", (e) => {
 
 // ---------- 顶栏 ----------
 $<HTMLSelectElement>("mapSel").onchange = (e) => {
-  if (store.watchingLecture) return;
+  if (replay.locked) return;
+  const target = (e.target as HTMLSelectElement).value;
+  replay.cancelLoad();
   if (replay.active) replay.exit();
-  openMap((e.target as HTMLSelectElement).value);
+  if (!store.watchingLecture) openMap(target);
 };
 for (const b of $("viewSeg").querySelectorAll<HTMLButtonElement>("button")) b.onclick = () => setMode(b.dataset.v as ViewMode);
 $("northBtn").onclick = () => { room.stopFollow(); view.resetNorth(); };
@@ -664,14 +727,15 @@ $<HTMLInputElement>("exag").oninput = (e) => {
   savePrefs({ exag: v });
 };
 
-$("undoBtn").onclick = () => route.last ? route.back() : store.undo.undo();
-$("redoBtn").onclick = () => store.undo.redo();
+$("undoBtn").onclick = () => route.last ? route.back() : editor.undo.undo();
+$("redoBtn").onclick = () => editor.undo.redo();
 $("clearBtn").onclick = () => {
   closePopovers();
-  const n = store.forMap(slug).length;
-  if (n && confirm(`删除当前地图的 ${n} 条标注？可以用撤销恢复。`)) store.clearMap(slug);
+  const n = editor.forMap(slug).length;
+  if (n && confirm(`删除当前地图的 ${n} 条标注？可以用撤销恢复。`)) editor.clearMap(slug);
 };
 $("exportBtn").onclick = () => {
+  if (editor.inReplay) return;
   closePopovers();
   const blob = new Blob([store.exportJSON()], { type: "application/json" });
   const a = document.createElement("a");
@@ -681,6 +745,7 @@ $("exportBtn").onclick = () => {
   URL.revokeObjectURL(a.href);
 };
 $("importBtn").onclick = () => {
+  if (editor.inReplay) return;
   closePopovers();
   $("importFile").click();
 };
@@ -688,27 +753,46 @@ $<HTMLInputElement>("importFile").onchange = async (e) => {
   const f = (e.target as HTMLInputElement).files?.[0];
   if (!f) return;
   try {
-    const n = store.importJSON(await f.text());
+    if (editor.inReplay) return;
+    const valid = editor.capture();
+    const text = await f.text();
+    if (!valid()) return;
+    const n = store.importJSON(text);
     alert(`已导入 ${n} 条标注`);
   } catch (err) {
     alert(`导入失败：${(err as Error).message}`);
+  } finally {
+    (e.target as HTMLInputElement).value = "";
   }
-  (e.target as HTMLInputElement).value = "";
 };
 
 // ---------- 回放加载与拖拽投放 ----------
+const replayScope = $<HTMLDialogElement>("replayScope");
+function chooseReplay(file: File) {
+  const room = store.room;
+  if (!room) return void replay.loadFile(file);
+  if (replayScope.open) return;
+  replayScope.returnValue = "";
+  replayScope.onclose = () => {
+    replayScope.onclose = null;
+    if (store.room !== room) return;
+    const scope = replayScope.returnValue;
+    if (scope === "private" || scope === "room") void replay.loadFile(file, scope);
+  };
+  replayScope.showModal();
+}
 $("replayBtn").onclick = () => {
   closePopovers();
   $("replayFile").click();
 };
 $<HTMLInputElement>("replayFile").onchange = (e) => {
   const f = (e.target as HTMLInputElement).files?.[0];
-  if (f) replay.loadFile(f);
+  if (f) chooseReplay(f);
   (e.target as HTMLInputElement).value = "";
 };
 let dragDepth = 0;
 addEventListener("dragenter", (e) => {
-  if (!e.dataTransfer?.types.includes("Files") || store.watchingLecture) return;
+  if (!e.dataTransfer?.types.includes("Files")) return;
   e.preventDefault();
   dragDepth++;
   $("dropOverlay").hidden = false;
@@ -716,7 +800,7 @@ addEventListener("dragenter", (e) => {
 addEventListener("dragover", (e) => {
   if (!e.dataTransfer?.types.includes("Files")) return;
   e.preventDefault();
-  if (e.dataTransfer) e.dataTransfer.dropEffect = store.watchingLecture ? "none" : "copy";
+  if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
 });
 addEventListener("dragleave", () => {
   if (dragDepth <= 0) return;
@@ -729,15 +813,14 @@ addEventListener("drop", (e) => {
   const files = e.dataTransfer?.files;
   if (!files || !files.length) return;
   e.preventDefault();
-  if (store.watchingLecture) return;
   const f = Array.from(files).find((x) => /\.zip$/i.test(x.name)) ?? files[0];
-  if (/\.zip$/i.test(f.name)) replay.loadFile(f);
+  if (/\.zip$/i.test(f.name)) chooseReplay(f);
   else alert("请拖入《断箭》导出的 .replay.zip 回放文件");
 });
 
 // ---------- 快捷键 ----------
 addEventListener("keydown", (e) => {
-  if ((e.target as HTMLElement | null)?.closest?.("input, select, textarea")) return;
+  if (replayScope.open || (e.target as HTMLElement | null)?.closest?.("input, select, textarea")) return;
   const k = e.key.toLowerCase();
   if (tools.tool === "route" && !e.isComposing && !e.altKey) {
     if ((k === "enter" && !(e.target instanceof HTMLButtonElement)) || k === "backspace" || k === "delete" ||
@@ -774,13 +857,13 @@ addEventListener("keydown", (e) => {
   }
   if ((e.ctrlKey || e.metaKey) && k === "z") {
     e.preventDefault();
-    if (e.shiftKey) store.undo.redo();
-    else store.undo.undo();
+    if (e.shiftKey) editor.undo.redo();
+    else editor.undo.undo();
     return;
   }
   if ((e.ctrlKey || e.metaKey) && k === "y") {
     e.preventDefault();
-    store.undo.redo();
+    editor.undo.redo();
     return;
   }
   if ((e.ctrlKey || e.metaKey) && k === "d") {
@@ -818,7 +901,7 @@ addEventListener("keydown", (e) => {
 });
 
 // 开发模式下暴露给控制台和测试脚本
-if (import.meta.env.DEV) Object.assign(window, { sb: { view, store, tools, overlay, scenery, unitUI, room, replay, setMode, openMap } });
+if (import.meta.env.DEV) Object.assign(window, { sb: { view, store, editor, minis, tools, overlay, scenery, unitUI, room, replay, setMode, openMap } });
 
 // ---------- 启动 ----------
 async function start() {
@@ -845,8 +928,12 @@ async function start() {
   }
 
   $("loading").hidden = false;
-  const [idx, , , hasLabels] = await Promise.all([loadIndex(), store.ready, unitUI.init(), initIcons()]);
-  await Promise.all([route.init(), initFlight(overlay, () => tools.redrawMeasure())]);
+  const [idx, , initial, hasLabels] = await Promise.all([loadIndex(), store.ready, loadUnitCatalog(assetUrl("units.json")), initIcons()]);
+  catalog = initial;
+  bindScene(catalog);
+  unitUI.init(catalog);
+  route.init(catalog);
+  initFlight(overlay, () => tools.redrawMeasure(), catalog);
   maps = idx;
   // 有游戏标牌（自己部署的版本）才显示切换；公开版本只有军标
   const iconSel = $<HTMLSelectElement>("iconSel");
@@ -888,7 +975,11 @@ async function start() {
 addEventListener("hashchange", () => {
   const h = readHash();
   if (h.room && h.room !== store.room?.key) room.join(h.room);
-  if (h.map && h.map !== slug && !store.watchingLecture) openMap(h.map);
+  if (h.map && h.map !== slug && !replay.locked) {
+    replay.cancelLoad();
+    if (replay.active) replay.exit();
+    if (!store.watchingLecture) openMap(h.map);
+  }
   if (h.view && h.view !== view.mode) setMode(h.view);
 });
 

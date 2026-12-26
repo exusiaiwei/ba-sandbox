@@ -229,7 +229,7 @@ export async function loadUnitCatalog(url: string | URL, signal?: AbortSignal): 
   return indexCatalog(data);
 }
 
-// 原有编辑器和回放入口只使用站点默认目录。并发调用共享一次请求，失败后可重试。
+// 旧接口仅给未传入目录的调用方使用。并发调用共享一次请求，失败后可重试。
 let defaultCatalog: UnitCatalog | undefined;
 let defaultLoad: Promise<UnitDef[]> | undefined;
 export let SPECS: Spec[] = [];
@@ -256,9 +256,9 @@ export function loadUnits(): Promise<UnitDef[]> {
 }
 
 /** 专精全称（例如「国民近卫军」「近卫坦克旅」「美国海军陆战队」） */
-export function specName(id: number): string {
+export function specName(id: number, specs: readonly Spec[] = SPECS): string {
   if (id === 12) return "国民近卫军";
-  return SPECS.find((s) => s.id === id)?.nameZh ?? SPEC_FULL_FALLBACK[id] ?? String(id);
+  return specs.find((s) => s.id === id)?.nameZh ?? SPEC_FULL_FALLBACK[id] ?? String(id);
 }
 
 /** 专精简写（例如「国近」「近坦」「马润」） */

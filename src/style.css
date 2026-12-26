@@ -534,6 +534,15 @@ button:disabled { opacity: 0.36; cursor: default; }
 .slider-meta b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
 .slider-row input[type="range"] { width: 100%; margin: 0; accent-color: var(--accent); height: 18px; cursor: pointer; }
 
+#replayScope {
+  margin: auto;
+  padding: 8px;
+  color: var(--text);
+  background: var(--surface-solid);
+  border: 1px solid var(--line-strong);
+  border-radius: 12px;
+}
+#replayScope::backdrop { background: rgb(0 0 0 / 40%); }
 #planPanel { top: 58px; right: var(--sp-3); width: 224px; }
 .menu-list { display: grid; gap: 4px; }
 .menu-list button {

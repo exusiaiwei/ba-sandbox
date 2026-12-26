@@ -1,5 +1,5 @@
 // 珐琅微缩兵棋状态标牌共享渲染层（回放模式、规划沙盘、战斗模拟三端共用）
-import { unpackCrit, type CritLevel, type DepletionTier, type IfvSupplyTier } from "./replay";
+import { unpackCrit, type CritLevel, type DepletionTier, type IfvSupplyTier } from "./unit-status.ts";
 import {
   CRIT_ICON_SPECS,
   PLATE_CARGO_INF_SVG,
