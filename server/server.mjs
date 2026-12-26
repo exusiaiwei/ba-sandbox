@@ -50,6 +50,7 @@ const REPLAY_POST_RE = /^\/ws\/replays\/([0-9a-f]{32})$/;
 const REPLAY_GET_RE = /^\/ws\/replays\/([0-9a-f]{32})\/([0-9a-f]{32})$/;
 const REPLAY_DIR = path.join(DATA_DIR, "replays");
 const LOBBY_FILE = path.join(DATA_DIR, "lobby.json");
+const LOBBY_SNAPSHOT = path.join(DATA_DIR, "scenes", "public-lobby");
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(REPLAY_DIR, { recursive: true });
@@ -68,13 +69,15 @@ const BUILTIN_IDS = new Set(BUILTIN_ROOMS.map((r) => r.id));
 
 /** @type {Map<string, { id: string; key: string; title: string; createdAt: number; updatedAt: number }>} */
 const publicLobby = new Map();
-function loadLobby() {
+function loadLobby(file, retained) {
   try {
-    if (!fs.existsSync(LOBBY_FILE)) return;
-    const arr = JSON.parse(fs.readFileSync(LOBBY_FILE, "utf8"));
+    if (!fs.existsSync(file)) return;
+    const arr = JSON.parse(fs.readFileSync(file, "utf8"));
     if (!Array.isArray(arr)) return;
     for (const r of arr) {
       if (r && typeof r.id === "string" && typeof r.key === "string" && typeof r.title === "string" && verifyRoomKey(r.id, r.key) && !BUILTIN_IDS.has(r.id)) {
+        // 旧服务可能按过期的旧文档移除公开入口。只补回仍有新版记录的公开房，不覆盖新登记。
+        if (retained && (!retained.has(r.id) || publicLobby.has(r.id) || publicLobby.size >= MAX_PUBLIC_ROOMS)) continue;
         publicLobby.set(r.id, {
           id: r.id,
           key: r.key,
@@ -88,12 +91,15 @@ function loadLobby() {
     log("读取 lobby.json 失败:", e.message);
   }
 }
-function saveLobby() {
-  const arr = [...publicLobby.values()];
-  fs.writeFileSync(`${LOBBY_FILE}.tmp`, JSON.stringify(arr, null, 2));
-  fs.renameSync(`${LOBBY_FILE}.tmp`, LOBBY_FILE);
+function writeLobby(file) {
+  fs.writeFileSync(file + ".tmp", JSON.stringify([...publicLobby.values()], null, 2), { mode: 0o600 });
+  fs.renameSync(file + ".tmp", file);
 }
-loadLobby();
+function saveLobby() {
+  writeLobby(LOBBY_FILE);
+  writeLobby(LOBBY_SNAPSHOT);
+}
+loadLobby(LOBBY_FILE);
 
 /** @type {Map<string, Room>} */
 const rooms = new Map();
@@ -317,9 +323,13 @@ function send(ws, msg) {
   ws.send(msg, (err) => err && ws.close());
 }
 
-function cleanup() {
+function cleanup(starting = false) {
   const cutoff = Date.now() - ROOM_TTL_DAYS * 86400_000;
   const { retainedFiles, retainedRooms } = directory.expire(cutoff, rooms, BUILTIN_IDS);
+  if (starting) {
+    loadLobby(LOBBY_SNAPSHOT, retainedRooms);
+    if (publicLobby.size || fs.existsSync(LOBBY_SNAPSHOT)) writeLobby(LOBBY_SNAPSHOT);
+  }
   let n = 0;
   for (const f of fs.readdirSync(DATA_DIR)) {
     if (!f.endsWith(".ydoc")) continue;
@@ -613,7 +623,7 @@ server.on("upgrade", (req, socket, head) => {
   });
 });
 
-cleanup();
+cleanup(true);
 setInterval(cleanup, 86400_000);
 const shutdown = () => {
   for (const r of rooms.values()) if (r.saveTimer) r.save();
