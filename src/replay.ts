@@ -5,7 +5,7 @@ import { detectionRange, targetVisibility } from "./detection.ts";
 import { helicopterEye } from "./helicopter.ts";
 import type { Cap, MapEntry } from "./maps.ts";
 import {
-  CAT_ORDER, optionIdsToMods, replaySmokeAmmo, resolveUnit, SPEC_SHORT, unitDef,
+  CAT_ORDER, optionIdsToMods, SPEC_SHORT,
   type Spec, type UnitCatalog, type UnitDef,
 } from "./units.ts";
 import type { ZipReader } from "./zip.ts";
@@ -197,19 +197,18 @@ export interface ParsedReplay {
   };
 }
 
-/** 已绑定的轨迹直接持有目录快照。只有旧调用方手工构造的轨迹没有绑定信息。 */
+/** 原始轨迹和独立样本都必须显式绑定。缺项不能再去别的目录查同号单位。 */
+export function trackDefinitions(catalog: Pick<UnitCatalog, "unitDef" | "resolve">, unitId: number, mods?: Record<number, number>) {
+  const base = catalog.unitDef(unitId);
+  return { [boundDefinitions]: { base, resolved: base ? catalog.resolve(unitId, mods) : undefined } };
+}
+
 export function trackBaseDef(track: ReplayUnitTrack | undefined): UnitDef | undefined {
-  if (!track) return undefined;
-  const defs = track[boundDefinitions];
-  return defs ? defs.base : unitDef(track.unitId);
+  return track?.[boundDefinitions]?.base;
 }
 
 export function trackUnitDef(track: ReplayUnitTrack | undefined): UnitDef | undefined {
-  if (!track) return undefined;
-  const defs = track[boundDefinitions];
-  if (defs) return defs.resolved;
-  const base = unitDef(track.unitId);
-  return base && resolveUnit(base, track.mods);
+  return track?.[boundDefinitions]?.resolved;
 }
 
 /** 地图清单缺少 scene 时，按 Unity 场景名或地图别名匹配。 */
@@ -288,26 +287,16 @@ function pointInPoly(x: number, y: number, poly: [number, number][]): boolean {
   return inside;
 }
 
-// 只声明绑定实际使用的目录能力。旧入口用默认单位库适配，显式绑定不依赖其加载顺序。
+// 只声明绑定实际使用的目录能力。
 type ReplayCatalog = Pick<UnitCatalog, "unitDef" | "resolve" | "replaySmokeAmmo"> & {
   readonly specs: readonly Pick<Spec, "id" | "shortZh">[];
 };
 
-const legacyCatalog: ReplayCatalog = {
-  specs: Object.entries(SPEC_ZH).map(([id, shortZh]) => ({ id: Number(id), shortZh })),
-  unitDef,
-  resolve(id, mods) {
-    const base = unitDef(id);
-    return base && resolveUnit(base, mods);
-  },
-  replaySmokeAmmo,
-};
-
-/** 兼容旧入口，保留对传入 header 时长的修正。 */
-export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, mapH: number, caps: Cap[] = []): Promise<ParsedReplay> {
+/** 一步解析入口保留传入 header 的时长修正，调用方必须指明解释目录。 */
+export async function parseReplayStream(zip: ZipReader, header: ReplayHeader, catalog: ReplayCatalog, mapH: number, caps: Cap[] = []): Promise<ParsedReplay> {
   const raw = await decodeReplayRaw(zip, header);
   header.durationMs = raw.header.durationMs;
-  const parsed = bindReplay(raw, legacyCatalog, mapH, caps);
+  const parsed = bindReplay(raw, catalog, mapH, caps);
   parsed.header = header;
   return parsed;
 }
@@ -381,7 +370,8 @@ export function bindReplay(raw: RawReplay, catalog: ReplayCatalog, mapH: number,
   for (const { z, d4Ms, lastMoveT, deathTimeSec, lost, refunded, ...u } of raw.units) {
     const baseDef = catalog.unitDef(u.unitId);
     const mods = baseDef ? optionIdsToMods(baseDef, u.optionIds) : undefined;
-    const def = baseDef ? catalog.resolve(u.unitId, mods) : undefined;
+    const definitions = trackDefinitions(catalog, u.unitId, mods);
+    const def = definitions[boundDefinitions].resolved;
     const isAir = def?.type === "Plane" || def?.type === "Helicopter";
     let deathReason = 0;
     let despawnMs = finalDuration + 1000;
@@ -415,7 +405,7 @@ export function bindReplay(raw: RawReplay, catalog: ReplayCatalog, mapH: number,
 
     const track: ReplayUnitTrack = {
       ...u,
-      [boundDefinitions]: { base: baseDef, resolved: def },
+      ...definitions,
       mods,
       cost: u.cost || def?.cost || 0,
       maxHp: u.maxHp || def?.arm?.[0] || u.hpV?.[0] || 0,

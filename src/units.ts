@@ -2,7 +2,6 @@
 import type { AirLaunch } from "./cruise.ts";
 import type { FlightAmmo } from "./flight.ts";
 import type { HeightField } from "./heightfield.ts";
-import { assetUrl } from "./assets.ts";
 import { HELICOPTER_ALTITUDE, helicopterEye } from "./helicopter.ts";
 
 export interface Weapon {
@@ -229,45 +228,21 @@ export async function loadUnitCatalog(url: string | URL, signal?: AbortSignal): 
   return indexCatalog(data);
 }
 
-// 旧接口仅给未传入目录的调用方使用。并发调用共享一次请求，失败后可重试。
-let defaultCatalog: UnitCatalog | undefined;
-let defaultLoad: Promise<UnitDef[]> | undefined;
-export let SPECS: Spec[] = [];
-export let unitGameVersion = "";
-
-export function replaySmokeAmmo(clientVersion?: string, current?: SmokeAmmo): SmokeAmmo {
-  return current ? smokeForReplay(clientVersion, current) : defaultCatalog?.replaySmokeAmmo(clientVersion) ?? {};
-}
-
-export function loadUnits(): Promise<UnitDef[]> {
-  return defaultLoad ??= loadUnitCatalog(assetUrl("units.json")).then(catalog => {
-    SPECS = catalog.specs.map((s) => ({
-      ...s,
-      nameZh: s.id === 12 ? "国民近卫军" : s.nameZh,
-      shortZh: SPEC_SHORT[s.id] ?? s.shortZh ?? s.nameZh.slice(0, 2),
-    }));
-    defaultCatalog = catalog;
-    unitGameVersion = catalog.gameVersion;
-    return [...catalog.units];
-  }).catch(error => {
-    defaultLoad = undefined;
+/** 一次加载任务只属于创建它的调用方；重试、并发都不替换别的环境。 */
+export function unitCatalogLoader(url: string | URL) {
+  let loading: Promise<UnitCatalog> | undefined;
+  return () => loading ??= loadUnitCatalog(url).catch(error => {
+    loading = undefined;
     throw error;
   });
 }
 
+export { smokeForReplay as replaySmokeAmmo };
+
 /** 专精全称（例如「国民近卫军」「近卫坦克旅」「美国海军陆战队」） */
-export function specName(id: number, specs: readonly Spec[] = SPECS): string {
+export function specName(id: number, specs: readonly Spec[]): string {
   if (id === 12) return "国民近卫军";
   return specs.find((s) => s.id === id)?.nameZh ?? SPEC_FULL_FALLBACK[id] ?? String(id);
-}
-
-/** 专精简写（例如「国近」「近坦」「马润」） */
-export function specShort(id: number): string {
-  return SPEC_SHORT[id] ?? SPECS.find((s) => s.id === id)?.shortZh ?? specName(id);
-}
-
-export function unitDef(id: number | undefined): UnitDef | undefined {
-  return defaultCatalog?.unitDef(id);
 }
 
 /** 判断某单位是否存在非默认改装 */

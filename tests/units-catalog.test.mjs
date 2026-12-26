@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { createServer } from "vite";
-import { createUnitCatalog, loadUnitCatalog } from "../src/units.ts";
+import { createUnitCatalog, loadUnitCatalog, unitCatalogLoader } from "../src/units.ts";
 
 const db = JSON.parse(readFileSync(new URL("../public/units.json", import.meta.url), "utf8"));
 const current = db.units.find(u => u.id === 57);
@@ -57,30 +56,25 @@ test("取消请求时连迟到的响应体也不会产生目录", async t => {
   assert.equal(fetch.mock.callCount(), 1);
 });
 
-test("默认加载可重试且共享请求，独立目录的失败和迟到不替换编辑器的单位表", async t => {
-  const vite = await createServer({
-    configFile: false, server: { middlewareMode: true, watch: null, ws: false, hmr: false },
-    optimizeDeps: { noDiscovery: true }, define: { __DATA_VERSIONS__: "{}" },
-  });
-  t.after(() => vite.close());
-  const api = await vite.ssrLoadModule("/src/units.ts");
+test("同一加载器可重试且共享请求，另一个加载器的失败和迟到不替换当前单位表", async t => {
+  const load = unitCatalogLoader("site.json");
   let reply, count = 0;
   t.mock.method(globalThis, "fetch", async url => {
     if (url === "old.json") return new Promise(resolve => { reply = resolve; });
     if (url === "missing.json" || ++count === 1) return new Response(null, { status: 404 });
     return Response.json(db);
   });
-  const slow = api.loadUnitCatalog("old.json");
-  await assert.rejects(api.loadUnits(), /404/);
-  const [a, b] = await Promise.all([api.loadUnits(), api.loadUnits()]);
+  const slow = loadUnitCatalog("old.json");
+  await assert.rejects(load(), /404/);
+  const [a, b] = await Promise.all([load(), load()]);
   assert.equal(count, 2);
   assert.equal(a, b);
-  assert.equal(api.unitDef(57), a.find(unit => unit.id === 57));
-  await assert.rejects(api.loadUnitCatalog("missing.json"), /404/);
+  assert.equal(a.unitDef(57), a.units.find(unit => unit.id === 57));
+  await assert.rejects(loadUnitCatalog("missing.json"), /404/);
   reply(Response.json(earlier));
   assert.equal((await slow).resolve(57).cost, 60);
-  assert.equal(api.unitDef(57).cost, 50);
-  assert.equal(api.unitGameVersion, db.gameVersion);
-  assert.equal(api.SPECS.length, db.specs.length);
-  assert.equal(api.replaySmokeAmmo()[73].durMs, 40000);
+  assert.equal(a.unitDef(57).cost, 50);
+  assert.equal(a.gameVersion, db.gameVersion);
+  assert.equal(a.specs.length, db.specs.length);
+  assert.equal(a.replaySmokeAmmo()[73].durMs, 40000);
 });
