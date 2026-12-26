@@ -26,7 +26,7 @@ const policy = join(data, "room-policy.json");
 const key = randomBytes(16).toString("hex");
 const errors = [], uploads = [];
 const service = spawn(process.execPath, ["server/server.mjs"], {
-  cwd: root, env: { ...process.env, PORT: "0", SYNC_HOST: "127.0.0.1", DEFAULT_ROOMS: "", DATA_DIR: data },
+  cwd: root, env: { ...process.env, PORT: "0", SYNC_HOST: "127.0.0.1", DEFAULT_ROOMS: "", DATA_DIR: data, MAX_ROOM_BYTES: "32768" },
   stdio: ["ignore", "pipe", "inherit"],
 });
 let vite, browser;
@@ -218,6 +218,59 @@ async function exercise() {
   console.log("错误时长未切走私看录像，原批注可撤销");
   assert.deepEqual(uploads, [readFileSync(clip), readFileSync(clip)]);
 
+  // 同时覆盖后台规划、共享复盘和本机私看。保留一笔已落本机、尚未发给服务端的编辑。
+  await share(speaker, false);
+  await planner.evaluate(async bytes => {
+    await sb.replay.loadFile(new File([Uint8Array.from(bytes)], "local.zip"));
+    window.privateNote = sb.editor.add({ type: "mark", color: "own", map: "black-coast", pts: [[65, 33]] });
+  }, [...readFileSync(clip)]);
+  const pendingEdit = p => p.evaluate(() => {
+    const ws = sb.store.provider.ws;
+    const send = ws.send.bind(ws);
+    ws.send = data => { if (data[0] !== 0) send(data); };
+    sb.editor.add({ type: "mark", color: "own", map: sb.view.hf.data.info.slug, pts: [[35, 40]], label: "pending" });
+  });
+  await Promise.all([speaker, guest].map(pendingEdit));
+  writeFileSync(policy, JSON.stringify({ readOnly: true }));
+  await Promise.all([planner, speaker, guest].map(p => wait(p, () =>
+    sb.store.status === "obsolete" && sb.store.plan.connection.status === "obsolete")));
+  for (const p of [speaker, guest]) {
+    assert.ok(await p.evaluate(() => !sb.store.provider.shouldConnect && sb.store.readOnly && !sb.editor.writable &&
+      !sb.editor.undo.undo() && document.getElementById("clearBtn").disabled));
+  }
+  assert.ok(await speaker.evaluate(() => sb.replay.locked && document.getElementById("rpPlay").disabled));
+  const download = speaker.waitForEvent("download");
+  await click(speaker, "exportBtn");
+  const notes = JSON.parse(readFileSync(await (await download).path()));
+  assert.equal(notes.marks.length, 1);
+  assert.equal(notes.marks[0].label, "pending");
+  assert.ok(!("replay" in notes) && !("baseTMs" in notes));
+  assert.ok((await plan(guest)).marks.some(m => m.label === "pending"));
+  assert.ok(await planner.evaluate(() => {
+    const kept = sb.replay.isPrivate && !sb.replay.locked && sb.editor.writable && sb.editor.get(privateNote.id)
+      && sb.editor.undo.undo() && !sb.editor.get(privateNote.id);
+    sb.replay.exit();
+    return kept && sb.store.readOnly && !sb.editor.writable;
+  }));
+  await click(speaker, "rpExitBtn");
+  assert.ok(await speaker.evaluate(() => sb.store.status === "obsolete" && sb.store.marks.size === 2));
+  await speaker.evaluate(() => sb.room.leave());
+  assert.ok(await speaker.evaluate(() => sb.store.status === "local" && sb.editor.writable && !sb.store.marks.size));
+  await speaker.evaluate(key => sb.room.join(key), key);
+  await synced(speaker);
+  assert.ok(await speaker.evaluate(() => sb.store.readOnly && sb.store.marks.size === 2));
+  writeFileSync(policy, JSON.stringify({ readOnly: false }));
+  await guest.evaluate(key => sb.room.join(key), key);
+  await synced(guest);
+  assert.ok(await guest.evaluate(() => !sb.store.readOnly && sb.store.marks.size === 2));
+  await guest.evaluate(() => sb.editor.add({ type: "mark", color: "own", map: "ignalina-powerplant",
+    pts: [[50, 60]], label: "resumed" }));
+  await wait(speaker, () => sb.store.marks.size === 3);
+  assert.deepEqual((await plan(speaker)).marks.filter(m => m.label).map(m => m.label), ["resumed"]);
+  await guest.evaluate(() => sb.editor.undo.undo());
+  await wait(speaker, () => sb.store.marks.size === 2);
+  console.log("在线热切只读、未同步规划与批注导出、私看隔离、重新协商写入通过");
+
   await speaker.evaluate(() => sb.room.leave());
   writeFileSync(policy, JSON.stringify({ generation: "second" }));
   await speaker.evaluate(key => sb.room.join(key), key);
@@ -231,6 +284,18 @@ async function exercise() {
   await speaker.evaluate(key => sb.room.join(key), key);
   await synced(speaker);
   assert.ok(await speaker.evaluate(() => sb.store.readOnly && sb.store.marks.size === 2));
+  writeFileSync(policy, JSON.stringify({ generation: "initial" }));
+  await speaker.evaluate(key => sb.room.join(key), key);
+  await synced(speaker);
+  await guest.evaluate(key => sb.room.join(key), key);
+  await synced(guest);
+  assert.ok(await guest.evaluate(() => !sb.store.readOnly));
+  await speaker.evaluate(() => sb.store.doc.getMap("test").set("padding", "x".repeat(33000)));
+  await Promise.all([speaker, guest].map(p => wait(p, () => sb.store.status === "obsolete" && !sb.editor.writable)));
+  await speaker.evaluate(key => sb.room.join(key), key);
+  await synced(speaker);
+  assert.ok(await speaker.evaluate(() => sb.store.readOnly && sb.store.marks.size === 2));
+  console.log("文档超限通知全部写者，再次进入只读通过");
   assert.deepEqual(errors, []);
 }
 

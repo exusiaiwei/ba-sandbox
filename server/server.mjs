@@ -140,6 +140,9 @@ class Room {
       syncProtocol.writeUpdate(enc, update);
       this.broadcast(encoding.toUint8Array(enc));
       this.scheduleSave();
+      // 连续编辑会一直推迟存盘，不能等 save 才限流。接近上限时才重新编码整份文档。
+      this.sizeEstimate += update.byteLength;
+      if (this.sizeEstimate > MAX_ROOM_BYTES && !this.readonly) this.checkSize();
     });
     this.awareness.on("update", ({ added, updated, removed }, origin) => {
       const changed = added.concat(updated, removed);
@@ -160,9 +163,10 @@ class Room {
   }
 
   checkSize() {
-    const n = Y.encodeStateAsUpdate(this.doc).length;
+    const n = this.sizeEstimate = Y.encodeStateAsUpdate(this.doc).length;
     if (n > MAX_ROOM_BYTES && !this.readonly) {
       this.readonly = true;
+      this.closeWriters();
       log(`房间 ${this.id} 超过 ${MAX_ROOM_BYTES} 字节（${n}），转为只读`);
     }
     return n;
@@ -246,8 +250,20 @@ class Room {
     for (const peer of this.conns.keys()) if (peer.chatTimes) send(peer, frame);
   }
 
+  closeWriters() {
+    // v2 只读凭据仍要完成 Yjs 握手，并可继续接收广播。原写连接必须重新协商。
+    if (!this.scoped) return;
+    for (const ws of this.conns.keys()) {
+      if (ws.readOnly) continue;
+      ws.readOnly = true; // close 握手完成前也不能处理排队的写入
+      ws.close(4403, "Room is read-only");
+    }
+  }
+
   writable(ws) {
-    return !this.readonly && !ws.readOnly && (!this.scoped || !directory.policy().readOnly);
+    if (ws.readOnly) return false;
+    if (this.scoped && (this.readonly || directory.policy().readOnly)) this.closeWriters();
+    return !this.readonly && !ws.readOnly;
   }
 
   message(ws, data) {
@@ -624,6 +640,13 @@ server.on("upgrade", (req, socket, head) => {
 });
 
 cleanup(true);
+// 即使无人编辑，也及时通知在线写者。单独切换代次仍允许原会话留在各自文档。
+setInterval(() => {
+  if (!connections) return;
+  try {
+    if (directory.policy().readOnly) for (const room of rooms.values()) room.closeWriters();
+  } catch { /* 配置无效时写路径仍会拒绝，等待运维修复 */ }
+}, 500).unref();
 setInterval(cleanup, 86400_000);
 const shutdown = () => {
   for (const r of rooms.values()) if (r.saveTimer) r.save();

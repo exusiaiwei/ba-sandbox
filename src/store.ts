@@ -97,7 +97,7 @@ export class Store {
     const lecturer = link?.lecturer ?? null;
     const ready = !!link?.lectureReady;
     const notify = changed || this.status !== status;
-    const lecture = changed || this.lecturer !== lecturer || this.lectureReady !== ready;
+    const lecture = changed || (notify && status === "obsolete") || this.lecturer !== lecturer || this.lectureReady !== ready;
     this.status = status;
     this.lecturer = lecturer;
     this.lectureReady = ready;
@@ -205,8 +205,10 @@ export class Store {
   }
 
   announce(invite: ReplayInvitation) {
-    if (this.shared?.replayId !== invite.replayId || this.readOnly) return;
-    this.plan.connection?.invitations.set("latest", invite);
+    const link = this.plan.connection;
+    if (this.shared?.replayId !== invite.replayId || this.readOnly ||
+        !link?.provider.synced || link.binding.permission !== "write" || link.status === "obsolete") return;
+    link.invitations.set("latest", invite);
   }
 
   leaveShared() {
@@ -238,6 +240,16 @@ export class Store {
     if (this.shared) throw new Error("请先退出共享复盘");
     if (!this.room && this.current) return serializePlan(this.current.snapshot());
     return serializePlan(makePlan(this.site, Array.from(this.marks.values()), this.plan.connection?.binding.documentId));
+  }
+
+  /** 仅导出批注。复盘没有规划单位，按站点同版底图恢复，并保留复盘来源。 */
+  exportAnnotations() {
+    const replay = this.shared;
+    if (!replay || this.status !== "obsolete") throw new Error("当前没有待导出的失效复盘");
+    const plan = makePlan(this.site, this.forMap(replay.mapSlug));
+    plan.source = { documentId: this.sceneId, envId: replay.envId, mapRevisions: { [replay.mapSlug]: replay.mapRevision } };
+    plan.title = "共享复盘批注";
+    return serializePlan(plan);
   }
 
   importJSON(text: string) { return this.mergePlan(parsePlan(text)); }
