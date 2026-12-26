@@ -15,6 +15,8 @@ export interface PlanningProfile {
   readonly rules: Partial<VisionRules>;
 }
 
+const fields = new Set(["name", "version", "gameVersion", "sha256", "rulesId", "nations", "rules"]);
+
 async function digest(bytes: ArrayBuffer) {
   const hash = await crypto.subtle.digest("SHA-256", bytes);
   return Array.from(new Uint8Array(hash), x => x.toString(16).padStart(2, "0")).join("");
@@ -27,6 +29,9 @@ export async function bindPlanningProfile(
   const { rulesId, rulesRevision } = base;
   if (rulesId !== "ba-vision/1" || profile?.rulesId !== rulesId || !rulesRevision) {
     throw new Error("缺少该目录需要的视野规则");
+  }
+  if (Object.keys(profile).some(key => !fields.has(key))) {
+    throw new Error("规划清单存在不支持的字段，额外算法或事件流需要独立适配");
   }
   // 先确定身份再异步校验，避免期间换声明或换表。
   const { name, version, gameVersion, sha256, nations, rules: overrides } = profile;
