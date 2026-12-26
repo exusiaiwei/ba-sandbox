@@ -19,7 +19,7 @@ const {
   sampleReplayFrame,
 } = await vite.ssrLoadModule("/src/replay.ts");
 const { describeCrit, renderCritIconsHtml, renderFlankIconsHtml, layoutRoofSquads } = await vite.ssrLoadModule("/src/plate-hud.ts");
-const { loadUnits } = await vite.ssrLoadModule("/src/units.ts");
+const { createUnitCatalog } = await vite.ssrLoadModule("/src/units.ts");
 
 function encVarint(n) {
   const out = [];
@@ -178,8 +178,7 @@ test("二进制回放流解码 0xdd 血量/压力与 0x02 0x18 四部件损伤�
       weapons: [{ n: "Vikhr", a: "ATGM", r: [1600, 0, 0], min: 0, pen: 800, g: true, at: false }],
     },
   ];
-  t.mock.method(globalThis, "fetch", async () => Response.json({ gameVersion: "1.5.0.1", units, specs: [], artillerySmoke: {} }));
-  await loadUnits();
+  const catalog = createUnitCatalog({ gameVersion: "1.5.0.1", units, specs: [], artillerySmoke: {} });
 
   const stream = new Uint8Array([
     ...makeRecord(1000, makeUnitSpawn(1001, 1, 142, 16, 500, 500)),
@@ -201,7 +200,7 @@ test("二进制回放流解码 0xdd 血量/压力与 0x02 0x18 四部件损伤�
     mapId: 1, durationMs: 10000, savedUtc: "", lobbyType: "", winnerTeam: 0, eloLow: 0, eloHigh: 0,
   };
 
-  const parsed = await parseReplayStream(fakeZip, header, 2000, []);
+  const parsed = await parseReplayStream(fakeZip, header, catalog, 2000, []);
   const tr = parsed.unitByNetId.get(1001);
   assert.ok(tr);
 
@@ -260,8 +259,7 @@ test("二进制回放流解码步战车补给(绿/黄/红)、热诱(黄/红)与�
       weapons: [{ n: "Vikhr", a: "ATGM", r: [1600, 0, 0], min: 0, pen: 800, g: true, at: false }],
     },
   ];
-  t.mock.method(globalThis, "fetch", async () => Response.json({ gameVersion: "1.5.0.1", units, specs: [], artillerySmoke: {} }));
-  await loadUnits();
+  const catalog = createUnitCatalog({ gameVersion: "1.5.0.1", units, specs: [], artillerySmoke: {} });
 
   const stream = new Uint8Array([
     ...makeRecord(1000, makeUnitSpawn(2001, 1, 142, 16, 500, 500)),
@@ -293,7 +291,7 @@ test("二进制回放流解码步战车补给(绿/黄/红)、热诱(黄/红)与�
     clientVersion: "1.5.0.1", fightId: 2, mapSceneName: "test", mapName: "test",
     mapId: 1, durationMs: 10000, savedUtc: "", lobbyType: "", winnerTeam: 0, eloLow: 0, eloHigh: 0,
   };
-  const parsed = await parseReplayStream(fakeZip, header, 2000, []);
+  const parsed = await parseReplayStream(fakeZip, header, catalog, 2000, []);
   const ifv = parsed.unitByNetId.get(2001);
   const heli = parsed.unitByNetId.get(2002);
   assert.ok(ifv && heli);

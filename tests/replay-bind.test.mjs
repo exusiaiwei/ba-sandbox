@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createServer } from "vite";
 import { decodeReplayRaw } from "../src/replay-raw.ts";
-import { bindReplay, sampleReplayFrame, trackBaseDef, trackUnitDef } from "../src/replay.ts";
+import { bindReplay, computeSorties, parseReplayStream, sampleReplayFrame, trackBaseDef, trackUnitDef } from "../src/replay.ts";
 import { createUnitCatalog } from "../src/units.ts";
 
 // 仅用一字节长度的短包。两个同型单位，其中一个的费用和血量由录像给定，另一个靠目录补齐。
@@ -126,17 +125,8 @@ test("Node 直接解码一次，换地图、目录和改装后，投影、坠机
   assert.deepEqual(bindReplay(original, catalog, 1000, caps), a);
 });
 
-test("默认表已加载时，显式缺项仍缺失，旧入口与使用同目录的两阶段解析等价", async t => {
-  // 旧入口的默认目录依赖由 Vite 注入的静态资产 URL。
-  const vite = await createServer({
-    configFile: false, server: { middlewareMode: true, watch: null, ws: false, hmr: false },
-    optimizeDeps: { noDiscovery: true }, define: { __DATA_VERSIONS__: "{}" },
-  });
-  t.after(() => vite.close());
-  const { loadUnits } = await vite.ssrLoadModule("/src/units.ts");
-  const { bindReplay, parseReplayStream, computeSorties, trackBaseDef, trackUnitDef } = await vite.ssrLoadModule("/src/replay.ts");
-  t.mock.method(globalThis, "fetch", async () => Response.json(first));
-  await loadUnits();
+test("同号目录已加载时显式缺项仍缺失，一步与两阶段解析等价", async () => {
+  const catalog = createUnitCatalog(first);
   const header = { durationMs: 1000, clientVersion: "1.3.0.5" };
   const raw = await decodeReplayRaw(fixture(), header);
   const missing = bindReplay(raw, createUnitCatalog({ units: [], specs: [] }), 1000, caps);
@@ -147,9 +137,9 @@ test("默认表已加载时，显式缺项仍缺失，旧入口与使用同目�
   assert.equal(missing.stats.artySmokes, 0);
   assert.deepEqual(missing.players.get(1).specs, []);
   assert.deepEqual(computeSorties(missing, 35000).rows, []);
-  const legacy = await parseReplayStream(fixture(), header, 1000, caps);
+  const direct = await parseReplayStream(fixture(), header, catalog, 1000, caps);
   assert.equal(header.durationMs, 35000);
-  assert.equal(legacy.smokes[1].endT - legacy.smokes[1].t, 60000);
-  assert.deepEqual(legacy, bindReplay(raw, createUnitCatalog(first), 1000, caps));
+  assert.equal(direct.smokes[1].endT - direct.smokes[1].t, 60000);
+  assert.deepEqual(direct, bindReplay(raw, createUnitCatalog(first), 1000, caps));
   assert.equal(trackUnitDef(missing.units[1]), undefined);
 });

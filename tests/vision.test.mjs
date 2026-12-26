@@ -9,8 +9,8 @@ const vite = await createServer({
 });
 after(() => vite.close());
 const { HeightField, FOREST, forestTotalCost } = await vite.ssrLoadModule("/src/heightfield.ts");
-const { computeTeamSpotted } = await vite.ssrLoadModule("/src/replay.ts");
-const { loadUnits, observer } = await vite.ssrLoadModule("/src/units.ts");
+const { computeTeamSpotted, trackDefinitions } = await vite.ssrLoadModule("/src/replay.ts");
+const { createUnitCatalog, observer } = await vite.ssrLoadModule("/src/units.ts");
 
 const A = [10.5, 4.5], B = [310.5, 4.5];
 function field(strips, wall = -1, width = 400) {
@@ -107,7 +107,7 @@ test("斜穿单格楼角时，林地步进不改变建筑遮挡", () => {
   }
 });
 
-async function fixtures(t) {
+function fixtures() {
   const units = [500, 10].map((optics, i) => ({
     id: i + 1, type: "Vehicle", stealth: 1, h: 2, vision: [optics, 0, 0],
   }));
@@ -120,18 +120,17 @@ async function fixtures(t) {
     { id: 8, type: "Infantry", stealth: 0.571, h: 1.8, vision: [700, 0, 0] },
     { id: 9, type: "Infantry", stealth: 0.333, h: 1.8, vision: [1000, 0, 0] },
   );
-  t.mock.method(globalThis, "fetch", async () => Response.json({ units, specs: [] }));
-  return loadUnits();
+  return createUnitCatalog({ units, specs: [] });
 }
 
 test("回放中隐蔽系数越小，发现距离越短，掩护和开火暴露分别生效", async (t) => {
-  await fixtures(t);
+  const catalog = fixtures();
   const open = field([], -1, 1100);
-  const observer = { x: A[0], y: A[1], elev: 0, track: { team: 0, netId: 1, unitId: 6 } };
+  const observer = { x: A[0], y: A[1], elev: 0, track: { ...trackDefinitions(catalog, 6), team: 0, netId: 1, unitId: 6 } };
   const scenery = { garrisonAt: () => null };
   function sees(unitId, meters, flags = {}, hf = open) {
     const target = {
-      x: A[0] + meters / 2, y: A[1], elev: 0, track: { team: 1, netId: 2, unitId }, ...flags,
+      x: A[0] + meters / 2, y: A[1], elev: 0, track: { ...trackDefinitions(catalog, unitId), team: 1, netId: 2, unitId }, ...flags,
     };
     const frame = { units: [observer, target], supplies: [] };
     return computeTeamSpotted(frame, 0, hf, scenery).spottedUnits.has(2);
@@ -153,10 +152,10 @@ test("回放中隐蔽系数越小，发现距离越短，掩护和开火暴露�
 });
 
 test("回放的敌军和补给堆共用穿林判定，近距不能只看平面投影", async (t) => {
-  await fixtures(t);
+  const catalog = fixtures();
   function observe(hf, a, b, unitId = 1) {
     const frame = {
-      units: [a, b].map(([x, y], team) => ({ x, y, elev: 0, track: { team, netId: team + 1, unitId } })),
+      units: [a, b].map(([x, y], team) => ({ x, y, elev: 0, track: { ...trackDefinitions(catalog, unitId), team, netId: team + 1, unitId } })),
       supplies: [{ supply: { team: 1, netId: 3, x: b[0], y: b[1] } }],
     };
     const seen = computeTeamSpotted(frame, 0, hf, {});
@@ -174,7 +173,7 @@ test("回放的敌军和补给堆共用穿林判定，近距不能只看平面�
 
 test("摆放直升机按档位避障，降高越林时抬到 30 m，拆楼后回落", async (t) => {
   const { altitudeOf } = await vite.ssrLoadModule("/src/minis.ts");
-  const heli = (await fixtures(t))[2];
+  const heli = fixtures().units[2];
   const hf = field([[200, 30]], 110);
   const mark = (x, alt) => ({ pts: [[x, 4.5]], alt });
   const flight = (x, alt) => altitudeOf(heli, mark(x, alt), hf);
@@ -191,7 +190,7 @@ test("摆放直升机按档位避障，降高越林时抬到 30 m，拆楼后回
 
 test("两档直升机目标共用低空观瞄，楼后和林后可藏，升高仍要看近端林线", async (t) => {
   const { Overlay } = await vite.ssrLoadModule("/src/overlay.ts");
-  const ground = (await fixtures(t))[4];
+  const ground = fixtures().units[4];
   const visible = (hf, mode) => {
     const { optics, opts } = Overlay.prototype.viewshedParams.call({}, ground, mode, false, false);
     assert.equal(optics, 400);
@@ -211,10 +210,10 @@ test("两档直升机目标共用低空观瞄，楼后和林后可藏，升高�
 });
 
 test("回放两端使用实录机高加机身半高，不重复避障，升降中也不保底", async (t) => {
-  await fixtures(t);
+  const catalog = fixtures();
   const { ReplayPlayer } = await vite.ssrLoadModule("/src/replay-view.ts");
-  const ground = { x: A[0], y: A[1], elev: 0, track: { team: 0, netId: 1, unitId: 5 } };
-  const air = (elev, unitId = 3) => ({ x: B[0], y: B[1], elev, track: { team: 1, netId: 2, unitId } });
+  const ground = { x: A[0], y: A[1], elev: 0, track: { ...trackDefinitions(catalog, 5), team: 0, netId: 1, unitId: 5 } };
+  const air = (elev, unitId = 3) => ({ x: B[0], y: B[1], elev, track: { ...trackDefinitions(catalog, unitId), team: 1, netId: 2, unitId } });
   function spotted(hf, e, team = 0, g = ground) {
     return computeTeamSpotted({ units: [g, e], supplies: [] }, team, hf, {}).spottedUnits.has(team ? 1 : 2);
   }
@@ -227,7 +226,7 @@ test("回放两端使用实录机高加机身半高，不重复避障，升降�
   const hf = field([[20, 50], [300, 20]]);
   assert.equal(spotted(hf, air(40)), false);
   assert.equal(spotted(hf, air(80, 4)), true);
-  assert.equal(spotted(field([]), air(8), 0, { ...ground, track: { ...ground.track, unitId: 1 } }), false);
+  assert.equal(spotted(field([]), air(8), 0, { ...ground, track: { ...ground.track, ...trackDefinitions(catalog, 1), unitId: 1 } }), false);
   const u = air(2.5);
   hf.data.height.fill(100);
   u.elev += 100;

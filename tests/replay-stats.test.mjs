@@ -1,19 +1,13 @@
 import assert from "node:assert/strict";
-import { after, test } from "node:test";
-import { createServer } from "vite";
+import { test } from "node:test";
 import { activityBins } from "../src/replay-activity.ts";
+import { computeLiveKD, computeSorties, parseReplayStream, sampleUnitAt, samplePlayerEcon, trackDefinitions } from "../src/replay.ts";
+import { createUnitCatalog } from "../src/units.ts";
 
-const vite = await createServer({
-  configFile: false, server: { middlewareMode: true, watch: null, ws: false, hmr: false },
-  optimizeDeps: { noDiscovery: true }, define: { __DATA_VERSIONS__: "{}" },
-});
-after(() => vite.close());
-const { computeLiveKD, computeSorties, parseReplayStream, sampleUnitAt, samplePlayerEcon } = await vite.ssrLoadModule("/src/replay.ts");
-const { loadUnits } = await vite.ssrLoadModule("/src/units.ts");
-
+const catalog = createUnitCatalog({ units: [{ id: 1, name: "测试", type: "Vehicle", cat: "Combat", cost: 5 }], specs: [] });
 const zero = { kills: 0, losses: 0, killPts: 0, lossPts: 0, spawned: 0, exited: 0, alive: 0, alivePts: 0 };
 const unit = (netId, team, cost, spawnMs, despawnMs, deathReason) => ({
-  netId, team, cost, spawnMs, despawnMs, deathReason, clientId: team + 1, unitId: 1,
+  ...trackDefinitions(catalog, 1), netId, team, cost, spawnMs, despawnMs, deathReason, clientId: team + 1, unitId: 1,
 });
 
 test("余额回拖到首条记录之前时留空", () => {
@@ -24,9 +18,6 @@ test("余额回拖到首条记录之前时留空", () => {
 });
 
 test("在场按出动实例计，含搭载步兵，离场、击落和回拖与出勤一致", async t => {
-  const units = [{ id: 1, name: "测试", type: "Vehicle", cat: "Combat", cost: 5 }];
-  t.mock.method(globalThis, "fetch", async () => Response.json({ units, specs: [], artillerySmoke: {} }));
-  await loadUnits();
   const kill = {
     t: 5000, killerTeam: 0, killerClientId: 1, killerNetId: 11,
     victimTeam: 1, victimClientId: 2, victimNetId: 21, victimCost: 220,
@@ -81,7 +72,7 @@ async function fixture(details) {
     has: key => key === "replay_model.json",
     readJSON: async () => model,
     readBytes: async () => Uint8Array.from([...spawn(11, 1), ...spawn(21, 2)]),
-  }, { durationMs: 20017 }, 1000);
+  }, { durationMs: 20017 }, catalog, 1000);
 }
 
 test("仅结算记录退还时，终场才移除，回拖一毫秒仍在场", async () => {
