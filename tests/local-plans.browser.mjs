@@ -52,11 +52,35 @@ try {
     const plans = new test.LocalPlans(test.site);
     const handle = await plans.restore();
     await handle.close();
-    const pending = await plans.takeLegacyOffer(handle.plan.documentId);
+    const pending = await plans.legacy();
     const dbs = await indexedDB.databases();
     return !pending && !dbs.some(d => d.name === "ba-sandbox:local-default");
   }), true);
   await clean.close();
+
+  // 两个标签页同时从同一份旧档首次启动，只应发布一个经过读回验证的副本。
+  const upgrade = await browser.newContext();
+  const x = await tab(upgrade), y = await tab(upgrade);
+  await x.evaluate(async () => {
+    const doc = new test.Y.Doc();
+    doc.getMap("marks").set("legacy", test.mark("legacy"));
+    const idb = new test.IndexeddbPersistence("ba-sandbox:local-default", doc);
+    await idb.whenSynced;
+    await idb.destroy();
+    doc.destroy();
+  });
+  const firsts = await Promise.all([x, y].map(p => p.evaluate(async () => {
+    const plans = new test.LocalPlans({ ...test.site, source: "site", channel: "release", gameVersion: "1.5.0.1",
+      unitsRevision: "d14ee8b57098dfbe", mapSetRevision: "c959b0631f8170c3", maps: [{ slug: "city", size: [100, 100] }] });
+    const handle = await plans.restore();
+    const snapshot = handle.snapshot();
+    await handle.close();
+    return { plan: snapshot, entries: await plans.all() };
+  })));
+  assert.deepEqual(firsts[0], firsts[1]);
+  assert.equal(firsts[0].entries.length, 1);
+  assert.equal(firsts[0].plan.marks[0].id, "legacy");
+  await upgrade.close();
 
   const old = await tab();
   const count = () => old.evaluate(() => new Promise(resolve => {
@@ -81,14 +105,7 @@ try {
     return out;
   })));
   assert.equal(opened[0].id, opened[1].id);
-  // 房间链接先创建本机空档。即使中途关页，再次回到本机时仍能且只能提示一次。
-  const offers = await Promise.all([a, b].map(p => p.evaluate(async id => {
-    const plans = new test.LocalPlans(test.site);
-    const handle = await plans.restore();
-    await handle.close();
-    return (await plans.takeLegacyOffer(id))?.marks.length ?? 0;
-  }, opened[0].id)));
-  assert.equal(offers[0] + offers[1], 1);
+  // 未验证的站点不自动套用旧数据，每次仍能从方案菜单取回原件。
   assert.ok(opened.every(o => o.size === 0 && o.total === 1));
   assert.equal(await count(), before);
   const original = opened[0].id;
@@ -117,11 +134,11 @@ try {
     const plans = new test.LocalPlans(test.site);
     const handle = await plans.restore();
     const result = { current: handle.snapshot(), count: (await plans.list()).length,
-      legacy: (await plans.legacy()).marks.length, pending: await plans.takeLegacyOffer(handle.plan.documentId) };
+      legacy: (await plans.legacy()).marks.length };
     await handle.close();
     return result;
   });
-  const expected = { current: copy, count: 2, legacy: 2, pending: null };
+  const expected = { current: copy, count: 2, legacy: 2 };
   await a.reload();
   await a.waitForFunction(() => window.test);
   assert.deepEqual(await inspect(a), expected);

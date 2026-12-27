@@ -167,35 +167,73 @@ try {
   assert.ok(original.length);
   console.log("主线已导出改装 57 号步兵、烟幕和机库废墟");
 
+  // 同一份旧存档的两个升级路径。直接启动时自动恢复，房间链接不改变本地编辑目标。
+  const direct = await browser.newContext({ viewport, deviceScaleFactor: 0.5 });
+  const seed = await direct.newPage();
+  await seed.goto(origin + "/units.json");
+  await seed.evaluate(rows => new Promise((resolve, reject) => {
+    const req = indexedDB.open("ba-sandbox:local-default");
+    req.onupgradeneeded = () => {
+      const updates = req.result.createObjectStore("updates", { autoIncrement: true });
+      req.result.createObjectStore("custom");
+      for (const row of rows) updates.add(new Uint8Array(row));
+    };
+    req.onsuccess = () => { req.result.close(); resolve(); };
+    req.onerror = () => reject(req.error);
+  }), original);
+  await seed.close();
   serving = current;
+  const first = await open(direct);
+  const recovered = (await download(first)).data;
+  assert.equal(await first.locator("#planMigration").count(), 0);
+  assert.equal(await first.locator("#planSelect option:checked").textContent(), "旧方案副本");
+  assert.deepEqual(recovered.marks, initial.data.marks);
+  assert.equal(recovered.source.envId, null);
+  assert.deepEqual(await updates(first), original);
+  await first.close();
+  const second = await open(direct);
+  assert.deepEqual((await download(second)).data, recovered);
+  assert.equal(await second.locator("#planSelect option").count(), 2);
+  assert.ok(await second.isHidden("#legacyNotice"));
+  await direct.close();
+  console.log("首次启动自动恢复改装、烟幕和核对过的废墟，刷新无重复副本");
+
   // 首次升级走已经失效的邀请，回到本机后仍应主动提示旧档。
-  const v2 = await open(ctx, ";room=" + "a".repeat(32));
+  let v2 = await open(ctx, ";room=" + "a".repeat(32));
   assert.equal(dialogs.length, 1);
   assert.match(dialogs.shift(), /未加入房间，当前方案已保留/);
   assert.equal(requests.length, 1);
   assert.match(requests.shift()[1], /^\/ws\/v2\/[a-f0-9]{32}$/);
-  await v2.waitForSelector("#planMigration");
-  assert.equal(await v2.isDisabled(".pm-save"), true);
+  await v2.waitForSelector("#legacyNotice .primary");
+  assert.equal(await v2.locator("#planMigration").count(), 0);
   assert.equal(new URL(v2.url()).hash, "#black-coast");
-  await v2.click(".pm-cancel");
+  await v2.click("#legacyNotice .icon");
   const empty = (await download(v2)).data;
   assert.equal(empty.version, 2);
   assert.deepEqual(empty.marks, []);
   assert.deepEqual(await updates(v2), original);
-  await v2.click("#planBtn");
-  await v2.selectOption("#planSelect", "legacy");
-  await v2.click("#openPlan");
-  await migrate(v2);
+  await place(v2, "supply", 620, 510);
+  const edited = (await download(v2)).data;
+  assert.equal(edited.marks.length, 1);
+  await v2.close();
+  v2 = await open(ctx);
+  await v2.waitForSelector("#legacyNotice .primary");
+  assert.deepEqual((await download(v2)).data, edited);
+  const activeKey = "ba-sandbox:plan:v2:" + edited.documentId;
+  const previous = await updates(v2, activeKey);
+  await v2.click("#legacyNotice .primary");
+  await switched(v2, edited.documentId);
+  assert.deepEqual(await updates(v2, activeKey), previous);
   const copy = (await download(v2)).data;
   assert.notEqual(copy.documentId, empty.documentId);
   assert.equal(copy.source.documentId, "local-default");
   assert.equal(copy.source.envId, null);
   assert.ok(copy.envId && copy.unitsRevision && copy.mapRevisions["black-coast"]);
-  assert.equal(copy.source.unitsRevision, copy.unitsRevision);
-  assert.deepEqual(copy.marks, [unit, smoke]);
-  assert.deepEqual(copy.unresolved.map(u => u.mark), [rubble]);
+  assert.equal(copy.source.unitsRevision, undefined);
+  assert.deepEqual(copy.marks, [unit, smoke, rubble]);
+  assert.equal(copy.unresolved, undefined);
   assert.deepEqual(await updates(v2), original);
-  console.log("取消后空档保留，再次预览后仅复制两条，建筑待确认，旧库内容逐字节不变");
+  console.log("关闭提示后继续编辑并重开，一键恢复不覆盖新版方案，旧库内容逐字节不变");
 
   // 已加载的旧标签仍可写自己的原件。回退后由另一次启动验证落盘，期间保留新版标签。
   const key = "ba-sandbox:plan:v2:" + copy.documentId;
@@ -220,9 +258,9 @@ try {
   await place(v2, "supply", 740, 520);
   const changed = await download(v2);
   assert.equal(changed.data.documentId, copy.documentId);
-  assert.equal(changed.data.marks.length, 3);
-  assert.equal(changed.data.marks[2].type, "supply");
-  assert.notEqual(changed.data.marks[2].id, late.marks[3].id);
+  assert.equal(changed.data.marks.length, 4);
+  assert.equal(changed.data.marks[3].type, "supply");
+  assert.notEqual(changed.data.marks[3].id, late.marks[3].id);
   assert.deepEqual(await updates(v2), legacyRows);
   await rollback.close();
   await v2.close();
@@ -260,20 +298,22 @@ try {
   await fresh.click("#planBtn");
   await chooseFile(fresh, "#importBtn", initial.file);
   await migrate(fresh, true);
-  const imported = (await download(fresh)).data;
-  assert.deepEqual(imported.marks, copy.marks);
-  assert.deepEqual(imported.unresolved, copy.unresolved);
-  assert.equal(imported.source.unitsRevision, copy.source.unitsRevision);
+  const retained = await download(fresh);
+  const imported = retained.data;
+  // 外部文件没有可靠来源，继续手动迁移并核对建筑。
+  assert.deepEqual(imported.marks, [unit, smoke]);
+  assert.deepEqual(imported.unresolved.map(u => u.mark), [rubble]);
+  assert.equal(imported.source.unitsRevision, copy.unitsRevision);
+  assert.match(await fresh.textContent("#planPending"), /黑海岸.*建筑/);
   await fresh.click("#planBtn");
-  await chooseFile(fresh, "#importBtn", changed.file);
+  await chooseFile(fresh, "#importBtn", retained.file);
   await switched(fresh, imported.documentId);
   assert.equal(dialogs.length, 2);
   assert.match(dialogs[1], /待确认条目/);
   const readBack = (await download(fresh)).data;
-  assert.notEqual(readBack.documentId, changed.data.documentId);
   assert.notEqual(readBack.documentId, imported.documentId);
   for (const field of ["envId", "mapRevisions", "unitsRevision", "marks", "unresolved", "source"]) {
-    assert.deepEqual(readBack[field], changed.data[field], field);
+    assert.deepEqual(readBack[field], retained.data[field], field);
   }
   await fresh.close();
   assert.deepEqual((await download(await open(clean))).data, readBack);

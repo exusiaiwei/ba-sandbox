@@ -1,12 +1,12 @@
 // 本机方案的目录和每份 Y.Doc 分开存储。只有写入、读回、校验全部成功才发布目录项。
 import * as Y from "yjs";
 import { IndexeddbPersistence } from "y-indexeddb";
+import { recoverLocalDraft, supportsLocalRecovery } from "./legacy-plan.ts";
 import type { Environment } from "./environment.ts";
 import type { Mark } from "./scene-contract.ts";
 import { assertPlanCompatible, makePlan, parsePlan, serializePlan, validatePlan, type PlanDocument } from "./plan-document.ts";
 
 const INDEX = "ba-sandbox:plans:v2";
-const LEGACY_OFFER = "legacy-offer";
 const LEGACY = "ba-sandbox:local-default";
 const planKey = (id: string) => `ba-sandbox:plan:v2:${id}`;
 
@@ -15,6 +15,7 @@ export interface PlanEntry {
   envId: string;
   title: string;
   createdAt: number;
+  fromLegacy?: boolean;
 }
 
 export interface LocalPlan {
@@ -148,24 +149,30 @@ export class LocalPlans {
     });
   }
 
-  async restore(): Promise<LocalPlan> {
+  // 仅本次启动的反馈。目录中已经有方案时，始终优先打开用户上次选择的那一份。
+  restoredId?: string;
+  recoveryFailed = false;
+
+  async restore(autoRecover = true): Promise<LocalPlan> {
     const id = await directory("readonly", (_, current) => current.get(this.site.envId));
     if (id) return this.load(id);
+    if (autoRecover && supportsLocalRecovery(this.site) && !(await this.all()).length) {
+      try {
+        const original = await this.legacy();
+        if (original) {
+          const copy = await recoverLocalDraft(original, this.site, AbortSignal.timeout(10000));
+          if (copy.marks.length) {
+            const handle = await this.create(copy, "旧方案副本", true);
+            if (handle.plan.documentId === copy.documentId) this.restoredId = copy.documentId;
+            return handle;
+          }
+        }
+      } catch {
+        // 不可读或校验失败时不改动旧档。启动后仍可重试、导出或手动核对。
+        this.recoveryFailed = true;
+      }
+    }
     return this.create(makePlan(this.site, []), "本机方案", true);
-  }
-
-  /** 首次从房间链接进入时先保留机会。真正回到本机后，只让一个标签页提示。 */
-  async takeLegacyOffer(documentId: string): Promise<PlanDocument | null> {
-    const pending = await directory("readwrite", (_, current) => {
-      const get = current.get(LEGACY_OFFER);
-      get.onsuccess = () => {
-        if (get.result === documentId) current.delete(LEGACY_OFFER);
-      };
-      return get;
-    });
-    if (pending !== documentId) return null;
-    // 旧标签页在进房期间可能还有编辑，此时再读取原件。
-    return this.legacy();
   }
 
   async read(id: string): Promise<PlanDocument> {
@@ -210,8 +217,9 @@ export class LocalPlans {
   private async create(plan: PlanDocument, title: string, first: boolean, signal?: AbortSignal): Promise<LocalPlan> {
     const { documentId } = plan;
     const envId = this.site.envId;
-    const entry = { documentId, envId, title, createdAt: Date.now() };
+    const entry: PlanEntry = { documentId, envId, title, createdAt: Date.now() };
     Object.assign(plan, entry);
+    if (plan.source?.documentId === "local-default") entry.fromLegacy = true;
     const { marks, ...header } = plan;
     const expected = serializePlan({ ...header, marks });
     await stage(plan);
@@ -228,10 +236,6 @@ export class LocalPlans {
         get.onsuccess = () => {
           if (signal?.aborted) return current.transaction.abort();
           if (first && get.result) return;
-          if (first) {
-            const count = plans.count();
-            count.onsuccess = () => { if (!count.result) current.put(documentId, LEGACY_OFFER); };
-          }
           plans.add(entry);
           current.put(documentId, envId);
         };

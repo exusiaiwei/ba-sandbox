@@ -1,4 +1,5 @@
 import type { Environment } from "./environment";
+import { recoverLocalDraft, supportsLocalRecovery } from "./legacy-plan";
 import type { Store } from "./store";
 import { assertPlanCompatible, makePlan, parsePlan, serializePlan, type PlanDocument } from "./plan-document";
 
@@ -17,6 +18,13 @@ export function setupPlans(store: Store, site: Environment, replaying: () => boo
   const select = el<HTMLSelectElement>("planSelect");
   const open = el<HTMLButtonElement>("openPlan");
   const hint = el("planHint");
+  const pending = el<HTMLDetailsElement>("planPending");
+  const notice = el("legacyNotice");
+  const action = notice.querySelector<HTMLButtonElement>(".primary")!;
+  const quick = supportsLocalRecovery(site);
+  let ready = false;
+  let dismissed = false;
+  let timer: number | undefined;
   let operation: AbortController | undefined;
   let revision = 0;
   let active: string | undefined;
@@ -29,6 +37,37 @@ export function setupPlans(store: Store, site: Environment, replaying: () => boo
     store.interruptedNotes.pop();
     refresh();
   };
+  function dismiss() {
+    dismissed = true;
+    notice.hidden = true;
+    clearTimeout(timer);
+  }
+  notice.querySelector<HTMLButtonElement>(".icon")!.onclick = dismiss;
+  function message(text: string, label = "", onClick: (() => void) | null = null) {
+    clearTimeout(timer);
+    notice.querySelector("span")!.textContent = text;
+    action.hidden = !onClick;
+    action.textContent = label;
+    action.onclick = onClick;
+    notice.hidden = false;
+  }
+  function showPending() {
+    dismiss();
+    if (el("planPanel").hidden) el("planBtn").click();
+    if (active) select.value = active;
+    selection();
+    pending.open = true;
+  }
+  function recovered(plan: PlanDocument) {
+    const n = plan.unresolved?.length;
+    const text = "已恢复 " + plan.marks.length + " 条标注";
+    if (n) message(text + "，另有 " + n + " 条待核对", "查看", showPending);
+    else {
+      message(text + "，旧方案已保留");
+      timer = window.setTimeout(dismiss, 6500);
+    }
+  }
+
   function refresh() {
     const id = ++revision;
     recover.hidden = !store.interruptedNotes.length;
@@ -43,32 +82,62 @@ export function setupPlans(store: Store, site: Environment, replaying: () => boo
     exportBtn.querySelector("span")!.textContent = notes ? "导出复盘批注 JSON" : "导出方案 JSON";
     exportBtn.querySelector("small")!.textContent = notes ? "仅批注，可导入本机方案" : "含所有地图标注";
     el<HTMLButtonElement>("importBtn").disabled = blocked || store.readOnly;
-    if (store.room || blocked || !plan) return;
-    void Promise.all([store.plans.all(), store.plans.legacy().catch(() => null)]).then(([entries, legacy]) => {
+    if (store.room || blocked || !plan || !ready) {
+      notice.hidden = true;
+      return;
+    }
+    void Promise.all([store.plans.all(), store.plans.legacy().catch(() => undefined)]).then(([entries, legacy]) => {
       if (id !== revision) return;
       // 目录查询可能晚于用户的选择返回。仅在切换方案或选项消失时重置。
       const chosen = active === plan.documentId ? select.value : "";
-      select.replaceChildren();
-      for (const item of entries) {
+      // 按创建顺序给同名方案编号。新增副本时，原方案的显示名保持不变。
+      const counts = new Map<string, number>();
+      const options = entries.reverse().map(item => {
         const name = item.title + (item.envId === site.envId ? "" : " · 其他版本");
-        select.add(new Option(name + " · " + item.documentId.slice(0, 5), item.documentId));
-      }
-      if (legacy) select.add(new Option("旧版本机方案 · 来源未知", "legacy"));
+        const n = (counts.get(name) ?? 0) + 1;
+        counts.set(name, n);
+        return new Option(n === 1 ? name : name + "（" + n + "）", item.documentId);
+      });
+      select.replaceChildren(...options.reverse());
+      if (legacy) select.add(new Option("旧方案原件 · " + legacy.marks.length + " 条标注", "legacy"));
       active = plan.documentId;
       select.value = chosen || active;
       if (!select.value) select.value = active;
       selection();
+      if (dismissed) return;
+      if (plan.documentId === store.plans.restoredId) recovered(plan);
+      else if (legacy === undefined) message("暂时无法读取旧方案，原件已保留", "重试", refresh);
+      else if (legacy && plan.source?.documentId !== "local-default" && !entries.some(e => e.fromLegacy)) {
+        const text = store.plans.recoveryFailed ? "未能恢复旧方案，原件已保留"
+          : "旧方案里有 " + legacy.marks.length + " 条标注";
+        message(text, quick ? "恢复为新方案" : "核对旧方案", () => restoreOriginal(quick));
+      } else notice.hidden = true;
     }).catch(error => { if (id === revision) hint.textContent = error.message; });
   }
 
   function selection() {
     const current = select.value === active;
     open.disabled = !select.value || current;
-    open.textContent = select.value === "legacy" ? "预览迁移" : "打开";
-    const count = store.localPlan?.unresolved?.length;
+    const legacy = select.value === "legacy";
+    open.textContent = legacy ? (quick ? "恢复副本" : "手动核对") : "打开";
+    el("manualPlan").hidden = !legacy || !quick;
+    const items = store.localPlan?.unresolved ?? [];
+    const count = items.length;
+    pending.hidden = !current || !count;
+    if (pending.hidden) pending.open = false;
+    else {
+      pending.querySelector("summary")!.textContent = count + " 条待核对";
+      pending.querySelector("ol")!.replaceChildren(...items.map(({ mark, reason }) => {
+        const row = document.createElement("li");
+        const map = site.maps.find(m => m.slug === mark.map)?.nameZh ?? mark.map;
+        const name = mark.label || (mark.unitId !== undefined ? site.catalog.unitDef(mark.unitId)?.name : undefined);
+        row.textContent = [map, name, mark.pts[0].map(v => Math.round(v)).join(", "), reason].filter(Boolean).join(" · ");
+        return row;
+      }));
+    }
     hint.textContent = current
-      ? count ? count + " 条未确认标记保留在导出文件中" : "自动保存在本机 · " + site.gameVersion
-      : select.value === "legacy" ? "旧档会保留，确认后另存为新方案" : "不同版本的方案会先预览差异";
+      ? count ? "待核对的标注保存在方案内，暂未显示在地图上" : "自动保存在本机 · " + site.gameVersion
+      : legacy ? "另存并打开副本，原件和当前方案都会保留" : "不同版本的方案会先预览差异";
     el("downloadPlan").hidden = current;
   }
 
@@ -115,8 +184,37 @@ export function setupPlans(store: Store, site: Environment, replaying: () => boo
     await store.changeLocal(() => store.plans.createCopy(copy, (plan.title || "导入方案") + " · 迁移副本", signal));
   }
 
+  function restoreOriginal(automatic: boolean) {
+    if (store.room || replaying()) return;
+    close();
+    run(async signal => {
+      const original = await store.plans.legacy();
+      signal.throwIfAborted();
+      if (!original) return refresh();
+      if (!automatic) return use(original, signal, false);
+      message("正在核对旧方案…");
+      try {
+        const copy = await recoverLocalDraft(original, site, signal);
+        if (!copy.marks.length) {
+          message("旧标注需要手动核对，原件已保留", "查看", () => restoreOriginal(false));
+          return;
+        }
+        await store.changeLocal(async () => {
+          const handle = await store.plans.createCopy(copy, "旧方案副本", signal);
+          store.plans.restoredId = handle.plan.documentId;
+          return handle;
+        });
+        dismissed = false;
+      } catch {
+        if (!signal.aborted) message("恢复失败，旧方案和当前方案都已保留", "重试", () => restoreOriginal(true));
+      }
+    });
+  }
+
   select.onchange = selection;
+  el("manualPlan").onclick = () => restoreOriginal(false);
   open.onclick = () => {
+    if (select.value === "legacy") return restoreOriginal(quick);
     close();
     run(async signal => use(await selected(), signal, false));
   };
@@ -157,15 +255,6 @@ export function setupPlans(store: Store, site: Environment, replaying: () => boo
   return {
     refresh,
     cancel() { operation?.abort(); },
-    offerLegacy() {
-      const local = store.localPlan;
-      if (!local || store.room || replaying() || operation) return;
-      run(async signal => {
-        const plan = await store.plans.takeLegacyOffer(local.documentId);
-        if (plan && !signal.aborted && !store.room && !replaying() && store.localPlan === local) {
-          await use(plan, signal, false);
-        }
-      });
-    },
+    ready() { ready = true; refresh(); },
   };
 }

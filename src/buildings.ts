@@ -99,6 +99,22 @@ export function readBuildings(info: MapInfo, buffer: ArrayBuffer): BuildingData 
   return data;
 }
 
+/** 旧版把废墟和驻楼步兵放在最高体块的中心。核对位置不必加载整张地图的高程和导航。 */
+export function buildingTop(data: BuildingData, idx: number, nearest?: number[]) {
+  const { src, types } = data;
+  const i = idx * 8, t = types[src[i + 7]];
+  const yaw = src[i + 3], c = Math.cos(yaw), s = Math.sin(yaw);
+  const sx = src[i + 4], sy = src[i + 5], sz = src[i + 6];
+  let highest = nearest ?? t.boxes[0];
+  for (const box of t.boxes) {
+    if (box[1] + box[4] > highest[1] + highest[4]) highest = box;
+  }
+  const [cx, cy, cz, , hy] = highest;
+  const top = src[i + 2] + sy * (cy + hy);
+  const x = src[i] + c * sx * cx + s * sz * cz, y = src[i + 1] - s * sx * cx + c * sz * cz;
+  return { x, y, top, type: t };
+}
+
 export class BuildingIndex {
   readonly data: BuildingData;
   private readonly hf: HeightField;
@@ -285,17 +301,7 @@ export class BuildingIndex {
   /** 多体块建筑取最高楼顶，等高时沿用命中体块。 */
   private describe(idx: number, dist: number, nearest?: number[]): BuildingHit | null {
     if (!this.hasBuilding(idx)) return null;
-    const { src, types } = this.data;
-    const i = idx * 8, t = types[src[i + 7]];
-    const yaw = src[i + 3], c = Math.cos(yaw), s = Math.sin(yaw);
-    const sx = src[i + 4], sy = src[i + 5], sz = src[i + 6];
-    let highest = nearest ?? t.boxes[0];
-    for (const box of t.boxes) {
-      if (box[1] + box[4] > highest[1] + highest[4]) highest = box;
-    }
-    const [cx, cy, cz, , hy] = highest;
-    const top = src[i + 2] + sy * (cy + hy);
-    const x = src[i] + c * sx * cx + s * sz * cz, y = src[i + 1] - s * sx * cx + c * sz * cz;
+    const { x, y, top, type: t } = buildingTop(this.data, idx, nearest);
     const m = this.metricsOf(idx, x, y);
     return {
       idx, x, y, top, dist, name: t.name,
