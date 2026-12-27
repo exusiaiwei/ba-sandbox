@@ -1,12 +1,12 @@
 .kill-skull {
   position: absolute;
-  left: -32px;
-  top: -34px;
-  width: 64px;
-  height: 68px;
+  left: -24px;
+  top: -25px;
+  width: 48px;
+  height: 50px;
   z-index: 4;
-  filter: drop-shadow(0 2px 1.5px #1e1914a8)
-    drop-shadow(0 0 2.4px color-mix(in srgb, currentColor 42%, transparent));
+  filter: drop-shadow(0 1px 1.4px rgb(4 6 5 / .72))
+    drop-shadow(0 0 1px color-mix(in srgb, currentColor 20%, transparent));
   pointer-events: none;
   user-select: none;
 }

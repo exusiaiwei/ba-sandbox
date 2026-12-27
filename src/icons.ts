@@ -1,5 +1,6 @@
 // public/game 下的珐琅母版与经典标牌都可选。无挂载时使用内置北约军标。
 import { getAppearance } from "./appearance.ts";
+import { mapTabletopColor } from "./board/enamel.ts";
 import { EnamelIcons, readEnamelIndex, type IconPalette } from "./board/enamel-icons.ts";
 import { renderAsset } from "./render-assets";
 import { outlineMask, softenMask } from "./label-mask";
@@ -27,6 +28,11 @@ let labels: Set<string> | null = null;
 export let iconMode: IconMode = "nato";
 let labelRoot: string | undefined;
 let loadSequence = 0;
+
+/** 依附于剪影的图形沿用同一玩家色板，经典剪影和军标保留游戏色。 */
+export function iconTint(hex: string): string {
+  return iconMode === "enamel" && iconPalette === "tabletop" ? mapTabletopColor(hex) : hex;
+}
 
 /** 标牌名统一规则，和 scripts/extract_labels.py 的 label_key 一致 */
 export function labelKey(name: string | undefined): string {

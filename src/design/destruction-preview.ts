@@ -1,4 +1,5 @@
 import type { View } from "../view.ts";
+import { iconTint } from "../icons.ts";
 import { LABEL_COLORS } from "../replay-colors.ts";
 import { SkullLayer } from "../effects/skull.ts";
 import { FireLayer } from "../effects/fire.ts";
@@ -86,11 +87,11 @@ export function setupDestructionPreview(host: PreviewHost, root: HTMLElement) {
         { x: x - 20, y: z, t: 0, color: LABEL_COLORS.player },
         { x, y: z, t: 0, color: LABEL_COLORS.allies[0] },
         { x: x + 20, y: z, t: 0, color: LABEL_COLORS.enemies[0] },
-      ], age, k => k.color);
+      ], age, k => iconTint(k.color));
       return;
     }
     if (kind.value === "burst") {
-      skulls.draw(view, [{ x, y: z, t: 0 }], age, () => LABEL_COLORS.enemies[0]);
+      skulls.draw(view, [{ x, y: z, t: 0 }], age, () => iconTint(LABEL_COLORS.enemies[0]));
       layer.draw([{ kind: "destruction", seed: 208, x, z, ground, atMs: 0 }], age, view.mode);
       return;
     }
