@@ -8,7 +8,7 @@ import { activityBins } from "./replay-activity";
 import { downloadReplay, observeReplayProgress } from "./replay-sync";
 import { ReplayController } from "./replay-controller";
 import { ReplayColors, teamColor, type Team } from "./replay-colors";
-import { unitIcon } from "./icons";
+import { iconTint, unitIcon } from "./icons";
 import type { MapInfo } from "./maps";
 import type { Environment } from "./environment";
 import { bindReplayScene, rebindReplayUnits, replayMap, type ReplayBinding } from "./replay-binding";
@@ -1105,7 +1105,7 @@ export class ReplayPlayer {
   private placeLabels() {
     if (!this.replay || !this.frame || !this.view.hf) return;
     this.skulls.draw(this.view, this.frame.recentKills, this.frame.tMs,
-      k => this.colors.player(k.victimClientId, k.victimTeam));
+      k => iconTint(this.colors.player(k.victimClientId, k.victimTeam)));
     const r = this.replay;
     const hf = this.view.hf;
     const w = this.view.canvas.clientWidth;

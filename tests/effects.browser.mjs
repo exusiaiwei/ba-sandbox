@@ -31,6 +31,9 @@ try {
   await page.waitForFunction(() => window.sb?.view.scene.getObjectByName("destruction:burst"));
   assert.equal(await page.textContent("[data-fx-time]"), "0.24 s");
   await page.waitForSelector("#stage > .kill-skull:visible");
+  const marker = page.locator("#stage > .kill-skull:visible");
+  const early = await marker.boundingBox();
+  assert.ok(early.width < 26);
   const baseline = await page.evaluate(() => [sb.view.getCam(), sb.editor.planning.observe().marks]);
   const toggle = async variant => {
     await page.click("[data-part=effects]");
@@ -50,6 +53,9 @@ try {
     slider.dispatchEvent(new Event("input"));
   });
   assert.equal(await page.textContent("[data-fx-time]"), "1.50 s");
+  await page.waitForFunction(y => document.querySelector("#stage > .kill-skull").getBoundingClientRect().y < y, early.y);
+  const later = await marker.boundingBox();
+  assert.ok(Math.abs(later.width - early.width) < .1); // 上浮过程不旋转或放大
   assert.deepEqual(await page.evaluate(() => [sb.view.getCam(), sb.editor.planning.observe().marks]), baseline);
   console.log("击毁试放、同帧换肤、半速、暂停、拖动通过，镜头与规划一致");
 
@@ -95,8 +101,20 @@ try {
   });
   await skull.waitFor();
   assert.deepEqual(await counts(), [0, 0, 0]); // 视野外只有公开的击毁标记
+  const enamel = await page.inputValue("#iconSel") === "enamel";
   const enemy = await tint();
-  assert.equal(enemy.player, "rgb(229, 44, 35)");
+  assert.equal(enemy.player, enamel ? "rgb(223, 79, 66)" : "rgb(229, 44, 35)");
+  if (enamel) {
+    const palette = page.locator("#iconPalette");
+    const choose = value => palette.evaluate((select, key) => {
+      select.value = key;
+      select.dispatchEvent(new Event("change"));
+    }, value);
+    await choose("original");
+    assert.equal((await tint()).player, "rgb(229, 44, 35)");
+    await choose("tabletop");
+    assert.deepEqual(await tint(), enemy);
+  }
   // 切换迷雾视角不改玩家配色，切换「我方」才重染同一枚标记。
   await page.evaluate(() => document.querySelector('#rpPovBar [data-pov="1"]').click());
   assert.deepEqual(await counts(), start);
@@ -104,7 +122,7 @@ try {
   assert.deepEqual(await tint(), enemy);
   await page.evaluate(() => document.querySelector('#rpColors [data-own="1"]').click());
   const own = await tint();
-  assert.equal(own.player, "rgb(0, 35, 218)");
+  assert.equal(own.player, enamel ? "rgb(78, 136, 224)" : "rgb(0, 35, 218)");
   assert.notEqual(own.head, enemy.head);
   assert.notEqual(own.halo, enemy.halo);
   await page.evaluate(() => sb.replay.seek(153000, true));
