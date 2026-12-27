@@ -1,5 +1,6 @@
 import { setupPlans } from "./plan-ui";
 import "./style.css";
+import { setupRoomMonitor } from "./room-monitor";
 import { HeightField } from "./heightfield";
 import { loadMap, type MapEntry } from "./maps";
 import { SceneSession } from "./scene-session";
@@ -160,7 +161,6 @@ function bindScene(env: Environment) {
 const replay = new ReplayPlayer(view, overlay, scenery, store, {
   siteEnvironment: () => site,
   currentSlug: () => slug,
-  author: () => room?.name || "我",
   onLocalCamera: () => room.stopFollow(),
   async prepareMap(target, env, signal) {
     await loadingMap;
@@ -198,7 +198,7 @@ const replay = new ReplayPlayer(view, overlay, scenery, store, {
 // 多人房间：在线成员、光标和正在画的线
 const { applyLayers, showStatus, restoreExaggeration } = setupDisplay(view, overlay, scenery, backdrop, minis, replay);
 const room = new Room(store, () => editor.privateReplay ? scenes.planningMap ?? slug : slug, prefs.peer ?? {}, (peer) => savePrefs({ peer }));
-const chat = new RoomChat(store, () => replay.sharedSecond);
+const chat = new RoomChat(store, () => store.switchingReplay ? null : replay.sharedSecond);
 const grid = new GridUI(view, chat, () => !!store.room && !editor.privateReplay, () => {
   room.stopFollow();
   replay.stopFollow();
@@ -221,7 +221,33 @@ room.onStopFollow = () => {
 };
 
 setupPopovers(view, () => grid.open());
-setupReplayFiles(store, editor, replay);
+setupReplayFiles(store, replay);
+setupRoomMonitor(store, room, replay, view, () => readySlug);
+let planningReady = false;
+let tableRequest = 0;
+async function syncTable() {
+  const request = ++tableRequest;
+  const table = store.table;
+  if (!planningReady || !table?.ready) return;
+  const activity = table.activity!;
+  if (!activity.map) {
+    if (!store.readOnly && !store.watchingLecture && readySlug) {
+      try { await table.change({ action: "map", map: readySlug }); }
+      catch (error) {
+        if (table === store.table && !table.activity?.map) replay.roomError((error as Error).message);
+      }
+    }
+    return;
+  }
+  if (!activity.replay) await replay.followRoom();
+  if (request !== tableRequest || table !== store.table) return;
+  if (!replay.active && (readySlug !== activity.map || (loadingSlug && loadingSlug !== activity.map))) {
+    await openMap(activity.map);
+    if (request !== tableRequest || table !== store.table || readySlug !== activity.map) return;
+  }
+  if (activity.replay) await replay.followRoom();
+}
+store.onActivity(() => void syncTable());
 const { setTool, cancelAction, updateEditingControls, updateUndoButtons } = setupEditorControls({
   store, editor, tools, unitUI, overlay, route, view, replay, chat, room, grid, setMode,
 });
@@ -234,10 +260,10 @@ view.onUserMove(() => {
 /** 跳到某人的地图和镜头（跟随 / 召集时"过去看看"） */
 async function goToPeer(id: number) {
   const request = ++peerRequest;
-  const provider = store.provider;
+  const provider = store.roomProvider;
   const following = room.following === id;
   if (!readySlug) await loadingMap;
-  const stillHere = () => request === peerRequest && provider === store.provider && !!provider?.wsconnected
+  const stillHere = () => request === peerRequest && provider === store.roomProvider && !!provider?.wsconnected
     && store.status === "connected" && !editor.privateReplay && (!following || room.following === id);
   let v = room.peer(id)?.view;
   if (!v || !v.map || !stillHere()) return;
@@ -246,6 +272,7 @@ async function goToPeer(id: number) {
   if (v.map !== slug) {
     if (replay.active) return;
     const target = v.map;
+    if (store.room && store.table?.activity?.map !== target) return;
     await openMap(target, () => stillHere() && !replay.active && room.peer(id)?.view?.map === target);
     v = room.peer(id)?.view;
     if (!v || v.map !== slug || !stillHere()) return;
@@ -287,7 +314,7 @@ function redrawMarks() {
 editor.onChange(redrawMarks);
 
 function switchReplay(active: boolean, back?: ReturnType<typeof bookmark>) {
-  closePopovers();
+  closePopovers("memberPanel");
   grid.reset();
   view.stopFlight();
   $("replayBtn").classList.toggle("on", active);
@@ -406,6 +433,12 @@ function readHash(): { map?: string; view?: ViewMode; room?: string | null } {
 $<HTMLSelectElement>("mapSel").onchange = (e) => {
   if (replay.locked) return;
   const target = (e.target as HTMLSelectElement).value;
+  if (store.room) {
+    (e.target as HTMLSelectElement).value = slug;
+    if (!replay.active) void store.table?.change({ action: "map", map: target })
+      .catch(error => replay.roomError(error.message));
+    return;
+  }
   replay.cancelLoad();
   if (replay.active && !replay.exit()) return;
   if (!store.watchingLecture) openMap(target);
@@ -456,7 +489,9 @@ async function start() {
     sel.appendChild(o);
   }
   if (h.room) await room.join(h.room);
-  await openMap(h.map ?? prefs.map ?? "black-coast");
+  await openMap(store.table?.activity?.map ?? h.map ?? prefs.map ?? "black-coast");
+  planningReady = true;
+  void syncTable();
   applyLayers();
   restoreExaggeration();
   const mode = h.view ?? prefs.view ?? "2d";
@@ -467,7 +502,7 @@ async function start() {
 addEventListener("hashchange", () => {
   const h = readHash();
   if (h.room && h.room !== store.room?.key) room.join(h.room);
-  if (h.map && h.map !== slug && !replay.locked) {
+  if (!store.room && !h.room && h.map && h.map !== slug && !replay.locked) {
     replay.cancelLoad();
     if (replay.active && !replay.exit()) { writeHash(); return; }
     if (!store.watchingLecture) openMap(h.map);

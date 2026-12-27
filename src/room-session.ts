@@ -7,20 +7,7 @@ import * as Y from "yjs";
 import { negotiateRoom, RoomProtocolError, type RoomBinding, type ReplayScope } from "./room-protocol.ts";
 import type { RoomInfo, SyncStatus } from "./store.ts";
 
-export type ReplayInvitation = ReplayScope & { fileName: string; unitsRevision?: string };
-
-export function readInvitation(value: unknown): ReplayInvitation | undefined {
-  const invite = value as ReplayInvitation;
-  if (!invite || typeof invite !== "object" || typeof invite.fileName !== "string") return;
-  for (const key of ["envId", "mapSlug", "replayId", "fileId", "mapRevision"] as const) {
-    if (typeof invite[key] !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(invite[key])) return;
-  }
-  if (!/^[a-f0-9]{32}$/.test(invite.fileId)) return;
-  const { replayId, envId, fileId, mapSlug, mapRevision, fileName } = invite;
-  const unitsRevision = invite.unitsRevision;
-  if (unitsRevision !== undefined && (typeof unitsRevision !== "string" || !/^[a-f0-9]{16}$/.test(unitsRevision))) return;
-  return { replayId, envId, fileId, mapSlug, mapRevision, unitsRevision, fileName: fileName.slice(0, 256) };
-}
+import { RoomTable } from "./room-table.ts";
 
 // 后缀只在已协商的写缓存名之下生效。多标签页同时收到拒绝时，只轮换各自正在使用的那一版。
 async function planCache(key: string, retire?: string): Promise<string> {
@@ -47,7 +34,7 @@ async function planCache(key: string, retire?: string): Promise<string> {
 export class RoomSession {
   readonly doc = new Y.Doc();
   readonly provider: WebsocketProvider;
-  readonly invitations = this.doc.getMap<ReplayInvitation>("invitations");
+  readonly table?: RoomTable;
   status: SyncStatus = "connecting";
   lecturer: number | null = null;
   lectureReady = false;
@@ -72,16 +59,20 @@ export class RoomSession {
       this.lectureReady = true;
       this.onState?.();
     };
-    // 进后台的规划连接仍能收到旧的聊天订阅帧，不能把它们送进复盘。
+    if (binding.scope === "plan") this.table = new RoomTable(p);
     p.messageHandlers[5] = () => {};
+    // 等待 Yjs 握手再取桌面，避免重连时先收到换片通知却无法打开对应文档。
+    p.on("sync", ready => { if (ready && !this.closed) this.table?.connected(); });
     p.on("status", ({ status }) => {
       if (this.closed || this.status === "obsolete") {
         if (status === "connecting") p.disconnect();
         return;
       }
       this.status = status;
-      if (status === "connected") p.ws?.send(new Uint8Array([4, 0]));
-      else {
+      if (status === "connected") {
+        p.ws?.send(new Uint8Array([4, 0]));
+      } else {
+        this.table?.disconnect();
         this.lecturer = null;
         this.lectureReady = false;
       }
@@ -172,6 +163,7 @@ export class RoomSession {
     if (this.closed) return;
     this.closed = true;
     this.onState = undefined;
+    this.table?.disconnect();
     this.provider.destroy();
     void this.persistence?.destroy();
     this.doc.destroy();

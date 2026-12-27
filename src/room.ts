@@ -72,7 +72,7 @@ export class Room {
   constructor(private store: Store, private slug: () => string, prefs: { name?: string; color?: string }, private save: (p: { name: string; color: string }) => void) {
     this.name = prefs.name || `队员${Math.floor(Math.random() * 90 + 10)}`;
     this.color = prefs.color || PEER_COLORS[Math.floor(Math.random() * PEER_COLORS.length)];
-    store.onDocChange(() => this.attach());
+    store.onRoomChange(() => this.attach());
     store.onStatus(() => this.renderStatus());
     store.onLecture(() => {
       this.hideToast();
@@ -89,7 +89,7 @@ export class Room {
   }
 
   get awareness() {
-    return this.store.provider?.awareness ?? null;
+    return this.store.roomProvider?.awareness ?? null;
   }
 
   /** 私看时保持文档在线，停止收发前台的镜头、光标、草稿和召集。 */
@@ -141,7 +141,7 @@ export class Room {
     aw.setLocalState({ user: { name: this.name, color: this.color } });
     if (!this.privateReplay) aw.setLocalStateField("map", this.slug());
     this.summonSeen.clear();
-    const provider = this.store.provider!;
+    const provider = this.store.roomProvider!;
     const sync = () => this.renderLecture();
     const update = () => {
       this.emitPeers();
@@ -160,6 +160,7 @@ export class Room {
   /** 地图切换后告诉别人自己在哪张图 */
   mapChanged() {
     if (this.privateReplay) return;
+    this.awareness?.setLocalStateField("scene", this.store.shared?.replayId ?? null);
     this.awareness?.setLocalStateField("map", this.slug());
     this.awareness?.setLocalStateField("cursor", null);
     this.emitPeers();
@@ -279,6 +280,10 @@ export class Room {
     const out: Peer[] = [];
     aw.getStates().forEach((st, id) => {
       if (id === aw.clientID || !st.user) return;
+      if ((st.scene ?? null) !== (this.store.shared?.replayId ?? null)) {
+        out.push({ id, name: st.user.name, color: st.user.color, map: null, cursor: null, draft: null, view: null, summon: null });
+        return;
+      }
       out.push({ id, name: st.user.name, color: st.user.color, map: st.map ?? null, cursor: st.cursor ?? null, draft: st.draft ?? null, view: st.view ?? null, summon: st.summon ?? null });
     });
     return out;
@@ -488,7 +493,7 @@ export class Room {
   }
 
   private renderLecture() {
-    const { isLecturer, watchingLecture, lectureReady, provider } = this.store;
+    const { isLecturer, watchingLecture, lectureReady, roomProvider: provider } = this.store;
     const btn = $<HTMLButtonElement>("lectureToggle");
     btn.hidden = watchingLecture;
     btn.disabled = this.store.readOnly || (this.privateReplay && !isLecturer) || !lectureReady || !provider?.synced;

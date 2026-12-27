@@ -11,7 +11,7 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { WebSocketServer } from "ws";
-import { RoomDirectory } from "./room-directory.mjs";
+import { RoomDirectory, storageId } from "./room-directory.mjs";
 import * as Y from "yjs";
 import * as syncProtocol from "y-protocols/sync";
 import * as awarenessProtocol from "y-protocols/awareness";
@@ -35,11 +35,11 @@ const DEFAULT_ROOM_TITLES = (process.env.DEFAULT_ROOMS ?? "战术复盘室 1,战
   .filter(Boolean);
 
 // y-websocket 扩展帧 4。客户端请求 0 查询、1 开始、2 结束。服务端返回 0 或讲解师 clientID + 1。
-const MSG_SYNC = 0, MSG_AWARENESS = 1, MSG_LECTURE = 4, MSG_CHAT = 5;
+const MSG_SYNC = 0, MSG_AWARENESS = 1, MSG_LECTURE = 4, MSG_CHAT = 5, MSG_TABLE = 6;
 
-function chatFrame(event) {
+function jsonFrame(event, type = MSG_CHAT) {
   const enc = encoding.createEncoder();
-  encoding.writeVarUint(enc, MSG_CHAT);
+  encoding.writeVarUint(enc, type);
   encoding.writeVarString(enc, JSON.stringify(event));
   return encoding.toUint8Array(enc);
 }
@@ -111,7 +111,9 @@ const directory = new RoomDirectory(DATA_DIR, () => storedRooms() < MAX_ROOMS, (
   rooms.get(id)?.readonly ?? (fs.statSync(roomFile(id), { throwIfNoEntry: false })?.size > MAX_ROOM_BYTES));
 
 class Room {
-  constructor(id, replay) {
+  constructor(id, replay, roomId) {
+    this.roomId = roomId;
+    this.managed = !!replay && directory.current(roomId)?.activity?.replay?.replayId === replay.replayId;
     this.id = id;
     this.scoped = id.startsWith("v2-");
     this.replay = replay;
@@ -219,13 +221,13 @@ class Room {
     // 0 订阅，1 发言。旧客户端不会收到不认识的扩展帧。
     const action = decoding.readVarUint(dec);
     if (action === 0) {
-      // 从复盘切回同一个规划连接时重新订阅，保留这条连接的发言限频记录。
+      // 重复订阅保留这条连接的发言限频记录。
       ws.chatTimes ??= [];
-      send(ws, chatFrame({ history: this.chat }));
+      send(ws, jsonFrame({ history: this.chat }));
       return;
     }
     if (action !== 1 || !ws.chatTimes) return;
-    const reject = (error) => send(ws, chatFrame({ error }));
+    const reject = (error) => send(ws, jsonFrame({ error }));
     if (size > 1024) return reject("消息太长了，最多 200 字");
     const second = decoding.readVarUint(dec);
     const text = decoding.readVarString(dec).trim();
@@ -242,12 +244,68 @@ class Room {
       name: user.name.trim().slice(0, 16) || "队员",
       color: typeof user.color === "string" && /^#[0-9a-f]{6}$/i.test(user.color) ? user.color : "#d7d9d3",
       lecturer: this.lecturer?.ws === ws,
-      replay: second > 0 && second <= 86401 && this.doc.getMap("replay").get("fileId") ? second - 1 : null,
+      replay: second > 0 && second <= 86401 && (this.doc.getMap("replay").get("fileId") || (this.scoped && directory.current(this.roomId)?.activity?.replay)) ? second - 1 : null,
     };
     this.chat.push(message);
     if (this.chat.length > 50) this.chat.shift();
-    const frame = chatFrame({ message });
+    const frame = jsonFrame({ message });
     for (const peer of this.conns.keys()) if (peer.chatTimes) send(peer, frame);
+  }
+
+  // 桌面变更走常驻的规划连接。不能让旧缓存、迟到的上传或批注文档抢走当前桌面。
+  receiveTable(ws, request) {
+    const { action, id, revision, replayId, map } = request;
+    const reply = data => send(ws, jsonFrame({ id, ...data }, MSG_TABLE));
+    if (action === "ping") return reply({ pong: Date.now() });
+    const record = directory.current(this.roomId);
+    if (!record || storageId(record, record.docs[0]) !== this.id) return ws.close(4403);
+    const current = record.activity ?? { revision: 0 };
+    if (action === "state") {
+      ws.tableClient = true;
+      return reply({ activity: current });
+    }
+    const reject = error => reply({ error, activity: current });
+    if (!ws.tableClient || !this.writable(ws)) return reject("房间只读");
+    if (this.lecturer && this.lecturer.ws !== ws) return reject("讲解师正在控制沙盘");
+    if (revision !== current.revision) return reject("房间已切换，已跟随最新进度");
+    const activity = { revision: revision + 1, map: current.map };
+    if (action === "map") {
+      if (current.replay || typeof map !== "string" || !/^[a-z0-9_-]{1,96}$/.test(map)) return reject("无法切换地图");
+      activity.map = map;
+    } else if (action === "end") {
+      if (!current.replay || replayId !== current.replay.replayId) return reject("复盘已结束");
+    } else if (action === "start" || action === "progress") {
+      const doc = record.docs.find(d => d.replay && d.replay.replayId === replayId);
+      const review = doc && rooms.get(storageId(record, doc));
+      if (!review?.conns.size || review.readonly) return reject("复盘连接不可用");
+      const starting = action === "start";
+      if (starting && (!current.map || review.managed || typeof request.fileName !== "string")) return reject("无法打开录像");
+      if (!starting && replayId !== current.replay?.replayId) return reject("录像已切换");
+      const { playing, baseTMs, speed } = starting ? { playing: false, baseTMs: 0, speed: 1 } : request;
+      if (typeof playing !== "boolean" || !Number.isFinite(baseTMs) || baseTMs < 0 ||
+          !Number.isFinite(speed) || speed <= 0 || speed > 64) return reject("播放进度无效");
+      const client = this.conns.get(ws)?.values().next().value;
+      const by = this.awareness.getStates().get(client)?.user?.name;
+      const timeline = review.doc.getMap("replay");
+      review.managed = true;
+      review.doc.transact(() => {
+        if (starting) {
+          timeline.set("fileName", request.fileName.slice(0, 256));
+          if (Number.isSafeInteger(request.fightId)) timeline.set("fightId", request.fightId);
+        }
+        for (const [k,v] of Object.entries({ ...doc.replay, playing, baseTMs, speed, updatedAt: Date.now(),
+          by: typeof by === "string" ? by.slice(0, 16) : "队员" })) {
+          if (timeline.get(k) !== v) timeline.set(k, v);
+        }
+      });
+      if (!starting) return reply({});
+      activity.replay = { ...doc.replay, fileName: request.fileName.slice(0, 256) };
+      review.save();
+    } else return reject("未知的房间操作");
+    directory.save({ ...record, activity });
+    for (const peer of this.conns.keys()) {
+      if (peer.tableClient) send(peer, jsonFrame({ activity, id: peer === ws ? id : undefined }, MSG_TABLE));
+    }
   }
 
   closeWriters() {
@@ -276,7 +334,7 @@ class Room {
       const enc = encoding.createEncoder();
       encoding.writeVarUint(enc, MSG_SYNC);
       const read = () => syncProtocol.readSyncMessage(dec, enc, this.doc, ws);
-      const lock = (this.scoped && !this.replay) || (this.lecturer && this.lecturer.ws !== ws);
+      const lock = this.managed || (this.scoped && !this.replay) || (this.lecturer && this.lecturer.ws !== ws);
       if (writing && (lock || this.replay)) {
         // 听众仍可标绘。规划没有回放时间轴，复盘的文件和底图不能通过 Yjs 重新指定。
         const timeline = this.doc.getMap("replay");
@@ -297,6 +355,8 @@ class Room {
         }, ws);
       } else read();
       if (encoding.length(enc) > 1) send(ws, encoding.toUint8Array(enc));
+    } else if (type === MSG_TABLE) {
+      if (this.scoped && !this.replay && data.length <= 4096) this.receiveTable(ws, JSON.parse(decoding.readVarString(dec)));
     } else if (type === MSG_CHAT) {
       this.receiveChat(ws, dec, data.length);
     } else if (type === MSG_LECTURE) {
@@ -605,7 +665,7 @@ server.on("upgrade", (req, socket, head) => {
   let room = rooms.get(id);
   if (!room) {
     if (!scoped && !fs.existsSync(roomFile(id)) && storedRooms() >= MAX_ROOMS) return reject(503, "Too Many Rooms");
-    room = new Room(id, grant?.replay);
+    room = new Room(id, grant?.replay, roomId);
     rooms.set(id, room);
   }
   if (room.conns.size >= MAX_CONN_PER_ROOM) return reject(503, "Room Full");

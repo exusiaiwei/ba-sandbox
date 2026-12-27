@@ -2,7 +2,8 @@
 import * as Y from "yjs";
 import type { WebsocketProvider } from "y-websocket";
 import type { Environment } from "./environment.ts";
-import { RoomSession, readInvitation, type ReplayInvitation } from "./room-session.ts";
+import { RoomSession } from "./room-session.ts";
+import type { RoomRecording } from "./room-table.ts";
 import { LocalPlans, type LocalPlan } from "./local-plans.ts";
 import { assertPlanCompatible, makePlan, parsePlan, serializePlan, type PlanDocument } from "./plan-document.ts";
 
@@ -57,14 +58,19 @@ export class Store {
   private listeners: (() => void)[] = [];
   private docListeners: (() => void)[] = [];
   private statusListeners: ((s: SyncStatus) => void)[] = [];
-  private inviteListeners: (() => void)[] = [];
+  private roomListeners: (() => void)[] = [];
+  private activityListeners: (() => void)[] = [];
   beforePlanChange?: () => boolean;
 
   constructor() {
     this.active.storage.attach(this.canWrite, this.fire);
   }
 
-  private canWrite = () => !this.sceneFrozen && !this.readOnly;
+  // 尚在下载、或新录像打开失败时，保留旧画面供查看，但不能往上一个场景落笔。
+  get switchingReplay() {
+    return !!this.table?.activity && this.table.activity.replay?.replayId !== this.shared?.replayId;
+  }
+  private canWrite = () => !this.sceneFrozen && !this.readOnly && !this.switchingReplay;
 
   /** 私看期间只编辑 EditorSession 的临时批注，规划本身保持同步。 */
   setSceneFrozen(frozen: boolean) {
@@ -77,25 +83,29 @@ export class Store {
   get localPlan() { return this.current?.plan; }
   get shared() { return this.active.connection?.binding.replay; }
   get readOnly() { return this.active.connection?.binding.permission === "read" || this.status === "obsolete"; }
-  get invitation() { return readInvitation(this.plan.connection?.invitations.get("latest")); }
-  get isLecturer() { return this.lecturer !== null && this.lecturer === this.provider?.awareness.clientID; }
+  get roomProvider() { return this.plan.connection?.provider ?? null; }
+  get table() { return this.plan.connection?.table; }
+  get isLecturer() { return this.lecturer !== null && this.lecturer === this.roomProvider?.awareness.clientID; }
   get watchingLecture() { return this.lecturer !== null && !this.isLecturer; }
 
   onLecture(fn: () => void) { this.lectureListeners.push(fn); }
-  onInvitation(fn: () => void) { this.inviteListeners.push(fn); }
-  private inviteChanged = () => { for (const fn of this.inviteListeners) fn(); };
+  onRoomChange(fn: () => void) { this.roomListeners.push(fn); }
+  onActivity(fn: () => void) { this.activityListeners.push(fn); }
+  private activityChanged = () => { for (const fn of this.activityListeners) fn(); };
   private fire = () => { for (const fn of this.listeners) fn(); };
 
   toggleLecture() {
-    if (this.readOnly || !this.lectureReady || this.watchingLecture || !this.provider?.synced) return;
-    this.provider.ws?.send(new Uint8Array([4, this.isLecturer ? 2 : 1]));
+    if (this.readOnly || !this.lectureReady || this.watchingLecture || !this.roomProvider?.synced) return;
+    this.roomProvider.ws?.send(new Uint8Array([4, this.isLecturer ? 2 : 1]));
   }
 
   private state = (changed = false) => {
     const link = this.active.connection;
-    const status = link?.status ?? "local";
-    const lecturer = link?.lecturer ?? null;
-    const ready = !!link?.lectureReady;
+    const plan = this.plan.connection;
+    const status = link?.status === "obsolete" || plan?.status === "obsolete" ? "obsolete"
+      : plan && plan.status !== "connected" ? plan.status : link?.status ?? "local";
+    const lecturer = plan?.lecturer ?? null;
+    const ready = !!plan?.lectureReady;
     const notify = changed || this.status !== status;
     const lecture = changed || (notify && status === "obsolete") || this.lecturer !== lecturer || this.lectureReady !== ready;
     this.status = status;
@@ -113,7 +123,7 @@ export class Store {
     if (this.shared && this.status === "obsolete" && this.marks.size) {
       this.interruptedNotes.push(this.exportAnnotations());
     }
-    if (this.active.connection) this.active.connection.onState = undefined;
+    if (this.active !== this.plan && this.active.connection) this.active.connection.onState = undefined;
     this.active.storage.detach();
     this.active = next;
     this.status = next.connection?.status ?? "local";
@@ -123,7 +133,6 @@ export class Store {
     this.active.storage.attach(this.canWrite, this.fire);
     for (const f of this.docListeners) f();
     this.state(true);
-    this.inviteChanged();
     this.fire();
   }
 
@@ -180,29 +189,30 @@ export class Store {
     if (this.beforePlanChange?.() === false) return false;
     this.leaveShared();
     const old = this.plan;
-    old.connection?.invitations.unobserve(this.inviteChanged);
+    if (old.connection?.table) old.connection.table.onChange = undefined;
     this.plan = next;
-    next.connection?.invitations.observe(this.inviteChanged);
+    if (next.connection?.table) next.connection.table.onChange = this.activityChanged;
     this.show(next);
+    for (const fn of this.roomListeners) fn();
+    this.activityChanged();
     old.connection?.close();
     return true;
   }
 
-  async prepareShared(invite: ReplayInvitation, create: boolean, signal: AbortSignal, env: Environment) {
+  async prepareShared(invite: RoomRecording, create: boolean, signal: AbortSignal, env: Environment) {
     const link = this.plan.connection;
     if (!link?.provider.synced) throw new Error("等待规划房间连接");
     if (create && (link.binding.permission !== "write" || this.readOnly)) throw new Error("当前房间只读");
-    if (!env.replayEnvId || invite.envId !== env.replayEnvId || invite.mapRevision !== env.mapRevisions[invite.mapSlug] ||
-        (invite.unitsRevision && invite.unitsRevision !== env.unitsRevision)) {
+    if (!env.replayEnvId || invite.envId !== env.replayEnvId || invite.mapRevision !== env.mapRevisions[invite.mapSlug]) {
       throw new Error("缺少该复盘的单位、地图或规则版本，已保留当前场景");
     }
     const { replayId, envId, mapSlug, mapRevision, fileId } = invite;
     const session = await RoomSession.connect(link.room, this.site.envId, signal, {
       instanceId: link.binding.instanceId, replay: { replayId, envId, mapSlug, mapRevision, fileId }, create,
     });
-    if (this.plan.connection !== link || !link.provider.synced || (!create && this.invitation?.replayId !== replayId)) {
+    if (this.plan.connection !== link || !link.provider.synced || (!create && this.table?.activity?.replay?.replayId !== replayId)) {
       session.close();
-      throw new Error("房间或复盘邀请已变更，请重试");
+      throw new Error("房间或录像已变更，请重试");
     }
     return session;
   }
@@ -210,18 +220,8 @@ export class Store {
   enterShared(session: RoomSession) {
     const old = this.active;
     if (old.connection === session) return;
-    const link = this.plan.connection!;
-    if (link.lecturer === link.provider.awareness.clientID) link.provider.ws?.send(new Uint8Array([4, 2]));
-    link.provider.awareness.setLocalState(null);
     this.show(target(session.doc, session));
     if (old !== this.plan) old.connection?.close();
-  }
-
-  announce(invite: ReplayInvitation) {
-    const link = this.plan.connection;
-    if (this.shared?.replayId !== invite.replayId || this.readOnly ||
-        !link?.provider.synced || link.binding.permission !== "write" || link.status === "obsolete") return;
-    link.invitations.set("latest", invite);
   }
 
   leaveShared() {

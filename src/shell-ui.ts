@@ -34,6 +34,7 @@ export function askLabel(view: View, sx: number, sy: number, initial: string): P
 const POPOVERS: { btn: string; panel: string }[] = [
   { btn: "layersBtn", panel: "layersPanel" },
   { btn: "planBtn", panel: "planPanel" },
+  { btn: "memberBtn", panel: "memberPanel" },
   { btn: "roomBtn", panel: "roomPanel" },
   { btn: "hintBtn", panel: "hintPanel" },
   { btn: "gridBtn", panel: "gridPanel" },
@@ -64,7 +65,7 @@ function togglePopover(panelId: string) {
 export const hasPopover = () => POPOVERS.some(p => !$(p.panel).hidden);
 
 export function setupPopovers(view: View, openGrid: () => void) {
-  for (const id of ["layersPanel", "planPanel", "hintPanel", "gridPanel"]) {
+  for (const id of ["layersPanel", "planPanel", "hintPanel", "gridPanel", "memberPanel"]) {
     const entry = POPOVERS.find((p) => p.panel === id)!;
     $(entry.btn).addEventListener("click", (e) => {
       e.stopPropagation();
@@ -84,7 +85,7 @@ export function setupPopovers(view: View, openGrid: () => void) {
   addEventListener("pointerdown", (e) => {
     const t = e.target as HTMLElement | null;
     if (!t) return;
-    if (t.closest(".popover, #layersBtn, #planBtn, #roomBtn, #hintBtn, #gridBtn")) return;
+    if (t.closest(".popover, #layersBtn, #planBtn, #memberBtn, #roomBtn, #hintBtn, #gridBtn")) return;
     closePopovers();
   });
   // 防止点击顶栏按钮后残留焦点，导致按空格平移时误触按钮

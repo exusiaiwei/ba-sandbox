@@ -227,3 +227,19 @@ test("房间聊天支持讲解师和听众，独立于回放，历史隔离且�
   }
   assert.deepEqual((await connect("戊")).events[0].history, []);
 });
+
+test("下载按实际收到的字节上报，未知大小不编造百分比", async t => {
+  const values = [];
+  t.mock.method(globalThis, "fetch", async url => new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(new Uint8Array([1]));
+      controller.enqueue(new Uint8Array([2, 3, 4]));
+      controller.close();
+    },
+  }), { headers: url === "/known" ? { "content-length": "4" } : {} }));
+  for (const url of ["/known", "/unknown"]) {
+    const file = await downloadReplay(url, "key", new AbortController().signal, assert.fail, false, n => values.push(n));
+    assert.deepEqual([...new Uint8Array(file)], [1, 2, 3, 4]);
+  }
+  assert.deepEqual(values, [undefined, 25, 100, undefined]);
+});

@@ -10,7 +10,7 @@ const isEnv = value => typeof value === "string" && /^ba-[0-9a-f]{16}$/.test(val
 const validGeneration = name => typeof name === "string" && /^[a-zA-Z0-9_-]{1,64}$/.test(name);
 const makeDoc = replay => ({ documentId: id(), write: id(), read: id(), replay });
 const keyOf = (roomId, generation) => roomId + "." + generation;
-const storageId = (record, doc) => "v2-" + record.instanceId + "-" + doc.documentId;
+export const storageId = (record, doc) => "v2-" + record.instanceId + "-" + doc.documentId;
 
 function reject(status, message) {
   throw Object.assign(new Error(message), { status });
@@ -214,7 +214,13 @@ export class RoomDirectory {
       if (docs.length || builtin.has(record.roomId) || keep(plan)) {
         docs.unshift(plan);
         retainedRooms.add(record.roomId);
-        if (docs.length !== record.docs.length) this.save({ ...record, docs });
+        if (docs.length !== record.docs.length) {
+          let activity = record.activity;
+          if (activity?.replay && !docs.some(d => d.replay?.replayId === activity.replay.replayId)) {
+            activity = { revision: activity.revision + 1, map: activity.map };
+          }
+          this.save({ ...record, docs, activity });
+        }
       } else {
         fs.unlinkSync(index);
         this.count -= record.docs.length;
@@ -238,7 +244,7 @@ export class RoomDirectory {
     if (!record) return {};
     const planId = storageId(record, record.docs[0]);
     const plan = rooms.get(planId);
-    const invitation = plan?.doc.getMap("invitations").get("latest");
+    const invitation = record.activity ? record.activity.replay : plan?.doc.getMap("invitations").get("latest");
     const doc = invitation && record.docs.find(d => d.replay && d.replay.replayId === invitation.replayId);
     return { planId, plan, replay: doc && rooms.get(storageId(record, doc)) };
   }

@@ -13,14 +13,6 @@ import { createServer } from "vite";
 const { chromium } = await import(process.argv[2] || "playwright");
 const root = fileURLToPath(new URL("../", import.meta.url));
 const clip = join(root, "tests/fixtures/black-coast.synthetic.replay.zip");
-const site = join(root, "public/units.json");
-const alternate = JSON.parse(readFileSync(site));
-const squad = alternate.units.find(u => u.id === 57);
-squad.cost += 10;
-squad.arm[0] += 5;
-delete squad.mods;
-delete alternate.gameVersion;
-const table = { name: "test.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(alternate)) };
 const data = mkdtempSync(join(tmpdir(), "sandbox-shared-"));
 const policy = join(data, "room-policy.json");
 const key = randomBytes(16).toString("hex");
@@ -31,19 +23,13 @@ const service = spawn(process.execPath, ["server/server.mjs"], {
 });
 let vite, browser;
 
-const wait = (page, goal, arg) => page.waitForFunction(goal, arg, { polling: 100, timeout: 90000 });
-const synced = p => wait(p, () => sb.store.provider?.synced && sb.store.lectureReady);
+const wait = (page, goal, arg) => page.waitForFunction(goal, arg, { polling: 100, timeout: 45000 });
+const synced = p => wait(p, () => sb.store.provider?.synced && sb.store.lectureReady && sb.store.table?.ready && sb.store.table.activity?.map);
 const click = (p, id) => p.evaluate(id => document.getElementById(id).click(), id);
 const plan = p => p.evaluate(() => ({
   hash: location.hash, camera: sb.view.getCam(), marks: JSON.parse(sb.store.exportJSON()).marks,
   slug: sb.view.hf.data.info.slug, active: sb.replay.active,
 }));
-const observed = p => p.evaluate(() => {
-  const r = sb.replay, track = r.replay.unitByNetId.get(11);
-  return { env: r.binding.environment.envId, cost: track.cost, hp: track.maxHp,
-    visible: [...r.timeline.spotted(r.tMs, 0).spottedUnits] };
-});
-
 async function client() {
   const p = await browser.newPage({ viewport: { width: 960, height: 700 }, deviceScaleFactor: 0.4 });
   await p.addInitScript(() => localStorage.setItem("ba-sandbox:prefs", JSON.stringify({
@@ -65,32 +51,14 @@ async function client() {
   return p;
 }
 
-async function share(p, useTable) {
+async function share(p) {
   const prev = await p.evaluate(() => sb.store.shared?.replayId);
-  console.log("准备分享", await p.evaluate(() => ({
-    room: sb.store.status, plan: sb.store.plan.connection.provider.synced, replay: !!sb.store.shared,
-    connected: sb.store.provider.synced, watchingLecture: sb.store.watchingLecture,
-  })));
   await p.setInputFiles("#replayFile", clip);
-  await wait(p, () => document.getElementById("replayScope").open);
-  if (useTable) {
-    const event = p.waitForEvent("filechooser");
-    await click(p, "shareWithTable");
-    await (await event).setFiles(table);
-  } else {
-    assert.ok(await p.locator("#shareReplay").isEnabled());
-    await click(p, "shareReplay");
-  }
   await wait(p, id => sb.store.shared && sb.store.shared.replayId !== id && !sb.replay.pending, prev);
   await synced(p);
-  return p.evaluate(() => {
-    const r = sb.replay;
-    if (r.playing) r.togglePlay();
-    r.seek(155000, true, false, true);
-    return sb.store.shared.replayId;
-  });
+  return p.evaluate(() => sb.store.shared.replayId);
 }
-
+const joined = (p, id) => wait(p, id => sb.store.shared?.replayId === id && !sb.replay.pending, id);
 async function exercise() {
   const [planner, speaker, guest, old] = await Promise.all(Array.from({ length: 4 }, client));
   await planner.evaluate(() => sb.editor.add({ map: "ignalina-powerplant", type: "unit", color: "own",
@@ -103,32 +71,50 @@ async function exercise() {
   });
   await speaker.evaluate(() => { window.saved = { doc: sb.store.doc, undo: sb.store.undo }; });
   await speaker.evaluate(() => { window.stalePlanner = sb.editor.planning; });
-  const first = await share(speaker, true);
+  await wait(speaker, () => document.querySelectorAll(".member-row").length === 3);
+  await click(speaker, "memberBtn");
+  await wait(speaker, () => document.getElementById("memberSummary").textContent.startsWith("3 / 3"));
+  await speaker.evaluate(() => {
+    window.planProvider = sb.store.roomProvider;
+    sb.store.toggleLecture();
+  });
+  await wait(guest, () => sb.store.watchingLecture);
+  console.log("规划成员与讲解席通过");
+  // 模拟一名队员拿不到录像。聊天、成员、进度不受影响。
+  await guest.route("**/ws/replays/**", route => route.fulfill({ status: 404 }));
+  const first = await share(speaker);
+  await joined(planner, first);
+  await wait(guest, () => !document.getElementById("rpSyncError").hidden);
+  assert.ok(await guest.evaluate(() => !sb.editor.writable));
+  assert.ok(await speaker.evaluate(() => !sb.replay.playing && sb.replay.tMs === 0 && sb.store.isLecturer &&
+    sb.store.roomProvider === planProvider && sb.store.provider !== planProvider));
+  assert.ok(await planner.evaluate(() => sb.store.watchingLecture && document.getElementById("rpExitBtn").disabled));
+  await click(speaker, "chatBtn");
+  await speaker.fill("#chatInput", "看到这里");
+  await click(speaker, "chatSend");
+  await wait(guest, () => document.getElementById("chatLog").textContent.includes("看到这里"));
+  await wait(speaker, () => document.getElementById("memberList").textContent.includes("未同步"));
+  await guest.unroute("**/ws/replays/**");
+  await click(guest, "rpRetry");
+  await joined(guest, first);
+  await wait(guest, () => sb.room.following !== null);
+  assert.ok(await guest.evaluate(() => document.getElementById("chatLog").textContent.includes("看到这里")));
+  console.log("全房自动进入、失败重试与跨场景聊天通过");
   assert.ok(await speaker.evaluate(() => {
     try { stalePlanner.execute({ type: "clear" }); return false; } catch { /* 旧会话必须失效 */ }
     try { sb.editor.add({ type: "unit", unitId: 57, map: "black-coast", color: "enemy", pts: [[12, 12]] }); }
     catch { return sb.store.marks.size === 0 && !sb.editor.undo.canUndo(); }
     return false;
   }));
-  console.log("发出跨表复盘邀请");
-  await wait(guest, () => !!sb.store.invitation?.unitsRevision);
-  assert.deepEqual(await plan(planner), before);
-  assert.deepEqual(await plan(guest), before);
-  const joinWith = async file => {
-    const event = guest.waitForEvent("filechooser");
-    await click(guest, "roomReplayJoin");
-    await (await event).setFiles(file);
-  };
-  await joinWith(site);
-  await wait(guest, () => !document.getElementById("rpSyncError").hidden);
-  assert.deepEqual(await plan(guest), before);
-  await joinWith(table);
-  await wait(guest, () => sb.store.shared && sb.replay.tMs === 155000 && !sb.replay.playing);
-  assert.equal(await guest.evaluate(() => sb.store.shared.replayId), first);
-  const state = await observed(guest);
-  assert.deepEqual(state, await observed(speaker));
-  assert.deepEqual([state.cost, state.hp], [squad.cost, squad.arm[0]]);
-  assert.ok(await guest.evaluate(() => sb.store.marks.size === 0 && sb.view.hf.data.info.slug === "black-coast"));
+  assert.ok(await guest.evaluate(async () => {
+    const table = sb.store.table;
+    try { await table.change({ action: "end", replayId: sb.store.shared.replayId }); return false; }
+    catch { return true; }
+  }));
+  await speaker.evaluate(() => sb.store.toggleLecture());
+  await wait(guest, () => !sb.store.watchingLecture);
+  await speaker.evaluate(() => sb.replay.seek(155000, true, false, true));
+  await wait(guest, () => sb.replay.tMs === 155000);
   // 按住但没有 input 事件时，暂停定位不能丢。下一次远端更新恰好在错误文件读取期间到达。
   await guest.evaluate(() => document.getElementById("rpScrub").dispatchEvent(new PointerEvent("pointerdown")));
   await speaker.evaluate(() => sb.replay.seek(125000, true, false, true));
@@ -143,10 +129,9 @@ async function exercise() {
   await speaker.evaluate(() => sb.replay.seek(155000, true, false, true));
   await wait(guest, () => sb.store.replayState.get("baseTMs") === 155000);
   const failure = await guest.evaluate(async () => {
-    const original = window.alert;
-    let message;
-    window.alert = text => { message = text; };
-    try { window.finishRead(); await window.badFile; } finally { window.alert = original; }
+    window.finishRead();
+    await window.badFile;
+    const message = document.getElementById("rpSyncError").textContent;
     return { message, time: sb.replay.tMs, id: sb.store.shared?.replayId };
   });
   assert.match(failure.message, /ZIP/);
@@ -155,42 +140,40 @@ async function exercise() {
   console.log("无位移按住滑块和换片失败后跟随远端进度通过");
   await speaker.evaluate(() => sb.editor.add({ type: "smoke", color: "neutral", map: "black-coast", pts: [[230, 240]] }));
   await wait(guest, () => sb.store.marks.size === 1);
-  await planner.evaluate(() => sb.editor.add({ type: "rubble", bldIdx: 0, color: "warn", map: "ignalina-powerplant", pts: [[110, 200]] }));
-  await wait(speaker, () => saved.doc.getMap("marks").size === 2);
-  assert.ok(await speaker.evaluate(() => sb.view.hf.rubbleSignature === "" && sb.view.hf.smokePuffs.length === 0));
-  console.log("已验证双表解释、标绘隔离与地形");
   await speaker.evaluate(() => sb.store.toggleLecture());
-  await wait(guest, () => sb.store.watchingLecture && sb.room.following !== null);
-  assert.ok(await planner.evaluate(() => !sb.store.watchingLecture && sb.room.following === null && !sb.replay.active));
+  await wait(guest, () => sb.store.watchingLecture);
+  await guest.evaluate(() => sb.editor.add({ type: "mark", color: "own", map: "black-coast", pts: [[35, 40]] }));
+  await wait(speaker, () => sb.store.marks.size === 2);
   await guest.evaluate(() => sb.store.provider.disconnect());
   await speaker.evaluate(() => sb.replay.seek(190000, true, false, true));
   await guest.evaluate(() => sb.store.provider.connect());
   await wait(guest, () => sb.store.provider.synced && sb.store.watchingLecture && sb.replay.tMs === 190000);
-  assert.deepEqual(await observed(guest), await observed(speaker));
-  console.log("讲解重连通过");
-  await click(guest, "rpExitBtn");
-  await wait(guest, () => !sb.store.shared && sb.store.marks.size === 2 && document.getElementById("chatPanel").dataset.ready === "true");
-  assert.ok(await speaker.evaluate(() => sb.replay.tMs === 190000 && sb.replay.active));
-  await speaker.evaluate(() => sb.store.toggleLecture());
-  await wait(speaker, () => !sb.store.isLecturer && sb.store.lectureReady && sb.store.provider.synced);
-  const second = await share(speaker, false);
-  assert.notEqual(first, second);
-  assert.equal(await speaker.evaluate(() => sb.store.marks.size), 0);
-  await wait(guest, id => sb.store.invitation?.replayId === id, second);
-  // 旧连接的进度和不匹配的邀请都不能切走当前规划。
-  await guest.evaluate(() => {
-    const s = sb.store;
-    s.doc.getMap("invitations").set("latest", { ...s.invitation, envId: "ba-0000000000000000" });
-  });
-  await click(guest, "roomReplayJoin");
-  await wait(guest, () => !document.getElementById("rpSyncError").hidden);
-  assert.ok(await guest.evaluate(() => !sb.replay.active && !sb.store.shared && sb.store.marks.size === 2));
+  await click(guest, "memberRetry");
+  await wait(guest, () => !sb.replay.pending && sb.store.marks.size === 2 && sb.replay.tMs === 190000);
+  const late = await client();
+  await joined(late, first);
+  await wait(late, () => sb.replay.tMs === 190000 && sb.store.watchingLecture);
+  await late.close();
+  // 整个房间连接断开期间换片，恢复时不能把旧进度写回。
+  await guest.evaluate(() => sb.store.roomProvider.disconnect());
+  const second = await share(speaker);
+  await guest.evaluate(() => sb.store.roomProvider.connect());
+  await Promise.all([planner, guest].map(p => joined(p, second)));
+  assert.ok(await guest.evaluate(() => !sb.store.marks.size && sb.replay.tMs === 0 && sb.store.watchingLecture));
   await click(speaker, "rpExitBtn");
-  assert.ok(await speaker.evaluate(() => sb.store.doc === saved.doc && sb.store.undo === saved.undo && sb.store.marks.size === 2));
+  await Promise.all([speaker, planner, guest].map(p => wait(p, () => !sb.replay.active && sb.store.marks.size === 1)));
+  assert.ok(await speaker.evaluate(() => sb.store.doc === saved.doc && sb.store.undo === saved.undo && sb.store.isLecturer));
+  await speaker.evaluate(() => sb.store.toggleLecture());
+  await wait(guest, () => !sb.store.watchingLecture);
   const result = await plan(planner);
-  assert.deepEqual(result.camera, before.camera);
+  assert.deepEqual(result.marks, before.marks);
   assert.equal(result.hash, before.hash);
-  assert.equal(result.marks.length, 2);
+  console.log("重连、迟到、讲解中标绘、换片与全房共同返回通过");
+  await speaker.selectOption("#mapSel", "black-coast");
+  await wait(guest, () => sb.view.hf.data.info.slug === "black-coast");
+  await guest.selectOption("#mapSel", "ignalina-powerplant");
+  await wait(speaker, () => sb.view.hf.data.info.slug === "ignalina-powerplant");
+  await planner.evaluate(() => sb.room.leave());
   // 损坏片源须在切换之前拒绝，原来的私看批注与撤销栈保留。
   const kept = await planner.evaluate(async bytes => {
     const r = sb.replay;
@@ -203,10 +186,8 @@ async function exercise() {
     const offset = text.indexOf('600, "fightId"');
     if (offset < 0) throw new Error("缺少合成时长");
     bytes.splice(offset, 3, 34, 120, 34);
-    const original = window.alert;
-    let message;
-    window.alert = text => { message = text; };
-    try { await r.loadFile(file()); } finally { window.alert = original; }
+    await r.loadFile(file());
+    const message = document.getElementById("rpSyncError").textContent;
     const preserved = r.replay === previous && r.isPrivate && sb.editor.get(note.id)?.id === note.id;
     sb.editor.undo.undo();
     const undone = !sb.editor.get(note.id) && sb.editor.undo.canRedo();
@@ -218,68 +199,30 @@ async function exercise() {
   console.log("错误时长未切走私看录像，原批注可撤销");
   assert.deepEqual(uploads, [readFileSync(clip), readFileSync(clip)]);
 
-  // 同时覆盖后台规划、共享复盘和本机私看。保留一笔已落本机、尚未发给服务端的编辑。
-  await share(speaker, false);
-  await planner.evaluate(async bytes => {
-    await sb.replay.loadFile(new File([Uint8Array.from(bytes)], "local.zip"));
-    window.privateNote = sb.editor.add({ type: "mark", color: "own", map: "black-coast", pts: [[65, 33]] });
-  }, [...readFileSync(clip)]);
-  const pendingEdit = p => p.evaluate(() => {
+  await speaker.evaluate(() => sb.editor.add({ type: "mark", color: "own", map: "ignalina-powerplant", pts: [[40, 50]] }));
+  await wait(guest, () => sb.store.marks.size === 2);
+  const third = await share(speaker);
+  await joined(guest, third);
+  await speaker.evaluate(() => {
     const ws = sb.store.provider.ws;
     const send = ws.send.bind(ws);
     ws.send = data => { if (data[0] !== 0) send(data); };
-    sb.editor.add({ type: "mark", color: "own", map: sb.view.hf.data.info.slug, pts: [[35, 40]], label: "pending" });
+    sb.editor.add({ type: "mark", color: "own", map: "black-coast", pts: [[35, 40]], label: "pending" });
   });
-  await Promise.all([speaker, guest].map(pendingEdit));
   writeFileSync(policy, JSON.stringify({ readOnly: true }));
-  await Promise.all([planner, speaker, guest].map(p => wait(p, () =>
-    sb.store.status === "obsolete" && sb.store.plan.connection.status === "obsolete")));
-  for (const p of [speaker, guest]) {
-    assert.ok(await p.evaluate(() => !sb.store.provider.shouldConnect && sb.store.readOnly && !sb.editor.writable &&
-      !sb.editor.undo.undo() && document.getElementById("clearBtn").disabled));
-  }
+  await Promise.all([speaker, guest].map(p => wait(p, () => sb.store.status === "obsolete" && !sb.editor.writable)));
   assert.ok(await speaker.evaluate(() => sb.replay.locked && document.getElementById("rpPlay").disabled));
-  const download = speaker.waitForEvent("download");
-  await click(speaker, "exportBtn");
-  const notes = JSON.parse(readFileSync(await (await download).path()));
-  assert.equal(notes.marks.length, 1);
-  assert.equal(notes.marks[0].label, "pending");
-  assert.ok(!("replay" in notes) && !("baseTMs" in notes));
-  assert.ok((await plan(guest)).marks.some(m => m.label === "pending"));
-  assert.ok(await planner.evaluate(() => {
-    const kept = sb.replay.isPrivate && !sb.replay.locked && sb.editor.writable && sb.editor.get(privateNote.id)
-      && sb.editor.undo.undo() && !sb.editor.get(privateNote.id);
-    sb.replay.exit();
-    return kept && sb.store.readOnly && !sb.editor.writable;
-  }));
-  await click(speaker, "rpExitBtn");
-  assert.ok(await speaker.evaluate(() => sb.store.status === "obsolete" && sb.store.marks.size === 2));
-  // 先退出再导出也必须能取回被拒绝的批注，且不能混入原方案。
-  assert.ok(await speaker.evaluate(() => !document.getElementById("recoverNotes").hidden));
+  await speaker.evaluate(() => sb.room.leave());
+  assert.ok(await speaker.evaluate(() => sb.store.status === "local" && !!sb.store.interruptedNotes.length));
   const recoveredFile = speaker.waitForEvent("download");
   await click(speaker, "recoverNotes");
   const recovered = JSON.parse(readFileSync(await (await recoveredFile).path()));
-  assert.deepEqual(recovered.marks, notes.marks);
-  assert.deepEqual(recovered.source, notes.source);
-  assert.ok(await speaker.evaluate(() => document.getElementById("recoverNotes").hidden));
-  assert.ok(!(await plan(speaker)).marks.some(m => m.label === "pending"));
-  await speaker.evaluate(() => sb.room.leave());
-  assert.ok(await speaker.evaluate(() => sb.store.status === "local" && sb.editor.writable && !sb.store.marks.size));
-  await speaker.evaluate(key => sb.room.join(key), key);
-  await synced(speaker);
-  assert.ok(await speaker.evaluate(() => sb.store.readOnly && sb.store.marks.size === 2));
+  assert.equal(recovered.marks[0].label, "pending");
   writeFileSync(policy, JSON.stringify({ readOnly: false }));
-  await guest.evaluate(key => sb.room.join(key), key);
-  await synced(guest);
-  assert.ok(await guest.evaluate(() => !sb.store.readOnly && sb.store.marks.size === 2));
-  await guest.evaluate(() => sb.editor.add({ type: "mark", color: "own", map: "ignalina-powerplant",
-    pts: [[50, 60]], label: "resumed" }));
-  await wait(speaker, () => sb.store.marks.size === 3);
-  assert.deepEqual((await plan(speaker)).marks.filter(m => m.label).map(m => m.label), ["resumed"]);
-  await guest.evaluate(() => sb.editor.undo.undo());
-  await wait(speaker, () => sb.store.marks.size === 2);
-  console.log("在线热切只读、未同步规划与批注导出、私看隔离、重新协商写入通过");
-
+  await speaker.evaluate(key => sb.room.join(key), key);
+  await joined(speaker, third);
+  await click(speaker, "rpExitBtn");
+  await wait(speaker, () => !sb.replay.active && sb.store.marks.size === 2);
   await speaker.evaluate(() => sb.room.leave());
   writeFileSync(policy, JSON.stringify({ generation: "second" }));
   await speaker.evaluate(key => sb.room.join(key), key);

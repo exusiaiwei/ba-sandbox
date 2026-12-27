@@ -33,25 +33,24 @@ interface Controls {
 export function setupEditorControls({ store, editor, tools, unitUI, overlay, route, view, replay, chat,
   room, grid, setMode }: Controls) {
   function updateLectureControls() {
-    $<HTMLSelectElement>("mapSel").disabled = replay.locked;
-    for (const id of ["shareReplay", "shareWithTable"]) {
-      $<HTMLButtonElement>(id).disabled = store.watchingLecture || store.readOnly;
-    }
+    $<HTMLSelectElement>("mapSel").disabled = replay.locked || !!store.table?.activity?.replay;
+    $<HTMLButtonElement>("replayBtn").disabled = !!store.room && replay.locked;
     view.requestRender();
   }
   store.onLecture(updateLectureControls);
+  store.onActivity(updateLectureControls);
   function updateUndoButtons() {
-    $<HTMLButtonElement>("undoBtn").disabled = (store.readOnly && !editor.privateReplay) || !route.last && !editor.undo.canUndo();
-    $<HTMLButtonElement>("redoBtn").disabled = (store.readOnly && !editor.privateReplay) || !editor.undo.canRedo();
+    $<HTMLButtonElement>("undoBtn").disabled = ((store.readOnly || store.switchingReplay) && !editor.privateReplay) || !route.last && !editor.undo.canUndo();
+    $<HTMLButtonElement>("redoBtn").disabled = ((store.readOnly || store.switchingReplay) && !editor.privateReplay) || !editor.undo.canRedo();
   }
   // ---------- 工具栏 ----------
   function blockedTool(t: Tool) {
-    return (store.readOnly && !editor.privateReplay && t !== "pan" && t !== "measure") ||
+    return ((store.readOnly || store.switchingReplay) && !editor.privateReplay && t !== "pan" && t !== "measure") ||
       (replay.active && (t === "demolish" || t === "unit" || t === "route"));
   }
 
   function updateEditingControls() {
-    const viewOnly = store.readOnly && !editor.privateReplay;
+    const viewOnly = (store.readOnly || store.switchingReplay) && !editor.privateReplay;
     if (blockedTool(tools.tool)) setTool("pan");
     $("planBtn").title = editor.privateReplay ? "本机批注仅在本次复盘期间保留" : replay.active ? "批注仅在本次共享复盘中同步" : "管理战术方案";
     $<HTMLButtonElement>("clearBtn").disabled = viewOnly;
@@ -63,7 +62,9 @@ export function setupEditorControls({ store, editor, tools, unitUI, overlay, rou
     updateLectureControls();
   }
 
-  store.onStatus(() => { updateEditingControls(); unitUI.syncCardPermissions(); });
+  const refreshPermissions = () => { updateEditingControls(); unitUI.syncCardPermissions(); };
+  store.onStatus(refreshPermissions);
+  store.onActivity(refreshPermissions);
   store.onDocChange(() => { setTool("pan"); unitUI.select(null); tools.clearMeasure(); });
   function setTool(t: Tool) {
     if (blockedTool(t)) return;
@@ -227,7 +228,7 @@ export function setupEditorControls({ store, editor, tools, unitUI, overlay, rou
         return;
       }
     }
-    if (store.readOnly && !editor.privateReplay && (e.ctrlKey || e.metaKey) && ["z", "y", "d"].includes(k)) return;
+    if ((store.readOnly || store.switchingReplay) && !editor.privateReplay && (e.ctrlKey || e.metaKey) && ["z", "y", "d"].includes(k)) return;
     if ((e.ctrlKey || e.metaKey) && k === "z") {
       e.preventDefault();
       if (e.shiftKey) editor.undo.redo();

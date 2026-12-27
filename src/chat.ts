@@ -67,10 +67,7 @@ export class RoomChat {
       this.send(this.input.value);
       this.input.focus();
     };
-    store.onDocChange(() => this.attach());
-    store.onStatus(status => {
-      if (status !== "connected") this.offline();
-    });
+    store.onRoomChange(() => this.attach());
   }
 
   private renderReplies() {
@@ -199,11 +196,11 @@ export class RoomChat {
     this.setUnread(0);
     this.toggle(false);
     $("chatError").hidden = true;
-    const p = this.store.provider;
+    const p = this.store.roomProvider;
     this.button.hidden = !p;
     if (!p) return;
     p.messageHandlers[CHAT] = (_, decoder) => {
-      if (p !== this.store.provider) return;
+      if (p !== this.store.roomProvider) return;
       const event: ChatEvent = JSON.parse(readVarString(decoder));
       if ("history" in event) {
         clearTimeout(this.handshakeTimer);
@@ -235,7 +232,8 @@ export class RoomChat {
       this.updateButtons();
     };
     const sync = (synced: boolean) => {
-      if (!synced || this.store.provider !== p) return;
+      if (this.store.roomProvider !== p) return;
+      if (!synced) return this.offline();
       subscribeChat(p);
       this.handshakeTimer = window.setTimeout(() => {
         if (!this.ready) $("chatStatus").textContent = "聊天暂不可用";
@@ -251,7 +249,7 @@ export class RoomChat {
 
   private restore(history: Message[]) {
     const last = this.lastSeq;
-    const missed = history.filter(m => m.seq > last && m.id !== this.store.provider?.awareness.clientID);
+    const missed = history.filter(m => m.seq > last && m.id !== this.store.roomProvider?.awareness.clientID);
     this.log.replaceChildren();
     this.lastSeq = 0;
     for (const m of history) this.append(m);
@@ -272,7 +270,7 @@ export class RoomChat {
   }
 
   private send(text: string, quick = false) {
-    const ws = this.store.provider?.ws;
+    const ws = this.store.roomProvider?.ws;
     if (!text.trim() || !this.ready || this.pending !== null || ws?.readyState !== WebSocket.OPEN) return false;
     const message = quick ? text : this.formatGrid?.(text) ?? text;
     this.sendingGrid = !!readGridMessage(message);
