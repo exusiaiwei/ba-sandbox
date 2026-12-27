@@ -10,6 +10,8 @@ import type { ReplayColors, Team } from "./replay-colors";
 import { sampleUnitAt, trackUnitDef, type ParsedReplay, type ReplayFrame, type ReplayKill, type ReplayUnitTrack } from "./replay";
 import type { VisualFrame } from "./replay-impacts.ts";
 import { DUST_MS, FireLayer, FLARE_MS, gunForAmmo } from "./effects/fire.ts";
+import { ArtilleryLayer } from "./effects/artillery.ts";
+import { artilleryTrack } from "./replay-artillery.ts";
 import { MotionLayer } from "./effects/motion.ts";
 import { MAX_SMOKES, SmokeLayer } from "./effects/smoke.ts";
 import { ammoVersion } from "./effects/ammo.ts";
@@ -61,6 +63,8 @@ export class ReplayMeshes {
   private readonly supplyPileMesh: THREE.InstancedMesh;
   private readonly supplyBeaconMesh: THREE.InstancedMesh;
   private fire?: FireLayer;
+  private artillery?: ArtilleryLayer;
+  private rounds?: ReturnType<typeof artilleryTrack>;
   private readonly effects = new EffectsLayer(this.group);
   private readonly events: Destruction[] = [];
   private readonly lineGeo: THREE.BufferGeometry;
@@ -138,6 +142,9 @@ export class ReplayMeshes {
     this.effects.clear();
     this.fire?.dispose();
     this.fire = undefined;
+    this.artillery?.dispose();
+    this.artillery = undefined;
+    this.rounds = undefined;
     this.motion?.dispose();
     this.motion = undefined;
     this.smoke?.dispose();
@@ -318,13 +325,31 @@ export class ReplayMeshes {
     }
     flush(this.unitMesh, uIdx);
 
+    // 曲射跨越开火提示的 1.4 秒窗口。只在已绑定的站点目录下按弹药编号解释。
+    const indirect = fire && layers.siteVersion === ammoVersion && r.shots?.length;
+    if (indirect && (this.rounds?.replay !== r || this.rounds.hf !== hf)) {
+      this.rounds = artilleryTrack(r, hf);
+    }
+    const rounds = indirect ? this.rounds : undefined;
+    const artillery = rounds?.shots.size ? this.artillery ??= new ArtilleryLayer(this.group) : undefined;
+    this.artillery?.begin();
+    const visibleShooter = (id: number) => {
+      const shooter = r.unitByNetId.get(id);
+      return shooter && layers.visible(shooter.netId, shooter.team) && layers.matchesCat(shooter) &&
+        (layers.filterPlayerId === null || layers.filterPlayerId === shooter.clientId) ? shooter : undefined;
+    };
+    if (artillery && rounds) rounds.at(f.tMs, (round, age) => {
+      if (visibleShooter(round.shot.shooterNetId)) artillery.draw(round, age, e);
+    });
+    this.artillery?.end();
+
     // 4. 火力弹道（按射手玩家色过渡到弹头亮黄）与导弹尾迹
     if (layers.showTracers) {
       for (const sh of f.shots) {
         if (!hf.inside(sh.ax, sh.ay) || !hf.inside(sh.bx, sh.by)) continue;
-        const shooter = r.unitByNetId.get(sh.shot.shooterNetId);
-        if (!shooter || !layers.visible(shooter.netId, sh.team) || !layers.matchesCat(shooter) ||
-            (layers.filterPlayerId !== null && layers.filterPlayerId !== shooter.clientId)) continue;
+        if (rounds?.shots.has(sh.shot)) continue;
+        const shooter = visibleShooter(sh.shot.shooterNetId);
+        if (!shooter) continue;
         const target = r.unitByNetId.get(sh.shot.targetNetId);
         if (target && !layers.visible(target.netId, target.team)) continue;
         const fade = Math.max(0.2, 1 - sh.ageMs / 1400);

@@ -13,23 +13,49 @@ export type FlightAmmo = {
   accel?: number;
 });
 
-// BattleSystemSettings / Interpolate*Trajectory 的首个区间。游戏用该段斜率
-// 决定水平方向的推进速度，不用对 2001 个采样点逐段求弧长。
-const first = Math.sin(Math.PI / 2000);
-const artyLow = 2001 * 0.1 * first;
-const artyHigh = 2001 * 0.25 * 0.9 * Math.sin(Math.PI / 2600) ** 0.9;
-const mortarLow = 2001 * 0.4 * first;
-const mortarHigh = 2001 * 0.35 * 0.9 * first ** 0.85;
+// BattleSystemSettings / 27811、27815、27816。2001 个采样点，首段斜率决定水平速度。
+export type IndirectAmmo = Exclude<FlightAmmo, CruiseAmmo>;
+const last = 2000;
+const low = Float64Array.from({ length: last + 1 }, (_, i) => Math.sin(Math.PI * i / last));
+function high(peak: number, power: number) {
+  return Float64Array.from({ length: last + 1 }, (_, i) => {
+    if (i === last) return 0;
+    if (i > peak) return Math.cos(Math.PI / 2 * (i - peak) / (last - peak)) ** .8;
+    const gain = i === 1 ? .9 : i === 2 ? .95 : i === 3 ? .98 : 1;
+    return Math.sin(Math.PI / 2 * i / peak) ** power * gain;
+  });
+}
+const artillery = high(1300, .9), mortar = high(1000, .85);
 
-export function launchSlope(ammo: Exclude<FlightAmmo, CruiseAmmo>, d: number, dh: number) {
-  if (ammo.kind === 300) return 2500 * 2001 * first / d;
+/** 原版无散布的标称弹道。测距与复盘使用同一份曲线，输入为地图平距和两端高差。 */
+export function indirectProfile(ammo: IndirectAmmo, d: number, dh: number) {
   const x = Math.max(0, Math.min(1, (d - ammo.min) / (ammo.max - ammo.min)));
-  // 101 档，查表下标最大为 100，表中权重按 101 归一化。
   const r = Math.floor(x * 100) / 101;
-  const mix = 0.7125 * r + 0.125 * r ** 3 + 0.1625 * r ** 10.5;
-  return ammo.kind === 30
-    ? ((mortarLow + mix * (mortarHigh - mortarLow)) * ammo.max + dh) / d
-    : artyLow + mix * (artyHigh - artyLow) + 0.97 * dh / d;
+  const mix = .7125 * r + .125 * r ** 3 + .1625 * r ** 10.5;
+  const steep = ammo.kind === 30;
+  const a = (1 - mix) * (steep ? .4 * ammo.max : .1 * d);
+  const b = mix * (steep ? .35 * ammo.max : .25 * d);
+  const upper = steep ? mortar : artillery;
+  const step = d / (last + 1), rise = dh * (steep ? 1 : .97) / (last + 1);
+  const sample = (i: number) => a * low[i] + b * upper[i] + rise * i;
+  const slope = sample(1) / step;
+  // 27821 在最后一个采样点后延续末段切线，至目标高程即止。
+  let i = last - 1;
+  // 上坡可能在倒数几段提前穿过目标高程。
+  while (i > 0 && sample(i) < dh) i--;
+  const h = sample(i);
+  const distance = (i + (dh - h) / (sample(i + 1) - h)) * step;
+  function height(distance: number) {
+    const u = distance / step, i = Math.min(last - 1, Math.floor(u));
+    const h = sample(i);
+    return h + (u - i) * (sample(i + 1) - h);
+  }
+  return { slope, height, distance };
+}
+
+export function launchSlope(ammo: IndirectAmmo, d: number, dh: number) {
+  if (ammo.kind === 300) return 2500 * (last + 1) * low[1] / d;
+  return indirectProfile(ammo, d, dh).slope;
 }
 
 export type FlightResult =
