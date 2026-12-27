@@ -149,7 +149,7 @@ export class Overlay {
   /** 本地草稿变化时回调（房间里用来广播"正在画的线"） */
   onDraft: ((m: Mark | null) => void) | null = null;
   /** 选中的单位：显示射程圈、视野范围 */
-  private selected: { id: string; rings: boolean; viewshed: boolean; preset: ViewshedPreset; dragging?: boolean } | null = null;
+  private selected: { ids: Set<string>; rings: boolean; viewshed: boolean; preset: ViewshedPreset; dragging?: boolean } | null = null;
   private materials = new Set<LineMaterial>();
   showObjectives = true;
   /** 兵模顶部高度（由 Minis 提供），单位名牌放在兵模上方 */
@@ -276,15 +276,24 @@ export class Overlay {
     this.setMarks(this.lastMarks);
   }
 
-  get selectedId() {
-    return this.selected?.id ?? null;
+  get selectedIds() {
+    return this.selected ? [...this.selected.ids] : [];
+  }
+
+  /** 射程、视野、详情卡和路线起点只使用唯一选中的单位。 */
+  get selectedId(): string | null {
+    return this.selected?.ids.size === 1 ? this.selected.ids.values().next().value! : null;
   }
 
   select(
-    id: string | null,
+    selection: string | readonly string[] | null,
     opts: { rings: boolean; viewshed: boolean; preset?: ViewshedPreset; dragging?: boolean } = { rings: true, viewshed: false },
   ) {
-    this.selected = id ? { id, rings: opts.rings, viewshed: opts.viewshed, preset: opts.preset ?? "dual", dragging: opts.dragging } : null;
+    const ids = new Set(typeof selection === "string" ? [selection] : selection);
+    this.selected = ids.size ? { ...opts, ids, preset: opts.preset ?? "dual" } : null;
+    for (const { el, unitMark } of this.labels.marks) {
+      if (unitMark) el.classList.toggle("sel", ids.has(unitMark.id));
+    }
     this.rebuildSelection();
   }
 
@@ -549,7 +558,7 @@ export class Overlay {
       let totalMen = 0;
       for (let i = 0; i < items.length; i++) {
         const it = items[i];
-        if (it.unitMark?.id === this.selected?.id) {
+        if (!anySel && it.unitMark && this.selected?.ids.has(it.unitMark.id)) {
           leadIdx = i;
           anySel = true;
         }
@@ -599,15 +608,15 @@ export class Overlay {
           if (i === leadIdx) continue;
           stackSlot++;
           const it = items[i];
+          it.el.dataset.roofKey = key;
+          it.el.classList.add("roof-member", "roof-stacked");
+          it.el.classList.remove("roof-lead");
           if (stackSlot > 2) {
             it.el.style.display = "none";
             continue;
           }
           it.el.style.display = "";
           it.el.style.transform = `translate(${(rx + stackSlot * 6).toFixed(1)}px, ${(ry - 26 - stackSlot * 3.5).toFixed(1)}px)`;
-          it.el.classList.add("roof-member", "roof-stacked");
-          it.el.classList.remove("roof-lead");
-          delete it.el.dataset.roofKey;
           it.el.style.setProperty("--stack-idx", String(stackSlot));
         }
       }
@@ -896,7 +905,7 @@ export class Overlay {
         break;
       case "unit": {
         const u = this.resolveMark(m);
-        const sel = this.selected?.id === m.id ? " sel" : "";
+        const sel = this.selected?.ids.has(m.id) ? " sel" : "";
         const prev = key === "preview" ? " preview" : "";
         const name = u?.name ?? "未知单位";
         const roofTag = key === "preview" && (m.roof ?? 0) > 2 ? `<small class="roof">进楼</small>` : "";
@@ -942,7 +951,9 @@ export class Overlay {
     if (this.hf) for (const m of marks) this.drawMark("marks", m);
     // 回放的选区由 showReplayUnit 独立维护，更新注记不应清掉它。
     if (this.selected) {
-      if (!marks.some((m) => m.id === this.selected!.id)) this.selected = null;
+      const live = new Set(marks.filter(m => m.type === "unit").map(m => m.id));
+      for (const id of this.selected.ids) if (!live.has(id)) this.selected.ids.delete(id);
+      if (!this.selected.ids.size) this.selected = null;
       this.rebuildSelection();
     }
     this.view.requestRender();
@@ -953,7 +964,8 @@ export class Overlay {
   private rebuildSelection() {
     this.clear("selection");
     const sel = this.selected, hf = this.hf;
-    const m = sel && this.lastMarks.find((x) => x.id === sel.id);
+    const id = this.selectedId;
+    const m = id && this.lastMarks.find((x) => x.id === id);
     const u = m && this.resolveMark(m);
     if (!sel || !m || !u || !hf) return this.view.requestRender();
     const c = m.pts[0];

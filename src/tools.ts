@@ -9,7 +9,7 @@ export type Tool = "pan" | "pen" | "arrow" | "area" | "ring" | "mark" | "unit" |
 export type ToolGroup = "nav" | "tactical" | "draw";
 
 export const TOOLS: { id: Tool; name: string; hint: string; key: string; group: ToolGroup }[] = [
-  { id: "pan", name: "平移", hint: "拖动或 WASD 移动地图 · 点选单位查看射程与视野", key: "V", group: "nav" },
+  { id: "pan", name: "平移", hint: "拖动或 WASD 移动地图 · 点选查看射程与视野 · Shift 拖动框选 · 双击选同型", key: "V", group: "nav" },
   { id: "unit", name: "单位", hint: "点选单位后点击地图放置（步兵自动进楼/进残骸）", key: "U", group: "tactical" },
   { id: "smoke", name: "烟幕", hint: "点击放单团烟幕 · 拖动拉连续烟墙", key: "K", group: "tactical" },
   { id: "supply", name: "补给", hint: "点击放置显式补给点（含 100 m 界面补给圈，双击改名）", key: "G", group: "tactical" },

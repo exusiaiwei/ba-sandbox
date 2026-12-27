@@ -74,6 +74,7 @@ export function setupEditorControls({ store, editor, tools, unitUI, overlay, rou
       if (t === "route") return;
       route.close();
     }
+    unitUI.cancelGesture();
     tools.setTool(t);
     if (t === "route") {
       const id = overlay.selectedId;
@@ -104,9 +105,10 @@ export function setupEditorControls({ store, editor, tools, unitUI, overlay, rou
       tools.clearMeasure();
       return;
     }
+    if (unitUI.cancelGesture()) return;
     if (unitUI.pendingUnit() !== null) return unitUI.clearPending();
     if (tools.tool !== "pan") return setTool("pan");
-    if (overlay.selectedId !== null) return unitUI.select(null);
+    if (overlay.selectedIds.length) return unitUI.select(null);
     tools.clearMeasure();
   }
 

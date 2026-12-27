@@ -1069,6 +1069,7 @@ button:disabled { opacity: 0.36; cursor: default; }
   text-overflow: ellipsis;
 }
 #status span:empty { display: none; }
+#stSelection { color: var(--accent); font-weight: 600; }
 #forestTag { color: #ace8bc; font-weight: 600; }
 #stScale { display: inline-flex; gap: 7px; align-items: center; }
 #stScale i {
@@ -1193,6 +1194,11 @@ button:disabled { opacity: 0.36; cursor: default; }
 .lbl.supply.preview { opacity: 0.65; }
 
 /* 单位名牌样式由 plate-hud.css 与回放模式统一维护 */
+#unitBox {
+  position: fixed; z-index: 8; pointer-events: none;
+  border: 1px solid var(--accent); background: var(--accent-soft);
+  box-shadow: 0 0 0 1px #1117;
+}
 .lbl.ringlbl {
   translate: -50% -50%;
   padding: 1px 5px;

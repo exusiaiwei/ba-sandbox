@@ -1,6 +1,7 @@
 // node --experimental-strip-types tests/planning.browser.mjs [Playwright index.mjs]
 // 真实 DOM、地图、鼠标事件、IndexedDB。利用同一地图在 Node 独立解码并执行对应命令。
 import assert from "node:assert/strict";
+import { checkUnitSelection } from "./unit-selection.browser.mjs";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
@@ -39,7 +40,7 @@ try {
   browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH,
     args: ["--enable-unsafe-swiftshader", "--use-angle=swiftshader"] });
   const errors = [];
-  const page = await browser.newPage({ viewport: { width: 1370, height: 900 } });
+  const page = await browser.newPage({ viewport: { width: 1370, height: 900 }, deviceScaleFactor: process.env.TEST_WEBGL === "lite" ? 0.5 : 1 });
   page.setDefaultTimeout(120000);
   await page.addInitScript(() => localStorage.setItem("ba-sandbox:prefs", JSON.stringify({
     layers: { trees: false, shadows: false, buildings: false },
@@ -128,6 +129,8 @@ try {
   await check(false);
   assert.deepEqual(errors, []);
   console.log("黑海岸实图通过，DOM 放置、驻楼、改装、拆楼、撤销、刷新与无头通视一致", hit.idx);
+  await checkUnitSelection(page);
+  assert.deepEqual(errors, []);
 } finally {
   await browser?.close();
   await vite.close();
