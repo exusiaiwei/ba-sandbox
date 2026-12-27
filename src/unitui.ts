@@ -4,6 +4,7 @@ import { COLORS } from "./mark-colors.ts";
 import type { Mark, MarkColor } from "./scene-contract.ts";
 import type { EditorSession } from "./editor-session";
 import type { Tools } from "./tools";
+import { bindUnitSelection, shiftedUnits } from "./unit-selection";
 import { unitIcon } from "./icons";
 import { CAT_ORDER, CAT_ZH, eyeHeight, hasCustomMods, NATION_ZH, specName, type UnitCatalog, type UnitDef } from "./units";
 import { altitudeOf } from "./minis";
@@ -23,7 +24,7 @@ export class UnitUI {
   private pending: number | null = null;
   private continuous = false;
   private opts: { rings: boolean; viewshed: boolean; preset: ViewshedPreset } = { rings: true, viewshed: true, preset: "dual" };
-  private drag: { id: string; moved: boolean; dragId: string } | null = null;
+  cancelGesture = () => false;
   garrisonInfo: ((m: Mark) => BuildingHit | null) | null = null;
   /** 待放单位变化时通知主程序同步输入状态 */
   onPendingChange: (() => void) | null = null;
@@ -31,7 +32,7 @@ export class UnitUI {
   onExit: (() => void) | null = null;
   onRoute?: () => void;
 
-  constructor(private view: View, private overlay: Overlay, private editor: EditorSession, private tools: Tools, private slug: () => string) {}
+  constructor(private view: View, private overlay: Overlay, private editor: EditorSession, private tools: Tools) {}
 
   init(catalog: UnitCatalog) {
     this.catalog = catalog;
@@ -63,105 +64,56 @@ export class UnitUI {
       this.setPending(this.pending === id ? null : id);
     });
 
-    // 单位图标：按下即选中，拖动移位；橡皮工具下点击删除
-    $("labels").addEventListener("pointerdown", (e) => {
-      const el = (e.target as HTMLElement).closest<HTMLElement>(".lbl.unit");
-      if (this.editor.inReplay || !el || e.button !== 0 || el.classList.contains("preview")) return;
-      e.preventDefault();
-      e.stopPropagation();
-      const id = el.dataset.id!;
-      if (this.tools.tool === "eraser") return this.editor.remove([id]);
-      this.select(id);
-      // 选中会重绘图标，按下的元素随即被替换，所以拖动期间监听 window 而不是元素
-      this.drag = { id, moved: false, dragId: crypto.randomUUID() };
-    });
-    addEventListener("pointermove", (e) => {
-      if (!this.drag) return;
-      const r = this.view.canvas.getBoundingClientRect();
-      const p = this.view.pick(e.clientX - r.left, e.clientY - r.top);
-      if (!p || !this.view.hf?.inside(...p)) return;
-      if (!this.drag.moved) {
-        this.drag.moved = true;
-        this.overlay.select(this.drag.id, { ...this.opts, dragging: true });
-      }
-      const m = this.editor.get(this.drag.id);
-      if (m?.unitId === undefined) return;
-      const q = this.snapById(m.unitId, p);
-      // 同一次按下到松开只占一个撤销步骤
-      this.editor.update(this.drag.id, { pts: [[Math.round(q.p[0] * 10) / 10, Math.round(q.p[1] * 10) / 10]], roof: q.roof }, this.drag.dragId);
-    });
-    const end = () => {
-      const d = this.drag;
-      this.drag = null;
-      if (d?.moved && this.overlay.selectedId === d.id) {
-        this.overlay.select(d.id, { ...this.opts, dragging: false });
-      }
-    };
-    addEventListener("pointerup", end);
-    addEventListener("pointercancel", end);
-
-    // 平移模式（或单位面板未选待放单位时）在空白处左键单击取消选择
-    let down: [number, number] | null = null;
-    this.view.canvas.addEventListener("pointerdown", (e) => {
-      const idle = this.tools.tool === "pan" || (this.tools.tool === "unit" && this.pending === null);
-      down = !this.editor.inReplay && e.button === 0 && !e.defaultPrevented && idle ? [e.clientX, e.clientY] : null;
-    });
-    this.view.canvas.addEventListener("pointerup", (e) => {
-      if (down && e.button === 0 && Math.hypot(e.clientX - down[0], e.clientY - down[1]) < 4) this.select(null);
-      down = null;
+    this.cancelGesture = bindUnitSelection({
+      catalog, editor: this.editor, overlay: this.overlay, tools: this.tools, view: this.view,
+      idle: () => this.tools.tool === "pan" || (this.tools.tool === "unit" && this.pending === null),
+      select: (ids, dragging) => this.select(ids, dragging),
+      move: (marks, delta, dragId) => this.editor.updateMany(this.shift(marks, delta, false), dragId),
     });
     this.editor.onTargetChange(() => {
-      this.drag = null;
-      down = null;
+      if (this.overlay.selectedIds.length) this.overlay.select(null);
+      this.cancelGesture();
       this.clearPending();
-      if (this.overlay.selectedId) this.overlay.select(null);
       this.renderCard();
     });
     this.editor.onChange(() => this.renderCard());
   }
 
-  /** 选中单位转 15°：dir = 1 逆时针，-1 顺时针 */
-  rotate(dir: number) {
-    const id = this.overlay.selectedId;
-    const m = id ? this.editor.get(id) : undefined;
-    if (!m || m.type !== "unit") return false;
-    this.editor.update(id!, { yaw: (m.yaw ?? 0) + (dir * Math.PI) / 12 });
-    return true;
+  private members() {
+    if (this.editor.inReplay || !this.editor.writable) return [];
+    return this.overlay.selectedIds.map(id => this.editor.get(id))
+      .filter((m): m is Mark => m?.type === "unit" && !!this.catalog.unitDef(m.unitId));
   }
 
-  /** 删除当前选中的单位 */
-  deleteSelected() {
-    const id = this.overlay.selectedId;
-    const m = id ? this.editor.get(id) : undefined;
-    if (!m || m.type !== "unit") return false;
-    this.editor.remove([id!]);
-    this.select(null);
-    return true;
-  }
-
-  /** 复制当前选中的单位到附近 */
-  duplicateSelected(author: string) {
-    if (!this.editor.writable || this.editor.inReplay) return false;
-    const id = this.overlay.selectedId;
-    const m = id ? this.editor.get(id) : undefined;
-    const u = m && this.catalog.unitDef(m.unitId);
-    if (!m || m.type !== "unit" || !u) return false;
-    const off = Math.max(15, Math.round(this.view.metersPerPixel() * 24));
-    const raw: [number, number] = [m.pts[0][0] + off, m.pts[0][1] + off];
+  private shift(marks: Mark[], delta: [number, number], copy: boolean) {
     const hf = this.view.hf;
-    if (!hf) return false;
-    if (!hf.inside(...raw)) {
-      raw[0] = Math.max(0, m.pts[0][0] - off);
-      raw[1] = Math.max(0, m.pts[0][1] - off);
-    }
-    const q = this.snapById(u.id, raw);
-    const copy = this.editor.add({
-      map: m.map, type: "unit", color: m.color,
-      pts: [[Math.round(q.p[0] * 10) / 10, Math.round(q.p[1] * 10) / 10]],
-      unitId: m.unitId, mods: m.mods ? { ...m.mods } : undefined,
-      yaw: m.yaw, alt: m.alt, garrison: m.garrison, roof: q.roof, by: author,
-    });
-    this.select(copy.id);
+    if (!hf) return [];
+    return shiftedUnits(marks, delta, [hf.W, hf.H], copy, (uid, p) => this.snapById(uid, p));
+  }
+
+  /** 转动朝向，不改变队形。 */
+  rotate(dir: number) {
+    const marks = this.members();
+    return !!marks.length && this.editor.updateMany(marks.map(m => ({
+      id: m.id, patch: { yaw: (m.yaw ?? 0) + dir * Math.PI / 12 },
+    })));
+  }
+
+  deleteSelected() {
+    const ids = this.members().map(m => m.id);
+    return !!ids.length && this.editor.remove(ids);
+  }
+
+  duplicateSelected(author: string) {
+    const marks = this.members();
+    if (!marks.length) return false;
+    const off = Math.max(15, Math.round(this.view.metersPerPixel() * 24));
+    const entries = this.shift(marks, [off, off], true).map(({ patch }, i) => ({
+      ...marks[i], ...patch, by: author,
+    }));
+    const copies = this.editor.addMany(entries);
+    if (!copies.length) return false;
+    this.select(copies.map(m => m.id));
     return true;
   }
 
@@ -214,9 +166,8 @@ export class UnitUI {
     $("unitPanel").hidden = !on;
   }
 
-  select(id: string | null) {
-    this.overlay.select(id, this.opts);
-    this.overlay.setMarks(this.editor.forMap(this.slug()));
+  select(ids: string | readonly string[] | null, dragging = false) {
+    this.overlay.select(ids, { ...this.opts, dragging });
     this.renderCard();
   }
 
@@ -258,6 +209,9 @@ export class UnitUI {
 
   private renderCard() {
     const card = $("unitCard");
+    const count = this.overlay.selectedIds.length;
+    const status = count > 1 ? `已选 ${count}` : "";
+    if ($("stSelection").textContent !== status) $("stSelection").textContent = status;
     const id = this.overlay.selectedId;
     const m = id ? this.editor.get(id) : undefined;
     const base = m && this.catalog.unitDef(m.unitId);

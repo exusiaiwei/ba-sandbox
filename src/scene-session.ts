@@ -18,7 +18,7 @@ function snapshot({ mapRevision, mapRoot, rulesRevision, rules }: SceneBinding):
 
 type SceneryData = Awaited<ReturnType<typeof loadScenery>>;
 type MapAssets = { data: MapData; scenery: SceneryData; binding: SceneBinding };
-type Bookmark = { camera: CamState; selected: string | null };
+type Bookmark = { camera: CamState; selected: string[] };
 
 export class SceneSession {
   private current?: MapAssets;

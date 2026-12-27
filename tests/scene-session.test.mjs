@@ -22,13 +22,13 @@ function fixture() {
   return { events, session, prepare: (s, controller = new AbortController()) => session.prepare(s, controller.signal) };
 }
 
-const start = { camera: { mode: "3d", t: [10, 20], o: [150, 500, -100] }, selected: "u12" };
+const start = { camera: { mode: "3d", t: [10, 20], o: [150, 500, -100] }, selected: ["u12", "u21"] };
 
 test("同图复盘不重建底图，换录像后仍回到第一次的规划镜头和选择", async () => {
   const { events, session, prepare } = fixture();
   (await prepare("P")).activate();
   (await prepare("P")).activate(start);
-  (await prepare("R")).activate({ ...start, selected: null });
+  (await prepare("R")).activate({ ...start, selected: [] });
   (await prepare("S")).activate(start);
   assert.equal(session.planningMap, "P");
   assert.deepEqual(session.restore(), start);

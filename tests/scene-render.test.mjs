@@ -33,16 +33,25 @@ test("同图切换清理旧标牌、选区和临时图元，更新复盘注记�
   const labels = new Set();
   globalThis.document = {
     getElementById: () => ({}),
-    createElement: () => ({ style: { setProperty() {} }, dataset: {}, remove() { labels.delete(this); } }),
+    createElement: () => ({
+      style: { setProperty() {} }, dataset: {}, classList: { toggle: t.mock.fn() },
+      remove() { labels.delete(this); },
+    }),
   };
   t.after(() => { delete globalThis.document; });
   const scene = view();
   const overlay = new Overlay(scene, { addEventListener() {}, appendChild: el => labels.add(el) }, catalog);
   const items = () => scene.overlay.children.flatMap(group => group.children);
   overlay.setMap(hf, { caps: [], spawns: [] });
-  overlay.setMarks([mark]);
+  overlay.setMarks([mark, { ...mark, id: "2" }]);
   assert.equal([...labels][0].title, plane.name);
-  overlay.select(mark.id);
+  overlay.select([mark.id, "2"]);
+  assert.equal(overlay.selectedId, null);
+  assert.deepEqual(overlay.selectedIds, [mark.id, "2"]);
+  for (const label of labels) assert.deepEqual(label.classList.toggle.mock.calls[0].arguments, ["sel", true]);
+  assert.equal(items().length, 0);
+  overlay.setMarks([mark]);
+  assert.equal(overlay.selectedId, mark.id);
   overlay.setRemote([{ cursor: [1, 1], draft: mark, color: "#fff", name: "peer" }]);
   overlay.setDraft(mark);
   overlay.setPreview(mark);

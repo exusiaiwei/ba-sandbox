@@ -295,6 +295,7 @@
     </aside>
 
     <!-- 右侧单位详情卡 -->
+    <div id="unitBox" hidden></div>
     <aside id="unitCard" hidden aria-label="选中单位详情"></aside>
 
     <!-- 回放模式：左侧战报 / 击杀 / 出勤抽屉 -->
@@ -511,6 +512,7 @@
 
     <!-- 底部左侧遥测胶囊（中央留白给即将上线的回放进度条） -->
     <footer id="status">
+      <span id="stSelection" aria-live="polite"></span>
       <span id="forestTag" hidden>林地范围</span>
       <span id="stGrid"></span>
       <span id="stXY"></span>
@@ -563,7 +565,9 @@
         <kbd>N</kbd><span>机动规划 · 逐点点击或 Shift 连点，退格撤点，回车保存</span>
         <kbd>Q / P / C / R / M / E</kbd><span>箭头 · 画笔 · 区域 · 射程圈 · 标记 · 橡皮</span>
         <kbd>1 – 5</kbd><span>切换红蓝阵营色</span>
-        <kbd>Z / X / Del</kbd><span>选中单位转向 / 删除</span>
+        <kbd>Shift + 拖动</kbd><span>框选单位，按住 Ctrl 追加框选</span>
+        <kbd>Shift + 单击</kbd><span>增减单位，双击选中屏幕内同阵营、同型同改装的单位</span>
+        <kbd>Z / X · Ctrl+D · Del</kbd><span>选中单位转向、复制、删除，可整组操作</span>
         <kbd>Esc / 短按右键</kbd><span>取消当前操作</span>
         <kbd>讲解式</kbd><span>在房间里开启。仅讲解师控制回放，拖动画面可暂离镜头，点击顶部按钮跟回。</span>
         <kbd>回放模式</kbd><span>Space 播放/暂停 · ←/→ 快退/进 10s（Shift 30s）· [/] 变速</span>

@@ -82,7 +82,7 @@ const route: RouteUI = new RouteUI(view, overlay, editor, () => ({
   map: slug, color: tools.color, by: room?.name || "我",
 }), () => setTool("pan"));
 
-const unitUI = new UnitUI(view, overlay, editor, tools, () => slug);
+const unitUI = new UnitUI(view, overlay, editor, tools);
 unitUI.onPendingChange = () => tools.syncInput();
 unitUI.onExit = () => setTool("pan");
 unitUI.onRoute = () => setTool("route");
@@ -100,14 +100,16 @@ function syncRubble(ids: number[]) {
 }
 
 function bookmark() {
-  return { camera: view.getCam(), selected: overlay.selectedId };
+  return { camera: view.getCam(), selected: overlay.selectedIds };
 }
 
 function restoreBookmark(back: ReturnType<typeof bookmark>) {
   if (view.mode !== back.camera.mode) setMode(back.camera.mode, true);
   view.flyTo(back.camera, true);
-  const mark = back.selected && editor.get(back.selected);
-  if (mark && mark.type === "unit" && mark.map === slug) unitUI.select(mark.id);
+  if (back.selected.length) unitUI.select(back.selected.filter(id => {
+    const m = editor.get(id);
+    return m?.type === "unit" && m.map === slug;
+  }));
 }
 
 const scenes = new SceneSession(loadMap, loadScenery, ({ data, scenery: source, rules }, rollback) => {
