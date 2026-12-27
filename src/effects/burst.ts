@@ -25,21 +25,12 @@ export function facets(g: THREE.BufferGeometry) {
   return g;
 }
 
-/** 三个实例批次。距离和时间均以单个事件为基准，碎块按抛物线落下并小幅反弹。 */
+/** 两个实例批次。距离和时间均以单个事件为基准，碎块按抛物线落下并小幅反弹。 */
 export function burst(pool: EffectBatches, capacity: number): DestructionPainter {
   const solid = () => new THREE.MeshBasicMaterial({ vertexColors: true, toneMapped: false });
   // 每个事件最多 10 团扬尘、8 团烟、7 瓣火球、1 个焰心。
   const puff = pool.batch(facets(new THREE.DodecahedronGeometry(1)), solid(), capacity * 26, 8);
   const flake = pool.batch(facets(new THREE.OctahedronGeometry(1)), solid(), capacity * 24, 9);
-  // 同一片带顶点渐隐的圆盘，从地面火光过渡到烟柱的投影。
-  const disk = new THREE.CircleGeometry(1, 24).rotateX(-Math.PI / 2);
-  const rgba = new Float32Array(disk.getAttribute("position").count * 4).fill(1);
-  for (let i = 7; i < rgba.length; i += 4) rgba[i] = 0;
-  disk.setAttribute("color", new THREE.BufferAttribute(rgba, 4));
-  const contact = pool.batch(disk, new THREE.MeshBasicMaterial({
-    vertexColors: true, transparent: true, opacity: .8, depthWrite: false,
-  }), capacity, 7);
-  const glow = new THREE.Color(0xff9f14), shadow = new THREE.Color(0x201c15);
   const pose = pool.pose, tint = new THREE.Color();
   const ember = new THREE.Color(0xe3380b), gold = new THREE.Color(0xffdb4d);
   const soot = new THREE.Color(0x413837), ash = new THREE.Color(0x878477);
@@ -52,19 +43,13 @@ export function burst(pool: EffectBatches, capacity: number): DestructionPainter
     const turn = variation(seed, 0) * tau;
     const base = ground + (is3d ? .45 : 1.8);
     const up = is3d ? scale : .09;
-    const radius = 16 + 25 * ease(t / .2) - 13 * ease((t - .22) / .95);
-    const span = radius * (1 - unit((t - 1) / 4)) * scale;
-    pose.position.set(x, base, z);
-    pose.rotation.set(0, 0, 0);
-    pose.scale.set(span, 1, span);
-    contact(tint.lerpColors(glow, shadow, ease((t - .29) / .83)));
 
-    // 一圈散开的土尘。每朵在不同时间缩回地面。
+    // 扬尘散落在爆点周围，局部腾起，避免排成向外扩张的圆环。
     if (t < 1.5) for (let i = 0; i < 10; i++) {
       const u = t / (.75 + variation(seed, 10 + i) * .75);
       if (u >= 1) continue;
-      const a = turn + (i + variation(seed, 140 + i) * .96) * tau / 10;
-      const d = (5 + (12 + 19 * variation(seed, 150 + i)) * ease(u)) * scale;
+      const a = turn + variation(seed, 140 + i) * tau;
+      const d = (3 + 15 * variation(seed, 150 + i)) * scale;
       const r = (3 + 6 * variation(seed, 25 + i)) * ease(u * 4) * (1 - u ** 2);
       pose.position.set(x + Math.cos(a) * d, base + r * .12 * up, z + Math.sin(a) * d);
       pose.rotation.set(0, -a, .12);

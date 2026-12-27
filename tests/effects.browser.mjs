@@ -110,7 +110,7 @@ try {
     document.querySelector('#rpPovBar [data-pov="0"]').click();
   });
   await skull.waitFor();
-  assert.deepEqual(await counts(), [0, 0, 0]); // 视野外只有公开的击毁标记
+  assert.deepEqual(await counts(), [0, 0]); // 视野外只有公开的击毁标记
   const enamel = await page.inputValue("#iconSel") === "enamel";
   const enemy = await tint();
   assert.equal(enemy.player, enamel ? "rgb(223, 79, 66)" : "rgb(229, 44, 35)");
@@ -138,7 +138,7 @@ try {
   await page.evaluate(() => sb.replay.seek(153000, true));
   await skull.waitFor({ state: "hidden" });
   await page.evaluate(() => sb.replay.seek(149000, true));
-  assert.deepEqual(await counts(), [0, 0, 0]);
+  assert.deepEqual(await counts(), [0, 0]);
   await page.evaluate(() => sb.replay.seek(150240, true));
   assert.deepEqual(await counts(), start);
   await skull.waitFor();

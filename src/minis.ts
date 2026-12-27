@@ -3,6 +3,7 @@
 // 步兵在建筑上（且开启楼顶观察）时站在楼顶。大小固定，不随镜头远近缩放；缩远后靠头顶的标牌辨认。
 import { renderAsset } from "./render-assets";
 import * as THREE from "three";
+import { baseRingGeometry } from "./board/base-ring";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { MeshoptDecoder } from "three/examples/jsm/libs/meshopt_decoder.module.js";
 import type { HeightField } from "./heightfield";
@@ -116,7 +117,7 @@ export class Minis {
   /** 兵模相对真实尺寸的放大倍数（顶栏滑块） */
   scale = 3;
   /** 底座：一圈精致细线阵营环，紧贴兵棋轮廓，不喧宾夺主 */
-  private baseGeo = new THREE.RingGeometry(0.34, 0.358, 56).rotateX(-Math.PI / 2).translate(0, 0.02, 0);
+  private baseGeo = baseRingGeometry().translate(0, 0.02, 0);
   private shadowGeo = new THREE.CircleGeometry(0.5, 32).rotateX(-Math.PI / 2);
 
   constructor(private view: View, private catalog?: UnitCatalog, private modelRoot?: string) {
