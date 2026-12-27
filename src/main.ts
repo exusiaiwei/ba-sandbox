@@ -267,7 +267,6 @@ room.onRoomChange = () => {
   tools.clearMeasure();
   writeHash();
   redrawMarks();
-  if (!store.room) plans?.offerLegacy();
   view.requestRender(); // 渲染一帧，把自己的镜头广播出去，别人才能跟随
 };
 
@@ -431,7 +430,8 @@ async function start() {
   route.init(site.catalog);
   setFlightCatalog = initFlight(overlay, () => tools.redrawMeasure(), site.catalog);
   bindScene(site);
-  await store.initialize(site);
+  const h = readHash();
+  await store.initialize(site, !h.room);
   plans = setupPlans(store, site, () => replay.active, closePopovers);
   // 有游戏标牌（自己部署的版本）才显示切换；公开版本只有军标
   const iconSel = $<HTMLSelectElement>("iconSel");
@@ -455,14 +455,13 @@ async function start() {
     o.textContent = `${m.nameZh}　${m.name}${suffix}`;
     sel.appendChild(o);
   }
-  const h = readHash();
   if (h.room) await room.join(h.room);
   await openMap(h.map ?? prefs.map ?? "black-coast");
   applyLayers();
   restoreExaggeration();
   const mode = h.view ?? prefs.view ?? "2d";
   if (mode === "3d" && room.following === null) setMode("3d");
-  plans.offerLegacy();
+  plans.ready();
 }
 
 addEventListener("hashchange", () => {

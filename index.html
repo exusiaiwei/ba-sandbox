@@ -11,6 +11,11 @@
       <div id="labels"></div>
       <div id="replayLabels" hidden></div>
       <div id="loading" hidden>加载地图…</div>
+      <div id="legacyNotice" hidden>
+        <span role="status"></span>
+        <button type="button" class="primary" hidden></button>
+        <button type="button" class="icon" aria-label="关闭旧方案提示">×</button>
+      </div>
       <div id="followBar" hidden><i></i><span></span><small>拖动画面或按 Esc 退出</small><button type="button">退出跟随</button></div>
       <div id="summonToast" hidden><i></i><span></span><button type="button" data-a="go" class="primary">过去看看</button><button type="button" data-a="follow">跟随</button><button type="button" data-a="x">忽略</button></div>
       <div id="labelInput" hidden><input type="text" maxlength="60" placeholder="输入标注文字（回车确定，Esc 取消）" /></div>
@@ -164,8 +169,10 @@
       <div id="planLibrary" hidden>
         <select id="planSelect" aria-label="本机方案"></select>
         <small id="planHint"></small>
+        <details id="planPending" hidden><summary></summary><ol></ol></details>
         <div>
           <button type="button" id="openPlan">打开</button>
+          <button type="button" id="manualPlan" hidden>手动核对</button>
           <button type="button" id="downloadPlan" hidden>导出原档</button>
           <button type="button" id="copyPlan">复制当前方案</button>
         </div>

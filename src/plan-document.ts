@@ -103,15 +103,20 @@ export function assertPlanCompatible(plan: PlanDocument, site: Environment): voi
     if (site.mapRevisions[slug] !== rev) throw new Error(`方案地图修订不匹配（${slug}）`);
   }
   for (const m of plan.marks) {
-    const reason = markProblem(m);
+    const reason = planMarkProblem(m, site);
     if (reason) throw new Error(reason);
-    if (m.type !== "unit") continue;
-    const def = site.catalog.unitDef(m.unitId);
-    if (!def) throw new Error(`当前单位表缺少单位 #${m.unitId}`);
-    for (const [slot, opt] of Object.entries(m.mods ?? {})) {
-      if (!def.mods?.find(s => s.id === Number(slot))?.opts.some(o => o.id === opt)) {
-        throw new Error(`单位 #${m.unitId} 改装不匹配`);
-      }
+  }
+}
+
+/** 自动恢复与正式打开使用相同的单位和改装校验。 */
+export function planMarkProblem(m: Mark, site: Environment): string | undefined {
+  const reason = markProblem(m);
+  if (reason || m.type !== "unit") return reason;
+  const def = site.catalog.unitDef(m.unitId);
+  if (!def) return `当前单位表缺少单位 #${m.unitId}`;
+  for (const [slot, opt] of Object.entries(m.mods ?? {})) {
+    if (!def.mods?.find(s => s.id === Number(slot))?.opts.some(o => o.id === opt)) {
+      return `单位 #${m.unitId} 改装不匹配`;
     }
   }
 }

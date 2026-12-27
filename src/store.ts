@@ -127,10 +127,10 @@ export class Store {
     this.fire();
   }
 
-  async initialize(site: Environment) {
+  async initialize(site: Environment, autoRecover = true) {
     this.site = site;
     this.plans = new LocalPlans(site);
-    this.activateLocal(await this.plans.restore());
+    this.activateLocal(await this.plans.restore(autoRecover));
   }
 
   private activateLocal(plan: LocalPlan) {

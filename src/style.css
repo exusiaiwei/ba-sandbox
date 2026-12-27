@@ -1002,7 +1002,7 @@ button:disabled { opacity: 0.36; cursor: default; }
 }
 
 /* 跟随与召集横幅（放在顶栏下方居中，不挡顶栏） */
-#followBar, #summonToast {
+#followBar, #summonToast, #legacyNotice {
   position: absolute;
   left: 50%;
   transform: translateX(-50%);
@@ -1026,6 +1026,22 @@ button:disabled { opacity: 0.36; cursor: default; }
 @media (max-width: 700px) { #followBar small { display: none; } }
 #rpScrub:disabled { cursor: not-allowed; opacity: .8; }
 #summonToast { top: 108px; }
+#legacyNotice {
+  top: 64px;
+  max-width: calc(100vw - 32px);
+  width: max-content;
+  white-space: normal;
+  border-color: var(--line-brass);
+  font-size: 12px;
+}
+#legacyNotice button { height: 26px; padding: 0 8px; flex: none; font-size: 12px; }
+#legacyNotice .primary { color: var(--accent); background: var(--brass-btn-bg); }
+#legacyNotice .primary:hover { background: var(--brass-btn-bg-hover); }
+#legacyNotice .icon { width: 24px; padding: 0; color: var(--muted); font-size: 16px; }
+#planPending { font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+#planPending summary { cursor: pointer; color: var(--accent); }
+#planPending ol { padding-left: 20px; margin: 4px 0; max-height: 180px; overflow-y: auto; }
+#planPending li { margin: 5px 0; }
 #followBar i, #summonToast i { width: 8px; height: 8px; border-radius: 50%; background: var(--c); }
 #followBar small { color: var(--muted); font-size: 11px; }
 #followBar button, #summonToast button { height: 24px; padding: 0 10px; font-size: 12px; }
@@ -2359,6 +2375,7 @@ body.replay-mode #gridNotice { bottom: 80px; }
 #planLibrary div, #roomReplay { display: flex; align-items: center; gap: 6px; }
 #planLibrary button, #roomReplay button { padding: 4px 8px; height: auto; font-size: 12px; }
 #planLibrary button { flex: 1 0 auto; }
+#planLibrary div { flex-wrap: wrap; }
 #roomReplay { background: var(--accent-soft); padding: 6px 8px; border-radius: 6px; }
 #roomReplay > div { display: grid; flex: 1; min-width: 0; gap: 3px; }
 #roomReplayHint { font-size: 11px; color: var(--muted); }
