@@ -125,6 +125,63 @@ test("队友覆盖同一标记后本地撤销只清理失效的历史，不覆�
   assert.deepEqual(frame.marks, [other]);
 });
 
+function sync(from, to) {
+  Y.applyUpdate(to.doc, Y.encodeStateAsUpdate(from.doc, Y.encodeStateVector(to.doc)), "provider");
+}
+
+for (const action of ["undo", "redo"]) {
+  test(`队友删掉编队中间一辆车后，${action} 只移动其余车辆，双方文档一致`, t => {
+    const a = fixture(t), b = fixture(t);
+    const local = scenario(a), peer = scenario(b);
+    const ids = ["a", "b", "c"];
+    local.execute({ type: "putMany", marks: ids.map(id => unit(id)) });
+    sync(a, b);
+    const move = x => ({ type: "updateMany", dragId: "convoy",
+      updates: ids.map(id => ({ id, patch: { pts: [[x, 2]] } })) });
+    local.execute(move(5));
+    local.execute(move(10));
+    if (action === "redo") local.execute({ type: "undo" });
+    sync(a, b);
+    assert.ok(peer.execute({ type: "remove", id: "b" }));
+    sync(b, a);
+    const frames = [];
+    a.onChange(() => frames.push(a.marks.has("b")));
+    for (const type of [action, action === "undo" ? "redo" : "undo"]) {
+      assert.ok(local.execute({ type }));
+      sync(a, b);
+      const x = type === "undo" ? 1 : 10;
+      assert.deepEqual(local.observe().marks, ["a", "c"].map(id => ({ ...unit(id), pts: [[x, 2]] })));
+      assert.deepEqual(peer.observe().marks, local.observe().marks);
+    }
+    assert.deepEqual(frames, [false, false]);
+    // 删除者仍可主动撤销自己的删除。
+    assert.ok(peer.execute({ type: "undo" }));
+    sync(b, a);
+    assert.equal(a.marks.get("b").pts[0][0], action === "undo" ? 10 : 1);
+    assert.deepEqual(peer.observe().marks, local.observe().marks);
+  });
+}
+
+test("队友删后同 ID 重放，本地新编辑可撤销，旧手势失效且不会误撤上一步", t => {
+  const a = fixture(t), b = fixture(t);
+  const local = scenario(a), peer = scenario(b);
+  local.execute({ type: "putMany", marks: [unit("a"), unit("b")] });
+  local.execute(drag("b", 5));
+  sync(a, b);
+  peer.execute({ type: "remove", id: "b" });
+  sync(b, a);
+  const replacement = { ...unit("b"), label: "队友" };
+  peer.execute(put(replacement));
+  sync(b, a);
+  local.execute(drag("b", 10));
+  assert.ok(local.execute({ type: "undo" }));
+  assert.equal(local.execute({ type: "undo" }), false);
+  assert.deepEqual(local.observe().marks, [unit("a"), replacement]);
+  assert.ok(local.execute({ type: "undo" }));
+  sync(a, b);
+  assert.deepEqual(peer.observe().marks, [replacement]);
+});
+
 test("只合并同一单位的连续拖动，切换单位、普通编辑和冻结打断合并", t => {
   const store = fixture(t);
   const scene = scenario(store);
