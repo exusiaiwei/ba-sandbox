@@ -138,11 +138,43 @@ test("回放绘制按图层和点亮结果更新实例，退出清空烟幕、�
   meshes.draw(hf, frame, {}, layers);
   const pools = [];
   meshes.group.traverse(m => { if (m.isInstancedMesh) pools.push(m); });
-  assert.equal(pools.length, 10);
+  assert.equal(pools.length, 9);
   assert.ok(pools.every(m => m.count > 0 && m.instanceMatrix.array.slice(0, m.count * 16).every(Number.isFinite)));
   assert.equal(lines.geometry.drawRange.count, 2);
-  meshes.draw(hf, frame, {}, { ...layers, showSmokes: false, hideSupply: () => true, hideUnit: () => true });
-  assert.equal(pools.filter(m => m.count).length, 3); // 仅剩击杀效果
+  const bases = meshes.group.getObjectByName("replay-bases");
+  assert.equal(bases.count, 1); // 空中投影
+  const { innerRadius, outerRadius, thetaSegments } = bases.geometry.parameters;
+  assert.ok(Math.abs(innerRadius / outerRadius - .34 / .358) < 1e-6);
+  assert.equal(thetaSegments, 56);
+  const surface = { ...frame, displayUnits: [{ ...frame.displayUnits[0], elev: 0 }] };
+  for (const firing of [false, true]) {
+    surface.displayUnits[0].firing = firing;
+    meshes.draw(hf, surface, {}, layers);
+    assert.equal(bases.count, 0);
+    for (const focus of [{ hoveredNetId: 7 }, { selectedNetId: 7 }, { hoveredNetId: 7, selectedNetId: 7 }]) {
+      meshes.draw(hf, surface, {}, { ...layers, ...focus });
+      assert.equal(bases.count, 1);
+      assert.equal(bases.instanceMatrix.array[0], 1);
+    }
+  }
+  // 贴地悬停也有投影，升高后才连垂线。高处的地面单位不应被当成飞机。
+  const { trackDefinitions } = await vite.ssrLoadModule("/src/replay.ts");
+  for (const [type, elev, rings, vertices] of [
+    ["Helicopter", 0, 0, 0], ["Helicopter", 1, 1, 0], ["Helicopter", 8, 1, 2],
+    ["Plane", 100, 1, 2], ["Infantry", 20, 0, 0],
+  ]) {
+    const def = () => ({ type });
+    const bound = { ...track, ...trackDefinitions({ unitDef: def, resolve: def }, 1) };
+    const unit = { ...frame.displayUnits[0], track: bound, elev };
+    meshes.draw(hf, { ...frame, displayUnits: [unit] }, {}, layers);
+    assert.equal(bases.count, rings);
+    assert.equal(lines.geometry.drawRange.count, vertices);
+  }
+  meshes.draw(hf, frame, {}, { ...layers, selectedNetId: 7, hoveredNetId: 7 });
+  assert.equal(bases.count, 1);
+  meshes.draw(hf, frame, {}, { ...layers, selectedNetId: 7, showSmokes: false, hideSupply: () => true, hideUnit: () => true });
+  assert.equal(bases.count, 0);
+  assert.equal(pools.filter(m => m.count).length, 2); // 仅剩击杀效果
   assert.equal(lines.geometry.drawRange.count, 0);
   assert.equal(frame.smokes.length, 1);
   const crossfire = {
@@ -163,9 +195,9 @@ test("回放绘制按图层和点亮结果更新实例，退出清空烟幕、�
     spottedMissiles: new Map([[99, .5]]) });
   assert.ok(fire.some(m => m.count > 0)); // 来袭导弹独立点亮，射手仍然不可见
   meshes.draw(hf, frame, replay, { ...active, visible: () => false, visibleLoss: () => true });
-  assert.ok(pools.slice(-3).some(m => m.count > 0));
+  assert.ok(pools.slice(-2).some(m => m.count > 0));
   meshes.draw(hf, frame, replay, { ...active, visibleLoss: () => false });
-  assert.ok(pools.slice(-3).every(m => m.count === 0));
+  assert.ok(pools.slice(-2).every(m => m.count === 0));
   meshes.draw(hf, frame, {}, layers);
   meshes.clear();
   assert.equal(meshes.group.getObjectByName("replay-fire"), undefined);

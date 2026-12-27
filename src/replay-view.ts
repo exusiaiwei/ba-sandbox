@@ -2,7 +2,7 @@
 import { renderOverviewCard } from "./shell/overview";
 import { SkullLayer } from "./effects/skull.ts";
 import { ReplayMeshes } from "./replay-meshes";
-import { FOREST, type RubbleFootprint, type SmokePuff } from "./heightfield";
+import { FOREST, type HeightField, type RubbleFootprint, type SmokePuff } from "./heightfield";
 import { helicopterEye } from "./helicopter";
 import { activityBins } from "./replay-activity";
 import { downloadReplay, observeReplayProgress } from "./replay-sync";
@@ -140,6 +140,7 @@ export class ReplayPlayer {
   private killFollowPlayer = true;
   private filterPlayerId: number | null = null;
   private selectedNetId: number | null = null;
+  private hoveredNetId: number | null = null;
   private followSelected = false;
   private inspectOpts: { rings: boolean; viewshed: boolean; preset: ViewshedPreset } = {
     rings: true,
@@ -336,7 +337,6 @@ export class ReplayPlayer {
     try {
       localStorage.setItem(this.colorPrefKey, JSON.stringify({ own, self: this.selfByTeam }));
     } catch { /* 禁用存储时仍然可以切换本次配色 */ }
-    this.sync3D();
     this.refreshIcons();
     this.syncSelectionOverlay();
     this.syncLifeBar();
@@ -360,6 +360,7 @@ export class ReplayPlayer {
   }
 
   private clearPieces() {
+    this.hoveredNetId = null;
     this.board.beginFrame();
     for (const item of this.labelPool.values()) {
       item.piece.dispose();
@@ -370,12 +371,14 @@ export class ReplayPlayer {
 
   refreshEffects() {
     if (!this.replay || !this.frame || !this.view.hf) return;
-    this.sync3D();
+    // 悬停、选中或换肤只重画当前帧，不重新计算点亮和迷雾。
+    this.drawMeshes(this.view.hf, this.frame, this.replay);
     this.view.requestRender();
   }
 
   refreshAppearance() {
     this.clearPieces();
+    this.refreshEffects();
     this.placeLabels();
   }
 
@@ -1028,9 +1031,13 @@ export class ReplayPlayer {
     this.overlay.setCapOwners(f.capOwners);
     this.syncTeamVision(forceFog || f.environmentChanged);
     this.scenery.settleRuins(this.showTracers && this.view.mode === "3d" ? f.collapses : [], f.tMs);
+    this.drawMeshes(hf, f, r);
+  }
+
+  private drawMeshes(hf: HeightField, f: VisualFrame, r: ParsedReplay) {
     this.meshes.draw(hf, f, r, {
-      colors: this.colors, selectedNetId: this.selectedNetId, filterPlayerId: this.filterPlayerId,
-      team: this.teamView,
+      colors: this.colors, selectedNetId: this.selectedNetId, hoveredNetId: this.hoveredNetId,
+      filterPlayerId: this.filterPlayerId, team: this.teamView,
       siteVersion: this.binding?.environment.source === "site" ? this.binding.environment.catalog.gameVersion : undefined,
       visible: (id, team) => this.enemyVis(id, team) === "show",
       spottedMissiles: this.spottedMissiles,
@@ -1041,6 +1048,12 @@ export class ReplayPlayer {
       hideUnit: (id, team) => this.enemyVis(id, team) === "hide",
       hideSupply: (id, team) => this.enemySupplyVis(id, team) === "hide",
     });
+  }
+
+  private hoverUnit(netId: number | null) {
+    if (this.hoveredNetId === netId) return;
+    this.hoveredNetId = netId;
+    this.refreshEffects();
   }
 
   private ensureUnitPlate(u: SampledUnit, def: UnitDef | undefined) {
@@ -1054,6 +1067,12 @@ export class ReplayPlayer {
       const el = document.createElement("div");
       el.className = "rlbl";
       el.dataset.nid = String(nid);
+      el.onpointerenter = event => {
+        if (event.pointerType !== "touch" && this.board.target(event) === nid) this.hoverUnit(nid);
+      };
+      el.onpointerleave = el.onpointercancel = () => {
+        if (this.hoveredNetId === nid) this.hoverUnit(null);
+      };
       el.style.setProperty("--c", pHex);
       const piece = createPiece(el, { mode: "replay", icon: def ? unitIcon(def, colKey, 18, pHex) : "?", name });
       const baseTitle = `${name}${pl?.name ? ` · ${pl.name}` : ""}`;
@@ -1219,8 +1238,10 @@ export class ReplayPlayer {
       }));
     }
     this.board.endFrame();
-    for (const { el } of this.labelPool.values()) {
-      if (!this.board.has(el)) el.style.display = "none";
+    for (const { id, el } of this.labelPool.values()) {
+      if (this.board.has(el)) continue;
+      el.style.display = "none";
+      if (this.hoveredNetId === id) this.hoverUnit(null);
     }
 
     // 活跃补给堆 HTML 徽标（显示实时剩余补给点）
@@ -1275,7 +1296,7 @@ export class ReplayPlayer {
       this.syncSelectionOverlay(false);
       this.renderUnitCard();
     }
-    this.sync3D();
+    this.refreshEffects();
     this.placeLabels();
   }
 

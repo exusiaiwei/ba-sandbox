@@ -16,14 +16,15 @@ function instances(meshes) {
   });
 }
 
-test("经典击毁保持原有金环半径、火簇高度和烟柱转角", () => {
+test("经典击毁去掉金环，保持火簇高度和烟柱转角", () => {
   const parent = new Group(), layer = new EffectsLayer(parent);
   layer.draw([event], event.atMs + 700, "3d", classic);
-  const [ring, fire, plume] = parent.children[0].children.map(m => m.instanceMatrix.array);
+  const meshes = parent.children[0].children;
+  assert.equal(meshes.length, 2);
+  assert.ok(meshes.every(m => m.geometry.type !== "RingGeometry"));
+  const [fire, plume] = meshes.map(m => m.instanceMatrix.array);
   const close = (lhs, rhs) => assert.ok(Math.abs(lhs - rhs) < .00001);
   const age = .14;
-  close(ring[0], 12 + age * 36);
-  close(ring[13], event.ground + 2.8);
   close(fire[5], 23 * (.88 + .18 * Math.sin(1700 * .025 + event.seed)));
   const yaw = (event.seed * 2.13 + age * 1.4) % (2 * Math.PI);
   close(plume[0], (8 + 10 * (.35 + age * 1.15)) * Math.cos(-yaw * .5));
@@ -59,14 +60,13 @@ test("击毁按时间采样，跳转、暂停和换视角不积累动画状态",
   layer.clear();
 });
 
-test("密集击毁沿用三个批次，有容量上限，换肤和退出各释放一次", () => {
+test("密集击毁只用两个批次，有容量上限，换肤和退出各释放一次", () => {
   const parent = new Group(), layer = new EffectsLayer(parent);
   const events = Array.from({ length: MAX_DESTRUCTIONS + 100 }, (_, seed) => ({ ...event, seed }));
   layer.draw(events, 1240, "3d", burst);
   const batch = parent.children[0];
   const meshes = batch.children;
-  assert.equal(meshes.length, 3);
-  assert.equal(meshes.find(m => m.geometry.type === "CircleGeometry").count, MAX_DESTRUCTIONS);
+  assert.deepEqual(meshes.map(m => m.geometry.type), ["DodecahedronGeometry", "OctahedronGeometry"]);
   assert.equal(meshes.find(m => m.geometry.type === "OctahedronGeometry").count, MAX_DESTRUCTIONS * 24);
   const attr = meshes.map(m => m.instanceMatrix);
   for (const t of [1000, 1001, 1250, 1500, 2250, 3000, 4200, 5900]) {
@@ -82,15 +82,15 @@ test("密集击毁沿用三个批次，有容量上限，换肤和退出各释�
   }
   track(batch);
   layer.draw([event], 1240, "3d", classic);
-  assert.equal(disposed.length, 9);
+  assert.equal(disposed.length, 6);
   assert.equal(batch.parent, null);
   assert.equal(parent.children.length, 1);
   assert.equal(parent.children[0].name, "destruction:classic");
   track(parent.children[0]);
   layer.clear();
   layer.clear();
-  assert.equal(disposed.length, 18);
-  assert.equal(new Set(disposed).size, 18);
+  assert.equal(disposed.length, 12);
+  assert.equal(new Set(disposed).size, 12);
   assert.equal(parent.children.length, 0);
 });
 

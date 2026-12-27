@@ -1,5 +1,8 @@
 // 只持有回放的 WebGL 对象，按已取样的帧更新。选中、筛选、点亮与播放时钟均由调用方提供。
 import * as THREE from "three";
+import { getAppearance } from "./appearance";
+import { baseRingGeometry } from "./board/base-ring";
+import { iconTint } from "./icons";
 import type { HeightField } from "./heightfield";
 import type { View } from "./view";
 import { DEFAULT_SUPPLY_R } from "./overlay";
@@ -25,6 +28,7 @@ const MAX_LINES = 1024;
 interface ReplayLayers {
   colors: ReplayColors;
   selectedNetId: number | null;
+  hoveredNetId: number | null;
   filterPlayerId: number | null;
   showSmokes: boolean;
   showSupplies: boolean;
@@ -71,10 +75,10 @@ export class ReplayMeshes {
     this.group.visible = false;
     view.scene.add(this.group);
 
-    // 1. 单位地面精致细环（按玩家分色，贴合标牌底座不喧宾夺主）
-    const uGeo = new THREE.RingGeometry(4.4, 5.9, 36).rotateX(-Math.PI / 2);
-    const uMat = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, transparent: true, opacity: 0.84, depthWrite: false });
-    this.unitMesh = this.pool(uGeo, uMat, MAX_UNITS, 6);
+    // 1. 单位定位细环
+    const uMat = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, transparent: true, opacity: .78, depthWrite: false });
+    this.unitMesh = this.pool(baseRingGeometry(5.9), uMat, MAX_UNITS, 6);
+    this.unitMesh.name = "replay-bases";
 
     // 2. 低模立体高耸棉絮烟幕（与低模树同宗平直着色 + 地面精确 LOS 虚线遮蔽环）
     const sPlane = new THREE.PlaneGeometry(2, 2).rotateX(-Math.PI / 2);
@@ -241,7 +245,7 @@ export class ReplayMeshes {
       if (x != null && y != null && hf.inside(x, y))
         fire.collapse(f.tMs - event.t, event.idx, x, hf.meshHeight(x, y) * e, y, event.footprints);
     }
-    // 3. 单位地面光圈（按玩家分色）+ 空中单位垂线
+    // 3. 悬停、选中与空中投影共用一枚定位环。
     let uIdx = 0;
     let lIdx = 0;
     const pushLine = (
@@ -282,7 +286,6 @@ export class ReplayMeshes {
           fire.flare(f.tMs - flareT[i], i, p.x, ground + p.elev - hf.ground(p.x, p.y), p.y, p.yaw, ground);
         }
       }
-      const pHex = layers.colors.player(u.track.clientId, u.track.team);
       const g = hf.meshHeight(u.x, u.y) * e;
       const alt = Math.max(0, u.elev - hf.ground(u.x, u.y));
       const type = trackUnitDef(u.track)?.type;
@@ -294,20 +297,23 @@ export class ReplayMeshes {
           motion.rotor(hf, e, f.tMs, tr.netId, u.x, u.y, alt);
         }
       }
+      // 低空也标出投影点，机身高于环面后才连接垂线。缺少定义时沿用录像高度判定。
+      const projected = type === "Plane" || type === "Helicopter" ? alt > 0 : !type && alt > 12;
+      const selected = u.track.netId === layers.selectedNetId;
+      if (!projected && !selected && u.track.netId !== layers.hoveredNetId) continue;
+      const tint = iconTint(layers.colors.player(u.track.clientId, u.track.team));
+      const base = g + 2.2 + (u.inBuilding ? hf.building(u.x, u.y) : 0);
       if (uIdx < MAX_UNITS) {
-        dummy.position.set(u.x, g + 2.2, u.y);
+        dummy.position.set(u.x, base, u.y);
         dummy.rotation.set(0, 0, 0);
-        const sc = u.track.netId === layers.selectedNetId ? 1.55 : u.firing ? 1.25 : 1.0;
-        dummy.scale.set(sc, 1, sc);
+        dummy.scale.setScalar(1);
         dummy.updateMatrix();
         this.unitMesh.setMatrixAt(uIdx, dummy.matrix);
-        col.set(u.track.netId === layers.selectedNetId ? "#eab308" : u.firing ? "#fde047" : pHex);
-        this.unitMesh.setColorAt(uIdx, col);
-        uIdx++;
+        this.unitMesh.setColorAt(uIdx++, col.set(selected ? getAppearance().board.accent : tint));
       }
-      if (alt > 12 || (alt > 2.2 && type === "Helicopter")) {
-        const c = col.set(pHex);
-        pushLine(u.x, g + 1, u.y, u.x, g + alt, u.y, c.r * 0.4, c.g * 0.4, c.b * 0.4, c.r, c.g, c.b);
+      if (projected && g + alt > base) {
+        const c = col.set(tint);
+        pushLine(u.x, base, u.y, u.x, g + alt, u.y, c.r * 0.4, c.g * 0.4, c.b * 0.4, c.r, c.g, c.b);
       }
     }
     flush(this.unitMesh, uIdx);
