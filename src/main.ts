@@ -497,6 +497,39 @@ async function start() {
   const mode = h.view ?? prefs.view ?? "2d";
   if (mode === "3d" && room.following === null) setMode("3d");
   plans.ready();
+  if (import.meta.env.DEV) {
+    const { bindAppearance } = await import("./design/controller");
+    const appearance = bindAppearance({
+      refreshEffects() {
+        replay.refreshEffects();
+        view.requestRender();
+      },
+      refreshBoard() {
+        overlay.refreshAppearance();
+        replay.refreshAppearance();
+        view.requestRender();
+      },
+      refreshVegetation() {
+        scenery.refreshVegetation();
+        view.invalidateShadows();
+      },
+    });
+    Object.assign(window, { sbAppearance: appearance });
+    if (location.pathname === "/design") {
+      const { setupGallery } = await import("./design/gallery");
+      setupGallery(appearance, site.catalog, {
+        view,
+        available: () => !!view.hf && !replay.active && !store.room && !store.watchingLecture && !loadingSlug,
+        use3D: () => { if (view.mode !== "3d") setMode("3d"); },
+      }, () => {
+        if (room.following !== null || store.watchingLecture) return false;
+        if (view.mode !== "3d") setMode("3d");
+        const [w, h] = view.hf!.data.info.size;
+        view.flyTo({ mode: "3d", t: readySlug === "black-coast" ? [4500, 3000] : [w / 2, h / 2], o: [0, 465, 470] }, true);
+        return true;
+      });
+    }
+  }
 }
 
 addEventListener("hashchange", () => {

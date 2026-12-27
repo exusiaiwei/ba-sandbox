@@ -1,4 +1,5 @@
 // 回放视图协调地图切换、帧取样、军标、选区和战报。时钟、进度同步与实例绘制独立管理。
+import { renderOverviewCard } from "./shell/overview";
 import { ReplayMeshes } from "./replay-meshes";
 import { FOREST, type RubbleFootprint, type SmokePuff } from "./heightfield";
 import { helicopterEye } from "./helicopter";
@@ -13,15 +14,9 @@ import { bindReplayScene, rebindReplayUnits, replayMap, type ReplayBinding } fro
 import { ReplayCatalogUI, readUnitTable } from "./replay-catalog-ui";
 import { createReplayTimeline, type ReplayTimeline, type ReplayTimelineFrame } from "./replay-timeline";
 import { formatDist, VIEWSHED_PRESETS, type Overlay, type ViewshedPreset } from "./overlay";
-import {
-  applyPlateStatus,
-  buildPlateInnerHtml,
-  describeCrit,
-  ensurePlateDefs,
-  layoutRoofSquads,
-  MAN_ICON_SVG,
-  type PlateStatusCache,
-} from "./plate-hud";
+import { describeCrit } from "./plate-hud";
+import { BoardLayer } from "./board/layer.ts";
+import { createPiece, type Piece } from "./board/renderer.ts";
 import "./plate-hud.css";
 import {
   computeLiveKD,
@@ -103,22 +98,14 @@ export interface ReplayHost {
 export class ReplayPlayer {
   private readonly meshes: ReplayMeshes;
   private fog: TeamFog;
+  private readonly board: BoardLayer<number>;
   private labelPool = new Map<number, {
+    id: number;
     el: HTMLElement;
-    cache: PlateStatusCache;
-    nameLen: number;
+    piece: Piece;
     baseTitle: string;
     statusSig: string;
   }>();
-  private roofPool = new Map<string, {
-    el: HTMLElement;
-    pill: HTMLElement;
-    isStack: boolean;
-    sig: string;
-  }>();
-  private pinnedRoofs = new Set<string>();
-  private hoveredRoof: string | null = null;
-  private roofCloseTimer: number | undefined;
   private supplyPool = new Map<number, HTMLElement>();
   private labelRoot: HTMLElement;
 
@@ -187,7 +174,7 @@ export class ReplayPlayer {
     this.table = new ReplayCatalogUI(() => host.siteEnvironment(), next => this.rebind(next));
 
     this.labelRoot = $("replayLabels");
-    ensurePlateDefs();
+    this.board = new BoardLayer(this.labelRoot, () => this.placeLabels());
     this.bindUI();
     store.beforePlanChange = () => {
       this.cancelLoad();
@@ -362,17 +349,29 @@ export class ReplayPlayer {
     $("rpDrawerBtn").classList.toggle("on", open);
   }
 
-  private clearLabels() {
-    for (const item of this.labelPool.values()) item.el.remove();
-    this.labelPool.clear();
-    for (const item of this.roofPool.values()) item.el.remove();
-    this.roofPool.clear();
-    this.pinnedRoofs.clear();
-    this.hoveredRoof = null;
-    if (this.roofCloseTimer !== undefined) {
-      clearTimeout(this.roofCloseTimer);
-      this.roofCloseTimer = undefined;
+  private clearPieces() {
+    this.board.beginFrame();
+    for (const item of this.labelPool.values()) {
+      item.piece.dispose();
+      item.el.remove();
     }
+    this.labelPool.clear();
+  }
+
+  refreshEffects() {
+    if (!this.replay || !this.frame || !this.view.hf) return;
+    this.meshes.drawEffects(this.view.hf, this.frame);
+    this.view.requestRender();
+  }
+
+  refreshAppearance() {
+    this.clearPieces();
+    this.placeLabels();
+  }
+
+  private clearLabels() {
+    this.clearPieces();
+    this.board.clear();
     for (const el of this.supplyPool.values()) el.remove();
     this.supplyPool.clear();
   }
@@ -1032,25 +1031,11 @@ export class ReplayPlayer {
       el.className = "rlbl";
       el.dataset.nid = String(nid);
       el.style.setProperty("--c", pHex);
-      el.innerHTML = buildPlateInnerHtml(def ? unitIcon(def, colKey, 18, pHex) : "?", esc(name));
+      const piece = createPiece(el, { mode: "replay", icon: def ? unitIcon(def, colKey, 18, pHex) : "?", name });
       const baseTitle = `${name}${pl?.name ? ` · ${pl.name}` : ""}`;
       el.title = baseTitle;
       this.labelRoot.appendChild(el);
-      entry = {
-        el,
-        cache: {
-          hpBucket: 100,
-          stressTier: 0,
-          crit: 0,
-          flankBits: 0,
-          critsEl: el.querySelector<HTMLElement>(".mc-crits"),
-          flankLEl: el.querySelector<HTMLElement>(".mc-flank-l"),
-          flankREl: el.querySelector<HTMLElement>(".mc-flank-r"),
-        },
-        nameLen: name.length,
-        baseTitle,
-        statusSig: "",
-      };
+      entry = { id: nid, el, piece, baseTitle, statusSig: "" };
       this.labelPool.set(nid, entry);
     }
     return entry;
@@ -1063,18 +1048,16 @@ export class ReplayPlayer {
   }
 
   private updateUnitPlateStatus(
-    entry: { el: HTMLElement; cache: PlateStatusCache; baseTitle: string; statusSig: string },
+    entry: { el: HTMLElement; piece: Piece; baseTitle: string; statusSig: string },
     u: SampledUnit,
     def: UnitDef | undefined,
   ) {
     const allowCrits = def?.type !== "Infantry";
     const inForest = this.isUnitInForest(u, def);
     const flareTier = def && (def.type === "Helicopter" || def.type === "Plane") ? u.flareTier : 0;
-    applyPlateStatus(entry.el, u.hpPct, u.stressPct, u.crit, entry.cache, allowCrits, {
-      inForest,
-      ifvSupplyTier: u.ifvSupplyTier,
-      flareTier,
-      ammoTier: u.ammoTier,
+    entry.piece.update({
+      hpPct: u.hpPct, stressPct: u.stressPct, crit: allowCrits ? u.crit : 0,
+      flank: { inForest, ifvSupplyTier: u.ifvSupplyTier, flareTier, ammoTier: u.ammoTier },
     });
     const men = squadAliveMen(def, u.hp, u.track.maxHp);
     const hpRounded = u.track.maxHp > 0 ? Math.round(u.hp) : -1;
@@ -1114,9 +1097,8 @@ export class ReplayPlayer {
     const compact = mpp > 4.2;
     const brief = document.body.classList.contains("brief");
     // 深色模式下，近景保留不重叠的文字，兵牌始终保留。使用投影坐标，避免逐帧读取 DOM 尺寸。
-    const nameBoxes: { x: number; y: number; half: number }[] = [];
-    const visibleUnits = new Set<number>();
-    const visibleRoofs = new Set<string>();
+    const nameBoxes: { left: number; right: number; top: number; bottom: number }[] = [];
+    this.board.beginFrame();
 
     interface RoofMember {
       u: SampledUnit;
@@ -1130,6 +1112,7 @@ export class ReplayPlayer {
       items: RoofMember[];
     }
     const roofBuckets = new Map<string, RoofBucket>();
+    const counts = new Map<number, number>();
     const standalone: { u: SampledUnit; def: UnitDef | undefined; visState: "show" | "ghost" }[] = [];
 
     for (const u of this.frame.units) {
@@ -1148,24 +1131,18 @@ export class ReplayPlayer {
             roofBuckets.set(key, bucket);
           }
           bucket.items.push({ u, def, visState });
+          counts.set(b.idx, (counts.get(b.idx) ?? 0) + 1);
           continue;
         }
       }
       standalone.push({ u, def, visState });
     }
 
-    // 单队驻楼并入常规单个标牌渲染；≥2 队按楼顶归组（2 队紧凑并排，≥3 队默认叠牌）
-    const multiTeamBuildings = new Set<number>();
-    const multiCountByBld = new Map<number, number>();
-    for (const bucket of roofBuckets.values()) {
-      if (bucket.items.length >= 2) {
-        const prev = multiCountByBld.get(bucket.b.idx) ?? 0;
-        multiCountByBld.set(bucket.b.idx, prev + 1);
-        if (prev >= 1) multiTeamBuildings.add(bucket.b.idx);
-      } else {
-        const only = bucket.items[0];
-        standalone.push(only);
-      }
+    // 仅一班驻楼时维持普通显示。多阵营同时驻楼也纳入同一套避让。
+    for (const [key, { b, items }] of roofBuckets) {
+      if (counts.get(b.idx) !== 1) continue;
+      standalone.push(items[0]);
+      roofBuckets.delete(key);
     }
 
     const placeStandalone = (u: SampledUnit, def: UnitDef | undefined, visState: "show" | "ghost") => {
@@ -1175,215 +1152,49 @@ export class ReplayPlayer {
       const p = this.view.project(u.x, u.y, raised ? alt / this.view.exag + 6 : 6);
       if (!(p.visible && p.x > -40 && p.y > -40 && p.x < w + 40 && p.y < h + 40)) return;
 
-      visibleUnits.add(nid);
       const entry = this.ensureUnitPlate(u, def);
       this.updateUnitPlateStatus(entry, u, def);
-      const { el } = entry;
-      const dimmed = this.filterPlayerId !== null && u.track.clientId !== this.filterPlayerId;
-      const sel = nid === this.selectedNetId;
-      el.style.display = "";
-      el.style.transform = `translate(${p.x.toFixed(1)}px, ${p.y.toFixed(1)}px)`;
-      el.classList.remove("roof-member", "roof-lead", "roof-stacked");
-      delete el.dataset.roofKey;
-      el.style.removeProperty("--stack-idx");
-      el.classList.toggle("sel", sel);
-      el.classList.toggle("fire", u.firing);
-      el.classList.toggle("dim", dimmed);
-      el.classList.toggle("unspotted", visState === "ghost");
-      let hideName = !this.showUnitNames || (compact && (brief || !u.firing));
-      if (brief && !hideName) {
-        const half = Math.max(24, entry.nameLen * 3.2 + 6);
-        hideName = !sel && nameBoxes.some(b => Math.abs(p.y - b.y) < 19 && Math.abs(p.x - b.x) < half + b.half);
-        if (!hideName) nameBoxes.push({ x: p.x, y: p.y, half });
+      const selected = nid === this.selectedNetId;
+      const solo = u.inBuilding && def?.type === "Infantry";
+      let hideName = !solo && (!this.showUnitNames || (compact && (brief || !u.firing)));
+      if (brief && !solo && !hideName) {
+        const { nameBounds } = entry.piece.measure(false);
+        if (nameBounds) {
+          const left = p.x + nameBounds.x, right = left + nameBounds.width;
+          const top = p.y + nameBounds.y, bottom = top + nameBounds.height;
+          hideName = !selected && nameBoxes.some(b => top < b.bottom && bottom > b.top && left < b.right && right > b.left);
+          if (!hideName) nameBoxes.push({ left, right, top, bottom });
+        }
       }
-      el.classList.toggle("compact", !sel && hideName);
+      entry.piece.update({
+        selected, compact: !selected && hideName, ghost: visState === "ghost", firing: u.firing,
+        dimmed: this.filterPlayerId !== null && u.track.clientId !== this.filterPlayerId,
+      });
+      this.board.place(entry, p.x, p.y, { compact: !selected && hideName, solo });
     };
 
-    for (const item of standalone) {
-      placeStandalone(item.u, item.def, item.visState);
-    }
+    for (const item of standalone) placeStandalone(item.u, item.def, item.visState);
 
-    for (const bucket of roofBuckets.values()) {
-      const { key, b, team, items } = bucket;
-      if (items.length < 2) continue;
+    for (const { key, b, team, items } of roofBuckets.values()) {
       const roofH = b.standH > 0 ? b.standH : Math.max(4, b.destroyed ? b.ruinH : b.intactH);
       const p = this.view.project(b.x, b.y, roofH / this.view.exag + 6);
       if (!(p.visible && p.x > -90 && p.y > -90 && p.x < w + 90 && p.y < h + 90)) continue;
-
-      // 若同一栋楼里红蓝双方同时各驻 ≥2 队，将后一方屋顶标牌整体上抬，互不遮挡
-      const teamLift = multiTeamBuildings.has(b.idx) && team === 1 ? 48 : 0;
-      const rx = p.x;
-      const ry = p.y - teamLift;
-
-      // 选出顶层主队：优先选中队，其次受压/战损最重队（同分按 netId 稳定排序）
-      let leadIdx = 0;
-      let bestScore = -1;
-      let anySel = false;
-      let allDim = true;
-      let allGhost = true;
-      let totalAlive = 0;
-      let totalMax = 0;
-      for (let i = 0; i < items.length; i++) {
-        const it = items[i];
-        const isSel = it.u.track.netId === this.selectedNetId;
-        if (isSel) anySel = true;
-        if (this.filterPlayerId === null || it.u.track.clientId === this.filterPlayerId) allDim = false;
-        if (it.visState !== "ghost") allGhost = false;
-        const men = squadAliveMen(it.def, it.u.hp, it.u.track.maxHp);
-        if (men) { totalAlive += men[0]; totalMax += men[1]; }
-        const sc = isSel ? 1e9 : it.u.stressPct * 2 + (100 - it.u.hpPct);
-        if (sc > bestScore || (sc === bestScore && it.u.track.netId < items[leadIdx].u.track.netId)) {
-          bestScore = sc;
-          leadIdx = i;
-        }
-      }
-
-      const isStack = items.length >= 3;
-      const expanded = !isStack || this.pinnedRoofs.has(key) || this.hoveredRoof === key;
-      const hiddenAlert = isStack && !expanded && items.some((it, idx) =>
-        idx !== leadIdx && (it.u.hpPct < 99.5 || it.u.stressPct >= 50),
-      );
-
-      // 计算展开排布（仅当 2 队或 ≥3 队展开态）
-      const entries = items.map((it) => {
-        const entry = this.ensureUnitPlate(it.u, it.def);
-        this.updateUnitPlateStatus(entry, it.u, it.def);
-        return entry;
-      });
-
-      let roofSpan = 82;
-      if (!isStack || expanded) {
-        const widths = items.map((it, idx) => {
-          const isSel = it.u.track.netId === this.selectedNetId;
-          const hideName = !this.showUnitNames || (compact && !isStack && (brief || !it.u.firing));
-          return !isSel && hideName ? 54 : Math.max(54, Math.min(88, entries[idx].nameLen * 6.2 + 10));
-        });
-        const layout = layoutRoofSquads(widths, leadIdx, 6, 48);
-        roofSpan = layout.span;
-        for (const slot of layout.slots) {
-          const it = items[slot.idx];
-          const entry = entries[slot.idx];
-          const nid = it.u.track.netId;
-          const isSel = nid === this.selectedNetId;
-          const dimmed = this.filterPlayerId !== null && it.u.track.clientId !== this.filterPlayerId;
-          visibleUnits.add(nid);
-          const { el } = entry;
-          el.style.display = "";
-          el.style.transform = `translate(${(rx + slot.x).toFixed(1)}px, ${(ry - 26 - slot.rise).toFixed(1)}px)`;
-          el.classList.add("roof-member");
-          el.classList.toggle("roof-lead", slot.idx === leadIdx);
-          el.classList.remove("roof-stacked");
-          el.style.removeProperty("--stack-idx");
-          if (isStack) el.dataset.roofKey = key;
-          else delete el.dataset.roofKey;
-          el.classList.toggle("sel", isSel);
-          el.classList.toggle("fire", it.u.firing);
-          el.classList.toggle("dim", dimmed);
-          el.classList.toggle("unspotted", it.visState === "ghost");
-          const hideName = !this.showUnitNames || (compact && !isStack && (brief || !it.u.firing));
-          el.classList.toggle("compact", !isSel && hideName);
-        }
-      } else {
-        // ≥3 队折叠叠牌：主队居中，后排最多 2 张轻叠虚影（其余隐藏至展开）
-        const leadItem = items[leadIdx];
-        const leadEntry = entries[leadIdx];
-        const leadNid = leadItem.u.track.netId;
-        const leadSel = leadNid === this.selectedNetId;
-        visibleUnits.add(leadNid);
-        leadEntry.el.style.display = "";
-        leadEntry.el.style.transform = `translate(${rx.toFixed(1)}px, ${(ry - 26).toFixed(1)}px)`;
-        leadEntry.el.classList.add("roof-member", "roof-lead");
-        leadEntry.el.classList.remove("roof-stacked");
-        leadEntry.el.dataset.roofKey = key;
-        leadEntry.el.style.removeProperty("--stack-idx");
-        leadEntry.el.classList.toggle("sel", leadSel);
-        leadEntry.el.classList.toggle("fire", leadItem.u.firing);
-        leadEntry.el.classList.toggle("dim", allDim);
-        leadEntry.el.classList.toggle("unspotted", leadItem.visState === "ghost");
-        leadEntry.el.classList.toggle("compact", !leadSel && (!this.showUnitNames || (compact && brief)));
-
-        let stackSlot = 0;
-        for (let i = 0; i < items.length; i++) {
-          if (i === leadIdx) continue;
-          stackSlot++;
-          if (stackSlot > 2) continue;
-          const it = items[i];
-          const entry = entries[i];
-          visibleUnits.add(it.u.track.netId);
-          entry.el.style.display = "";
-          entry.el.style.transform = `translate(${(rx + stackSlot * 6).toFixed(1)}px, ${(ry - 26 - stackSlot * 3.5).toFixed(1)}px)`;
-          entry.el.classList.add("roof-member", "roof-stacked");
-          entry.el.classList.remove("roof-lead", "sel", "fire", "compact");
-          delete entry.el.dataset.roofKey;
-          entry.el.style.setProperty("--stack-idx", String(stackSlot));
-          entry.el.classList.toggle("dim", allDim);
-          entry.el.classList.toggle("unspotted", it.visState === "ghost");
-        }
-      }
-
-      // 更新独立底托人数/叠牌微徽（.rroof）
-      visibleRoofs.add(key);
-      let rEntry = this.roofPool.get(key);
-      if (!rEntry) {
-        const el = document.createElement("div");
-        el.className = "rroof";
-        const pill = document.createElement(isStack ? "button" : "span");
-        if (isStack) (pill as HTMLButtonElement).type = "button";
-        pill.className = "roof-pill";
-        el.appendChild(pill);
-        this.labelRoot.appendChild(el);
-        rEntry = { el, pill, isStack, sig: "" };
-        this.roofPool.set(key, rEntry);
-      } else if (rEntry.isStack !== isStack) {
-        const pill = document.createElement(isStack ? "button" : "span");
-        if (isStack) (pill as HTMLButtonElement).type = "button";
-        pill.className = "roof-pill";
-        rEntry.pill.replaceWith(pill);
-        rEntry.pill = pill;
-        rEntry.isStack = isStack;
-        rEntry.sig = "";
-      }
-      const leadHex = this.colors.player(items[leadIdx].u.track.clientId, team);
-      rEntry.el.style.display = "";
-      rEntry.el.style.setProperty("--c", leadHex);
-      rEntry.el.style.setProperty("--roof-span", `${Math.round(roofSpan)}px`);
-      rEntry.el.style.transform = `translate(${rx.toFixed(1)}px, ${ry.toFixed(1)}px)`;
-      if (isStack) rEntry.el.dataset.roofKey = key;
-      else delete rEntry.el.dataset.roofKey;
-      rEntry.el.classList.toggle("sel", anySel);
-      rEntry.el.classList.toggle("expanded", isStack && expanded);
-      rEntry.el.classList.toggle("dim", allDim);
-      rEntry.el.classList.toggle("unspotted", allGhost);
-      rEntry.pill.classList.toggle("has-alert", hiddenAlert);
-      const pillSig = `${isStack ? 1 : 0}|${items.length}|${totalAlive}|${totalMax}`;
-      if (pillSig !== rEntry.sig) {
-        rEntry.sig = pillSig;
-        if (isStack) {
-          rEntry.pill.innerHTML = totalMax > 0
-            ? `<b>×${items.length}</b><i></i><span>${MAN_ICON_SVG}${totalAlive}</span>`
-            : `<b>×${items.length}</b>`;
-          rEntry.pill.title = totalMax > 0
-            ? `同楼 ${items.length} 队 · 总兵力 ${totalAlive}/${totalMax} 人 · 悬停展开，点击固定/收起`
-            : `同楼 ${items.length} 队 · 悬停展开，点击固定/收起`;
-        } else {
-          rEntry.pill.innerHTML = totalMax > 0
-            ? `<span>${MAN_ICON_SVG}${totalAlive}</span>`
-            : `<b>×${items.length}</b>`;
-          rEntry.pill.title = totalMax > 0
-            ? `同楼 ${items.length} 队 · 总兵力 ${totalAlive}/${totalMax} 人`
-            : `同楼 ${items.length} 队`;
-        }
-      }
+      this.board.placeRoof(key, b.idx, p.x, p.y, items.map(({ u, def, visState }) => {
+        const entry = this.ensureUnitPlate(u, def);
+        this.updateUnitPlateStatus(entry, u, def);
+        const men = squadAliveMen(def, u.hp, u.track.maxHp);
+        const selected = u.track.netId === this.selectedNetId;
+        return {
+          id: entry.id, el: entry.el, piece: entry.piece, selected, firing: u.firing,
+          dimmed: this.filterPlayerId !== null && u.track.clientId !== this.filterPlayerId,
+          ghost: visState === "ghost", alert: u.hpPct < 99.5 || u.stressPct >= 50,
+          color: this.colors.player(u.track.clientId, team), men: men?.[0] ?? 0, maxMen: men?.[1] ?? 0,
+        };
+      }));
     }
-
-    for (const [nid, entry] of this.labelPool) {
-      if (!visibleUnits.has(nid)) entry.el.style.display = "none";
-    }
-    for (const [key, rEntry] of this.roofPool) {
-      if (!visibleRoofs.has(key)) {
-        rEntry.el.style.display = "none";
-        if (this.hoveredRoof === key) this.hoveredRoof = null;
-      }
+    this.board.endFrame();
+    for (const { el } of this.labelPool.values()) {
+      if (!this.board.has(el)) el.style.display = "none";
     }
 
     // 活跃补给堆 HTML 徽标（显示实时剩余补给点）
@@ -1827,42 +1638,9 @@ export class ReplayPlayer {
           <div><b>#${r.header.fightId}</b> · ${esc(r.header.lobbyType || "对局")}${r.header.eloLow ? ` · Elo ${r.header.eloLow}–${r.header.eloHigh}` : ""}</div>
           <div class="sub" title="${esc(smTip)}">全场 · 补给${r.supplies.length} · 烟幕${r.smokes.length} · 拆楼${r.stats.buildingDestroys}</div>
         </div>
-        <div class="rp-kd-card">
-          <div class="rp-kd-head">
-            <div class="rp-kd-title">
-              <b>全局战况</b>
-              <span id="rpKdMeta">—</span>
-            </div>
-            <div class="rp-kd-seg" role="group" aria-label="统计区间">
-              <button type="button" class="${this.kdScope === "live" ? "on" : ""}" data-scope="live">实时</button>
-              <button type="button" class="${this.kdScope === "full" ? "on" : ""}" data-scope="full">全场</button>
-            </div>
-          </div>
-          <div class="rp-totals" id="rpTotals"></div>
-          <table class="rp-vs" aria-label="双方单位数量和点数">
-            <thead><tr><th class="t0">${this.colors.name(0)}</th><th>数量 / 点</th><th class="t1">${this.colors.name(1)}</th></tr></thead>
-            <tbody>
-              ${[
-                ["Alive", "AlivePts", "在场", "出动后仍在场的单位，含搭载中的单位。点数按出动时的价值计算。"],
-                ["Kills", "KillPts", "击毁", "可归属本方的对敌击毁，按目标价值计点。"],
-                ["Losses", "LossPts", "损失", "包含误伤和击毁者不明的损失。"],
-              ].map(([key, points, label, tip]) => `<tr title="${tip}">
-                <td><b id="rpTeam0${key}"></b> / <span id="rpTeam0${points}"></span></td>
-                <th scope="row">${label}</th>
-                <td><b id="rpTeam1${key}"></b> / <span id="rpTeam1${points}"></span></td>
-              </tr>`).join("")}
-              <tr title="出动按次数累计。离场包括已退还和其他未记战损的移除。"><td id="rpTeam0Sorties"></td><th scope="row">出动 / 离场</th><td id="rpTeam1Sorties"></td></tr>
-              <tr title="对敌击毁点数除以本方损失点数"><td id="rpTeam0Ratio"></td><th scope="row">点数 K/D</th><td id="rpTeam1Ratio"></td></tr>
-              <tr><td class="t0" id="rpTeam0Share"></td><th scope="row">击毁点占比</th><td class="t1" id="rpTeam1Share"></td></tr>
-            </tbody>
-          </table>
-          <div class="rp-kd-track empty" id="rpKdTrack">
-            <div class="rp-kd-a" id="rpKdBarA" style="width:50%"></div>
-            <div class="rp-kd-b"></div>
-            <i class="rp-kd-mid" aria-hidden="true"></i>
-          </div>
-          ${r.capCount > 0 ? `<div class="rp-cap-strip" id="rpCapStrip"></div>` : ""}
-        </div>
+        ${renderOverviewCard({
+          scope: this.kdScope, teamA: this.colors.name(0), teamB: this.colors.name(1), showCaps: r.capCount > 0,
+        })}
         ${this.filterPlayerId !== null ? `<button type="button" class="rp-clear-filter" id="rpClearFilter">已筛选单人视角 · 点击恢复全员</button>` : ""}
         ${(this.teamView === "all" ? this.colors.own : this.teamView) === 1
           ? `${renderTeam(this.colors.name(1), "t1", bravos)}${renderTeam(this.colors.name(0), "t0", alphas)}`
@@ -2175,24 +1953,10 @@ export class ReplayPlayer {
     // 点选回放中的单位图标 / 驻楼叠牌徽标（绘图模式下由 passthrough 放行画笔）
     this.labelRoot.addEventListener("pointerdown", (e) => {
       if (e.button !== 0) return;
-      const target = e.target as HTMLElement;
-      const roofBtn = target.closest<HTMLButtonElement>("button.roof-pill");
-      if (roofBtn) {
-        const key = roofBtn.closest<HTMLElement>("[data-roof-key]")?.dataset.roofKey;
-        if (key) {
-          e.preventDefault();
-          e.stopPropagation();
-          if (this.pinnedRoofs.has(key)) this.pinnedRoofs.delete(key);
-          else this.pinnedRoofs.add(key);
-          this.placeLabels();
-        }
-        return;
-      }
-      const el = target.closest<HTMLElement>(".rlbl");
-      if (!el) return;
+      const nid = this.board.target(e);
+      if (nid === undefined) return;
       e.preventDefault();
       e.stopPropagation();
-      const nid = Number(el.dataset.nid);
       this.selectUnit(this.selectedNetId === nid ? null : nid);
     });
 
@@ -2210,34 +1974,6 @@ export class ReplayPlayer {
     });
     this.view.canvas.addEventListener("pointercancel", () => {
       groundDown = null;
-    });
-
-    // 驻楼 ≥3 队叠牌悬停展开 / 延迟收起（全事件委托，60fps 零监听器分配）
-    this.labelRoot.addEventListener("pointerover", (e) => {
-      const key = (e.target as HTMLElement).closest<HTMLElement>("[data-roof-key]")?.dataset.roofKey ?? null;
-      if (!key) return;
-      if (this.roofCloseTimer !== undefined) {
-        clearTimeout(this.roofCloseTimer);
-        this.roofCloseTimer = undefined;
-      }
-      if (this.hoveredRoof !== key) {
-        this.hoveredRoof = key;
-        this.placeLabels();
-      }
-    });
-    this.labelRoot.addEventListener("pointerout", (e) => {
-      if (!this.hoveredRoof) return;
-      const key = this.hoveredRoof;
-      const nextKey = (e.relatedTarget as HTMLElement | null)?.closest<HTMLElement>("[data-roof-key]")?.dataset.roofKey ?? null;
-      if (nextKey === key) return;
-      if (this.roofCloseTimer !== undefined) clearTimeout(this.roofCloseTimer);
-      this.roofCloseTimer = window.setTimeout(() => {
-        this.roofCloseTimer = undefined;
-        if (this.hoveredRoof === key) {
-          this.hoveredRoof = null;
-          this.placeLabels();
-        }
-      }, 220);
     });
   }
 }

@@ -132,9 +132,10 @@ test("回放绘制按图层和点亮结果更新实例，退出清空烟幕、�
     showSmokes: true, showSupplies: true, hideUnit: () => false, hideSupply: () => false,
   };
   meshes.group.visible = true;
-  const pools = meshes.group.children.filter(m => m.isInstancedMesh);
   const lines = meshes.group.children.find(m => m.isLineSegments);
   meshes.draw(hf, frame, {}, layers);
+  const pools = [];
+  meshes.group.traverse(m => { if (m.isInstancedMesh) pools.push(m); });
   assert.equal(pools.length, 10);
   assert.ok(pools.every(m => m.count === 1 && m.instanceMatrix.array.slice(0, 16).every(Number.isFinite)));
   assert.equal(lines.geometry.drawRange.count, 2);

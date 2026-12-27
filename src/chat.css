@@ -13,21 +13,8 @@
   color: var(--accent-ink);
   box-shadow: 0 0 0 2px var(--surface-solid);
 }
-body { --chat-height: min(390px, calc(100dvh - 138px)); }
-body:has(:is(#unitCard, #replayCard):not([hidden])) {
-  --chat-height: clamp(264px, 40dvh, 336px);
-}
-body:has(#chatPanel:not([hidden])) :is(#unitCard, #replayCard) {
-  max-height: max(100px, calc(100dvh - 140px - var(--chat-height)));
-}
 #chatPanel {
-  position: fixed;
-  z-index: 18;
-  bottom: 64px;
-  right: var(--sp-3);
-  width: min(280px, calc(100vw - 78px));
-  height: var(--chat-height);
-  max-height: calc(100dvh - 130px);
+  container: chat / size;
   display: flex;
   flex-direction: column;
   background: var(--panel-bg);
@@ -36,7 +23,6 @@ body:has(#chatPanel:not([hidden])) :is(#unitCard, #replayCard) {
   box-shadow: var(--shadow-pop);
   backdrop-filter: blur(14px);
   animation: pop-in 150ms ease-out;
-  overflow: hidden;
 }
 #chatPanel header {
   display: flex;
@@ -137,7 +123,6 @@ body:has(#chatPanel:not([hidden])) :is(#unitCard, #replayCard) {
   #chatBtn { padding: 0 7px; }
 }
 @media (max-width: 860px) {
-  #chatPanel { width: min(280px, calc(100vw - 24px)); }
   #hudActions .pill-btn { padding: 0 6px; }
 }
 
@@ -166,7 +151,23 @@ body:has(#chatPanel:not([hidden])) :is(#unitCard, #replayCard) {
   font-weight: 600;
 }
 #replyEditor small { margin-top: 7px; color: var(--muted); font-size: 11px; }
-@media (max-height: 630px) {
+@container chat (height < 270px) {
+  .chat-stream { min-height: 46px; }
   #chatQuick { max-height: 55px; }
   .chat-compose { padding-block: 5px; }
+}
+@container chat (height < 225px) {
+  #chatQuick { max-height: 25px; }
+  .chat-stream { min-height: 30px; }
+}
+@container chat (height < 180px) {
+  .chat-compose { display: flex; flex-direction: column; }
+  .chat-entry { order: -1; margin: 0 0 5px; }
+  .chat-stream { min-height: 20px; }
+  #chatEmpty span { display: none; }
+}
+@container chat (height < 115px) {
+  #chatPanel header { padding-block: 0; }
+  .chat-compose { padding-block: 2px; }
+  .chat-stream { min-height: 18px; }
 }

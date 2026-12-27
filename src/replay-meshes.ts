@@ -5,10 +5,9 @@ import type { View } from "./view";
 import { DEFAULT_SUPPLY_R } from "./overlay";
 import { teamColor, type ReplayColors, type Team } from "./replay-colors";
 import { trackUnitDef, type ParsedReplay, type ReplayFrame, type ReplayUnitTrack } from "./replay";
+import { EffectsLayer, MAX_DESTRUCTIONS, type Destruction } from "./effects/layer.ts";
 import { smokeRingTexture } from "./smoke-tex";
 import {
-  dioramaFireGeometry,
-  dioramaPlumeGeometry,
   dioramaSmokeGeometry,
   dioramaSupplyBeaconGeometry,
   dioramaSupplyGeometry,
@@ -19,7 +18,6 @@ import {
 const MAX_UNITS = 512;
 const MAX_SMOKES = 256;
 const MAX_SUPPLIES = 128;
-const MAX_KILLS = 64;
 const MAX_LINES = 1024;
 
 interface ReplayLayers {
@@ -50,9 +48,8 @@ export class ReplayMeshes {
   private readonly supplyFillMesh: THREE.InstancedMesh;
   private readonly supplyPileMesh: THREE.InstancedMesh;
   private readonly supplyBeaconMesh: THREE.InstancedMesh;
-  private readonly killMesh: THREE.InstancedMesh;
-  private readonly killFireMesh: THREE.InstancedMesh;
-  private readonly killPlumeMesh: THREE.InstancedMesh;
+  private readonly effects = new EffectsLayer(this.group);
+  private readonly events: Destruction[] = [];
   private readonly lineGeo: THREE.BufferGeometry;
   private readonly linePos = new Float32Array(MAX_LINES * 6);
   private readonly lineCol = new Float32Array(MAX_LINES * 6);
@@ -101,37 +98,7 @@ export class ReplayMeshes {
     const sbMat = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, transparent: true, opacity: 0.78, depthWrite: false });
     this.supplyBeaconMesh = this.pool(dioramaSupplyBeaconGeometry(), sbMat, MAX_SUPPLIES, 5);
 
-    // 4. 击杀闪环 + 低模棱面爆燃火簇 + 升腾炭灰黑烟豆
-    const kGeo = new THREE.RingGeometry(0.72, 1.0, 28).rotateX(-Math.PI / 2);
-    const kMat = new THREE.MeshBasicMaterial({
-      color: 0xffc857,
-      transparent: true,
-      opacity: 0.78,
-      side: THREE.DoubleSide,
-      depthWrite: false,
-    });
-    this.killMesh = this.pool(kGeo, kMat, MAX_KILLS, 8);
-
-    const kfMat = new THREE.MeshBasicMaterial({
-      vertexColors: true,
-      transparent: true,
-      opacity: 0.94,
-      depthWrite: false,
-    });
-    this.killFireMesh = this.pool(dioramaFireGeometry(), kfMat, MAX_KILLS, 9);
-
-    const kpMat = new THREE.MeshStandardMaterial({
-      vertexColors: true,
-      flatShading: true,
-      roughness: 0.98,
-      metalness: 0,
-      transparent: true,
-      opacity: 0.78,
-      depthWrite: false,
-    });
-    this.killPlumeMesh = this.pool(dioramaPlumeGeometry(), kpMat, MAX_KILLS, 8);
-
-    // 5. 弹道 / 导弹尾迹 / 空中单位高度垂线
+    // 4. 弹道 / 导弹尾迹 / 空中单位高度垂线
     this.lineGeo = new THREE.BufferGeometry();
     this.lineGeo.setAttribute("position", new THREE.BufferAttribute(this.linePos, 3));
     this.lineGeo.setAttribute("color", new THREE.BufferAttribute(this.lineCol, 3));
@@ -157,6 +124,8 @@ export class ReplayMeshes {
 
   clear() {
     this.group.visible = false;
+    this.events.length = 0;
+    this.effects.clear();
     for (const mesh of this.pools) mesh.count = 0;
     this.lineGeo.setDrawRange(0, 0);
   }
@@ -165,7 +134,7 @@ export class ReplayMeshes {
     this.drawSmokes(hf, frame, layers);
     this.drawSupplies(hf, frame, layers);
     this.drawUnitsAndTracers(hf, frame, replay, layers);
-    this.drawKills(hf, frame);
+    this.drawEffects(hf, frame);
   }
 
   private drawSmokes(hf: HeightField, f: ReplayFrame, layers: ReplayLayers) {
@@ -335,52 +304,17 @@ export class ReplayMeshes {
     this.lineGeo.setDrawRange(0, lIdx * 2);
   }
 
-  private drawKills(hf: HeightField, f: ReplayFrame) {
-    const { dummy } = this;
-    const e = this.view.exag;
-    const is3d = this.view.mode === "3d";
-    // 5. 阵亡爆燃（扩散金环 + 低模棱面火簇 + 升腾低模黑烟豆）
-    let kIdx = 0;
-    let kfIdx = 0;
-    for (const k of f.recentKills) {
-      if (kIdx >= MAX_KILLS || !hf.inside(k.x, k.y)) continue;
-      const age = Math.max(0, Math.min(1, (f.tMs - k.t) / 5000));
-      const gy = hf.meshHeight(k.x, k.y) * e;
-      const rad = 12 + age * 36;
-      dummy.position.set(k.x, gy + 2.8, k.y);
-      dummy.rotation.set(0, 0, 0);
-      dummy.scale.set(rad, 1, rad);
-      dummy.updateMatrix();
-      this.killMesh.setMatrixAt(kIdx, dummy.matrix);
-      kIdx++;
-
-      // 前 3.2 秒低模尖焰爆燃脉动，随后渐隐；整段 5 秒伴有低模黑烟豆缓缓抬升
-      const flameEnv = age < 0.14 ? age / 0.14 : Math.max(0, 1 - (age - 0.14) / 0.56);
-      const flicker = 0.88 + 0.18 * Math.sin(f.tMs * 0.025 + k.victimNetId);
-      const fXZ = Math.max(0.01, (6 + 9 * flameEnv) * flicker);
-      const fY = is3d ? Math.max(0.01, (9 + 14 * flameEnv) * flicker) : 1.2;
-      const yaw = (k.victimNetId * 2.13 + age * 1.4) % (Math.PI * 2);
-      if (flameEnv > 0.02) {
-        dummy.position.set(k.x, gy + 0.5, k.y);
-        dummy.rotation.set(0, yaw, 0);
-        dummy.scale.set(fXZ, fY, fXZ);
-        dummy.updateMatrix();
-        this.killFireMesh.setMatrixAt(kfIdx, dummy.matrix);
-        kfIdx++;
-      }
-
-      const plumeGrow = Math.min(1, 0.35 + age * 1.15);
-      const plumeFade = age > 0.72 ? Math.max(0.05, 1 - (age - 0.72) / 0.28) : 1;
-      const pXZ = (8 + 10 * plumeGrow) * plumeFade;
-      const pY = is3d ? (12 + 24 * age) * plumeFade : 1.5;
-      dummy.position.set(k.x, gy + 1.5 + (is3d ? age * 8 : 0), k.y);
-      dummy.rotation.set(0, -yaw * 0.5, 0);
-      dummy.scale.set(pXZ, pY, pXZ);
-      dummy.updateMatrix();
-      this.killPlumeMesh.setMatrixAt(kIdx - 1, dummy.matrix);
+  /** 沿用回放已公开的击毁事件，不从射击终点或伤害量推断命中。 */
+  drawEffects(hf: HeightField, frame: ReplayFrame) {
+    this.events.length = 0;
+    for (const k of frame.recentKills) {
+      if (!hf.inside(k.x, k.y)) continue;
+      this.events.push({
+        kind: "destruction", atMs: k.t, seed: k.victimNetId,
+        x: k.x, z: k.y, ground: hf.meshHeight(k.x, k.y) * this.view.exag,
+      });
+      if (this.events.length === MAX_DESTRUCTIONS) break;
     }
-    flush(this.killMesh, kIdx);
-    flush(this.killFireMesh, kfIdx);
-    flush(this.killPlumeMesh, kIdx);
+    this.effects.draw(this.events, frame.tMs, this.view.mode);
   }
 }

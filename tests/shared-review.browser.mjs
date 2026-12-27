@@ -64,7 +64,13 @@ async function exercise() {
   await planner.evaluate(() => sb.editor.add({ map: "ignalina-powerplant", type: "unit", color: "own",
     unitId: 57, mods: { 814: 3346 }, pts: [[3222, 3300]] }));
   await Promise.all([speaker, guest, old].map(p => wait(p, () => sb.store.marks.size === 1)));
+  await Promise.all([planner, speaker, guest].map(p => wait(p, () => !!window.sbAppearance)));
   const before = await plan(planner);
+  await planner.evaluate(() => sbAppearance.use(["board"]));
+  await guest.evaluate(() => sbAppearance.use(["shell"]));
+  assert.deepEqual(await plan(planner), before);
+  assert.ok(await speaker.evaluate(() => sbAppearance.current().board.renderer === "classic"));
+  assert.ok(await planner.evaluate(() => sbAppearance.current().shell.surface === "classic"));
   await old.evaluate(() => {
     sb.store.provider.disconnect();
     sb.editor.add({ type: "mark", color: "own", map: "ignalina-powerplant", pts: [[10, 10]], label: "offline" });
@@ -150,16 +156,38 @@ async function exercise() {
   await wait(guest, () => sb.store.provider.synced && sb.store.watchingLecture && sb.replay.tMs === 190000);
   await click(guest, "memberRetry");
   await wait(guest, () => !sb.replay.pending && sb.store.marks.size === 2 && sb.replay.tMs === 190000);
-  const late = await client();
-  await joined(late, first);
-  await wait(late, () => sb.replay.tMs === 190000 && sb.store.watchingLecture);
-  await late.close();
+  // 五个在线浏览器共享同一时间轴。两个迟到者分别使用不同的外观和屏幕宽度。
+  const [late, small] = await Promise.all([client(), client()]);
+  await small.setViewportSize({ width: 390, height: 844 });
+  for (const p of [late, small]) {
+    await joined(p, first);
+    await wait(p, () => window.sbAppearance && sb.replay.tMs === 190000 && sb.store.watchingLecture);
+  }
+  await late.evaluate(() => sbAppearance.use(["vegetation"]));
+  await small.evaluate(() => sbAppearance.use(["board", "shell"]));
+  await wait(speaker, () => document.querySelectorAll(".member-row").length === 5);
+  assert.ok(await speaker.evaluate(() => sbAppearance.current().vegetation.crown === "classic"));
+  assert.ok(await late.evaluate(() => sbAppearance.current().vegetation.crown === "round"));
+  assert.ok(await small.evaluate(() => sb.replay.tMs === 190000 && sb.store.watchingLecture &&
+    sbAppearance.current().board.renderer === "side" && sbAppearance.current().shell.surface === "ivory"));
+  assert.ok(await guest.evaluate(() => sbAppearance.current().shell.surface === "ivory"));
+  assert.ok(await planner.evaluate(() => sbAppearance.current().board.renderer === "side"));
+  await Promise.all([late.close(), small.close()]);
+  console.log("五人复盘独立换肤与小屏同步通过");
+  // 收到换片前启动的慢包必须应用到最新场景，禁止恢复旧时间轴。
+  const delayed = Promise.withResolvers();
+  await planner.route("**/appearance/board.json", route => delayed.resolve(route), { times: 1 });
+  await planner.evaluate(() => { window.slowSkin = sbAppearance.use(["board", "vegetation"]); });
+  const held = await delayed.promise;
   // 整个房间连接断开期间换片，恢复时不能把旧进度写回。
   await guest.evaluate(() => sb.store.roomProvider.disconnect());
   const second = await share(speaker);
   await guest.evaluate(() => sb.store.roomProvider.connect());
   await Promise.all([planner, guest].map(p => joined(p, second)));
   assert.ok(await guest.evaluate(() => !sb.store.marks.size && sb.replay.tMs === 0 && sb.store.watchingLecture));
+  await held.continue();
+  assert.ok(await planner.evaluate(async id => await slowSkin && sb.store.shared.replayId === id &&
+    sb.replay.tMs === 0 && sbAppearance.current().vegetation.crown === "round", second));
   await click(speaker, "rpExitBtn");
   await Promise.all([speaker, planner, guest].map(p => wait(p, () => !sb.replay.active && sb.store.marks.size === 1)));
   assert.ok(await speaker.evaluate(() => sb.store.doc === saved.doc && sb.store.undo === saved.undo && sb.store.isLecturer));
@@ -168,6 +196,8 @@ async function exercise() {
   const result = await plan(planner);
   assert.deepEqual(result.marks, before.marks);
   assert.equal(result.hash, before.hash);
+  assert.ok(await planner.evaluate(() => sbAppearance.current().board.renderer === "side"));
+  assert.ok(await guest.evaluate(() => sbAppearance.current().shell.surface === "ivory"));
   console.log("重连、迟到、讲解中标绘、换片与全房共同返回通过");
   await speaker.selectOption("#mapSel", "black-coast");
   await wait(guest, () => sb.view.hf.data.info.slug === "black-coast");

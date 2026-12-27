@@ -32,6 +32,10 @@ export async function initIcons(root?: string): Promise<boolean> {
     // 没有标牌包时使用北约军标。
   }
   if (request !== loadSequence) return false;
+  if (root !== labelRoot || !next?.size) {
+    // 换的是图标目录才回收遮罩。普通换肤继续共享同一份原图。
+    disposeMasks();
+  }
   labelRoot = root;
   labels = next;
   iconMode = labels?.size ? "game" : "nato";
@@ -44,15 +48,34 @@ export function setIconMode(m: IconMode) {
 
 // 每种标牌只处理一次，线稿和底衬分别从原图生成，所有尺寸和玩家色共用。
 const masks = new Map<string, string>();
-let sheet: CSSStyleSheet | null = null;
+let style: HTMLStyleElement | undefined;
+let maskSequence = 0;
+const pending = new Set<HTMLImageElement>();
+function disposeMasks() {
+  for (const image of pending) {
+    image.onload = image.onerror = null;
+    image.removeAttribute?.("src");
+  }
+  pending.clear();
+  masks.clear();
+  style?.remove();
+  style = undefined;
+}
+if (import.meta.hot) import.meta.hot.dispose(disposeMasks);
+
 function maskClass(key: string) {
   const url = renderAsset("game/labels", `${key}.png`, labelRoot);
   const cached = masks.get(url);
   if (cached) return cached;
-  const cls = `mask-${masks.size}`;
+  const cls = `mask-${maskSequence++}`;
   masks.set(url, cls);
   const img = new Image();
+  pending.add(img);
+  img.onerror = () => {
+    if (pending.delete(img)) masks.delete(url);
+  };
   img.onload = () => {
+    if (!pending.delete(img)) return;
     const canvas = document.createElement("canvas");
     canvas.width = img.naturalWidth;
     canvas.height = img.naturalHeight;
@@ -67,8 +90,8 @@ function maskClass(key: string) {
     const stroke = canvas.toDataURL();
     softenMask(backing.data, width, height);
     ctx.putImageData(backing, 0, 0);
-    if (!sheet) sheet = document.head.appendChild(document.createElement("style")).sheet;
-    sheet?.insertRule(`.gl.${cls} { --img: url("${stroke}"); --mask: url("${canvas.toDataURL()}"); }`);
+    style ??= document.head.appendChild(document.createElement("style"));
+    style.sheet?.insertRule(`.gl.${cls} { --img: url("${stroke}"); --mask: url("${canvas.toDataURL()}"); }`);
   };
   img.src = url;
   return cls;

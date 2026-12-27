@@ -34,7 +34,10 @@ test("同图切换清理旧标牌、选区和临时图元，更新复盘注记�
   globalThis.document = {
     getElementById: () => ({}),
     createElement: () => ({
-      style: { setProperty() {} }, dataset: {}, classList: { toggle: t.mock.fn() },
+      style: { setProperty() {}, removeProperty() {} }, dataset: {},
+      classList: { toggle: t.mock.fn(), remove() {}, contains() { return false; } },
+      querySelector: selector => selector === ".nm" ? {} : null,
+      replaceChildren() {},
       remove() { labels.delete(this); },
     }),
   };
@@ -101,7 +104,8 @@ test("模型索引和模板按资源修订共享，晚到的模型不复活，�
 
 test("标牌掩码按路径隔离，旧索引晚到不覆盖新目录，缺包回退到军标", async t => {
   const images = [];
-  globalThis.Image = class { set src(url) { images.push(url); } };
+  const instances = [];
+  globalThis.Image = class { set src(url) { images.push(url); instances.push(this); } };
   t.after(() => { delete globalThis.Image; });
   const delayed = Promise.withResolvers();
   t.mock.method(globalThis, "fetch", async url => {
@@ -112,10 +116,13 @@ test("标牌掩码按路径隔离，旧索引晚到不覆盖新目录，缺包�
   const icon = () => icons.unitIcon({ ...plane, label: "jet" }, "own");
   await icons.initIcons("one");
   const first = icon();
+  const lateLoad = instances[0].onload;
   const pending = icons.initIcons("old");
   await icons.initIcons("two");
   delayed.resolve(Response.json([]));
   await pending;
+  assert.equal(instances[0].onload, null);
+  assert.doesNotThrow(lateLoad, "迟到的旧图不能再生成样式");
   assert.notEqual(icon(), first);
   assert.deepEqual(images, ["https://sandbox.test/one/jet-label.png", "https://sandbox.test/two/jet-label.png"]);
   assert.equal(await icons.initIcons("empty"), false);

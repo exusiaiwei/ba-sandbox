@@ -1,10 +1,9 @@
 // 实景层：建筑体块（含油罐/气罐/冷却塔/集装箱等不可进人构筑物与可交互废墟）和低多边形树。
 // 数据来自游戏的摆放表，外形只用包围盒和简单几何体，不用游戏模型。
 import * as THREE from "three";
-import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
+import { getAppearance } from "./appearance";
 import type { HeightField } from "./heightfield";
-import { detailedCrown } from "./canopy";
-import { grassTexture } from "./grass";
+import { createTreeArt } from "./scene-art/vegetation";
 import { facadeStyle, wallBase, FACADE_VERTEX, FACADE_FRAG } from "./facade";
 import type { Layers } from "./view";
 import { loadMapBuffer, type MapInfo, type MapSource, type TreeType } from "./maps";
@@ -53,36 +52,6 @@ function shapeGeometry(shape: BuildingShape): THREE.BufferGeometry {
   if (shape === "cyl") return new THREE.CylinderGeometry(0.5, 0.5, 1, 18);
   if (shape === "sphere") return new THREE.SphereGeometry(0.5, 16, 12);
   return new THREE.BoxGeometry(1, 1, 1);
-}
-
-function treeGeometry(kind: TreeType["kind"], detailed = false): THREE.BufferGeometry {
-  const paint = (g: THREE.BufferGeometry, c: THREE.Color) => {
-    const n = g.getAttribute("position").count, a = new Float32Array(n * 3);
-    for (let i = 0; i < n; i++) c.toArray(a, i * 3);
-    g.setAttribute("color", new THREE.BufferAttribute(a, 3));
-    return g.index ? g.toNonIndexed() : g;
-  };
-  const crownC = new THREE.Color(1, 1, 1), trunkC = new THREE.Color(0.35, 0.3, 0.26);
-  const trunk = (h: number, r: number) => paint(new THREE.CylinderGeometry(r * 0.7, r, h, 5, 1).translate(0, h / 2, 0), trunkC);
-  if (detailed) {
-    const crown = detailedCrown(kind);
-    return kind === "bush" ? crown : mergeGeometries([crown, trunk(.32, .073)])!;
-  }
-  let crown: THREE.BufferGeometry;
-  switch (kind) {
-    case "conifer":
-      crown = new THREE.ConeGeometry(1, 0.85, 7, 1).translate(0, 0.15 + 0.425, 0);
-      return mergeGeometries([paint(crown, crownC), trunk(0.2, 0.08)])!;
-    case "birch":
-      crown = new THREE.IcosahedronGeometry(1, 0).scale(0.75, 0.38, 0.75).translate(0, 0.6, 0);
-      return mergeGeometries([paint(crown, crownC), trunk(0.35, 0.06)])!;
-    case "bush":
-      crown = new THREE.IcosahedronGeometry(1, 0).scale(1, 0.5, 1).translate(0, 0.45, 0);
-      return paint(crown, crownC);
-    default:
-      crown = new THREE.IcosahedronGeometry(1, 0).scale(1, 0.4, 1).translate(0, 0.6, 0);
-      return mergeGeometries([paint(crown, crownC), trunk(0.3, 0.09)])!;
-  }
 }
 
 function buildingMaterial(brief: THREE.IUniform<boolean>, terrain: THREE.IUniform<boolean>): THREE.MeshStandardMaterial {
@@ -155,8 +124,7 @@ export class Scenery {
   readonly group = new THREE.Group();
   private buildings: { buckets: ShapeBucket[]; index: BuildingIndex } | null = null;
   private trees: { meshes: THREE.InstancedMesh[]; slots: { mesh: THREE.InstancedMesh; idx: Int32Array }[] } | null = null;
-  private treeShapes = new Map<string, { near: THREE.BufferGeometry; far: THREE.BufferGeometry }>();
-  private leafGrain = grassTexture();
+  private treeArt?: ReturnType<typeof createTreeArt>;
   private treeData: { x: Float32Array; y: Float32Array; w: Float32Array; h: Float32Array; t: Uint8Array; types: TreeType[] } | null = null;
   private hf: HeightField | null = null;
   private exag = 1;
@@ -175,17 +143,16 @@ export class Scenery {
     this.pending?.abort();
     this.pending = undefined;
     this.hf = null;
-    this.group.traverse((o) => {
-      const m = o as THREE.Mesh;
-      if (!m.userData.kind) m.geometry?.dispose();
-      if (m instanceof THREE.InstancedMesh) m.dispose();
-      (m.material as THREE.Material | undefined)?.dispose?.();
-    });
-    for (const { near, far } of this.treeShapes.values()) {
-      near.dispose();
-      far.dispose();
+    const materials = new Set<THREE.Material>();
+    for (const { mesh } of this.buildings?.buckets ?? []) {
+      mesh.geometry.dispose();
+      mesh.dispose();
+      for (const mat of Array.isArray(mesh.material) ? mesh.material : [mesh.material]) materials.add(mat);
     }
-    this.treeShapes.clear();
+    for (const mat of materials) mat.dispose();
+    for (const mesh of this.trees?.meshes ?? []) mesh.dispose();
+    this.treeArt?.dispose();
+    this.treeArt = undefined;
     this.group.clear();
     this.buildings = null;
     this.trees = null;
@@ -233,7 +200,7 @@ export class Scenery {
     for (const m of this.trees.meshes) {
       if (!this.showTrees) { m.visible = false; continue; }
       const bush = m.userData.kind === "bush";
-      const shapes = this.treeShapes.get(m.userData.kind)!;
+      const shapes = this.treeArt!.shape(m.userData.kind);
       if (mode === "2d") {
         m.geometry = shapes.far;
         m.visible = mpp < (bush ? 2.5 : 9);
@@ -477,37 +444,12 @@ export class Scenery {
       if (!g) groups.set(key, (g = []));
       g.push(i);
     }
-    const mat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.97, metalness: 0 });
-    mat.onBeforeCompile = sh => {
-      sh.uniforms.uBrief = this.brief;
-      sh.uniforms.uTerrain = this.terrain;
-      sh.uniforms.uGrain = { value: this.leafGrain };
-      sh.vertexShader = sh.vertexShader
-        .replace("#include <common>", "#include <common>\nvarying vec3 vCrown;")
-        .replace("#include <begin_vertex>", `#include <begin_vertex>
-          vCrown = vec3(position.xz + position.y * vec2(.32,.54),position.y);
-          vCrown.xy += fract(instanceMatrix[3].xz * .037);
-        `);
-      sh.fragmentShader = sh.fragmentShader
-        .replace("#include <common>", `#include <common>
-          uniform bool uBrief, uTerrain;
-          uniform sampler2D uGrain;
-          varying vec3 vCrown;`)
-        .replace("#include <color_fragment>", `#include <color_fragment>
-          if (uBrief) diffuseColor.rgb = vec3(.012,.05,.058) * (.8 + diffuseColor.g);
-          else if (uTerrain && !isOrthographic) {
-            vec2 grain = texture2D(uGrain, vCrown.xy * .47).rg - .5;
-            float shade = mix(.70,1.22,smoothstep(.15,.92,vCrown.z));
-            vec3 leaf = mix(diffuseColor.rgb, vec3(.054,.162,.083),.32);
-            diffuseColor.rgb = leaf * shade * (1. + 1.02 * grain.r + .52 * grain.g);
-          }`);
-    };
+    const art = this.treeArt = createTreeArt(getAppearance().vegetation, this.brief, this.terrain);
     const meshes: THREE.InstancedMesh[] = [], slots: { mesh: THREE.InstancedMesh; idx: Int32Array }[] = [];
     const c = new THREE.Color();
     for (const [key, list] of groups) {
       const kind = key.split(":")[1] as TreeType["kind"];
-      if (!this.treeShapes.has(kind)) this.treeShapes.set(kind, { far: treeGeometry(kind), near: treeGeometry(kind, true) });
-      const mesh = new THREE.InstancedMesh(this.treeShapes.get(kind)!.far, mat, list.length);
+      const mesh = new THREE.InstancedMesh(art.shape(kind).far, art.material, list.length);
       mesh.userData.kind = kind;
       const col = new Float32Array(list.length * 3);
       list.forEach((i, k) => {
@@ -527,6 +469,31 @@ export class Scenery {
     }
     this.trees = { meshes, slots };
     this.layoutTrees();
+  }
+
+  /** 重新绑定所有区块后才回收旧资源。保持实例、细节选择、显隐与场景索引。 */
+  refreshVegetation() {
+    const previous = this.treeArt;
+    if (!previous || !this.trees) return;
+    const next = createTreeArt(getAppearance().vegetation, this.brief, this.terrain);
+    try {
+      const meshes = this.trees.meshes;
+      const geometries = meshes.map(mesh => {
+        const kind = mesh.userData.kind;
+        return mesh.geometry === previous.shape(kind).near ? next.shape(kind).near : next.shape(kind).far;
+      });
+      meshes.forEach((mesh, i) => {
+        mesh.geometry = geometries[i];
+        mesh.material = next.material;
+        mesh.computeBoundingSphere();
+        mesh.computeBoundingBox();
+      });
+    } catch (error) {
+      next.dispose();
+      throw error;
+    }
+    this.treeArt = next;
+    previous.dispose();
   }
 
   private layoutTrees() {

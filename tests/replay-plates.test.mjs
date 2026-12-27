@@ -1,3 +1,4 @@
+import { layoutRoof } from "../src/board/layout.ts";
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { createServer } from "vite";
@@ -18,7 +19,7 @@ const {
   parseReplayStream,
   sampleReplayFrame,
 } = await vite.ssrLoadModule("/src/replay.ts");
-const { describeCrit, renderCritIconsHtml, renderFlankIconsHtml, layoutRoofSquads } = await vite.ssrLoadModule("/src/plate-hud.ts");
+const { describeCrit, renderCritIconsHtml, renderFlankIconsHtml } = await vite.ssrLoadModule("/src/plate-hud.ts");
 const { createUnitCatalog } = await vite.ssrLoadModule("/src/units.ts");
 
 function encVarint(n) {
@@ -228,24 +229,27 @@ test("二进制回放流解码 0xdd 血量/压力与 0x02 0x18 四部件损伤�
 });
 
 test("驻楼多队步兵展开排版：2 队对称，3 队主队居正中，4 队排两行", () => {
-  const two = layoutRoofSquads([60, 60], 0, 6, 48);
+  const arrange = (widths, lead) => layoutRoof(widths.map(width => ({
+    layout: { left: width / 2, right: width / 2, top: 42, bottom: 0 }, roofClearance: 26,
+  })), lead, false, 6);
+  const two = arrange([60, 60], 0);
   assert.equal(two.slots.length, 2);
   assert.equal(two.slots[0].x, -33);
   assert.equal(two.slots[1].x, 33);
-  assert.equal(two.slots[0].rise, 0);
+  assert.equal(two.slots[0].y, -26);
 
-  const three = layoutRoofSquads([56, 70, 62], 1, 6, 48);
-  const lead = three.slots.find((s) => s.idx === 1);
+  const three = arrange([56, 70, 62], 1);
+  const lead = three.slots.find((s) => s.index === 1);
   assert.ok(lead);
-  assert.equal(lead.rise, 0);
+  assert.equal(lead.y, -26);
   // 主队排在首行中位，左队在负侧、右队在正侧
-  const left = three.slots.find((s) => s.idx === 0);
-  const right = three.slots.find((s) => s.idx === 2);
+  const left = three.slots.find((s) => s.index === 0);
+  const right = three.slots.find((s) => s.index === 2);
   assert.ok(left.x < lead.x && lead.x < right.x);
 
-  const four = layoutRoofSquads([60, 60, 60, 60], 0, 6, 48);
-  assert.equal(four.slots.filter((s) => s.rise === 0).length, 2);
-  assert.equal(four.slots.filter((s) => s.rise === 48).length, 2);
+  const four = arrange([60, 60, 60, 60], 0);
+  assert.equal(four.slots.filter((s) => s.y === -26).length, 2);
+  assert.equal(four.slots.filter((s) => s.y === -74).length, 2);
 });
 
 test("二进制回放流解码步战车补给(绿/黄/红)、热诱(黄/红)与武器打光/补给回弹(黄/红)", async (t) => {

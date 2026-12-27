@@ -31,63 +31,81 @@ export function askLabel(view: View, sx: number, sy: number, initial: string): P
 }
 
 // ---------- 悬浮弹层统一管理（互斥打开、点击空白/Esc 自动收起） ----------
-const POPOVERS: { btn: string; panel: string }[] = [
-  { btn: "layersBtn", panel: "layersPanel" },
-  { btn: "planBtn", panel: "planPanel" },
-  { btn: "memberBtn", panel: "memberPanel" },
-  { btn: "roomBtn", panel: "roomPanel" },
-  { btn: "hintBtn", panel: "hintPanel" },
-  { btn: "gridBtn", panel: "gridPanel" },
-];
+// 由按钮的 aria-controls 关联浮层。聊天等常驻面板即使有触发器也不参与互斥。
+const popovers = new Map<HTMLButtonElement, HTMLElement>();
+let previousInput: HTMLElement | null = null;
+
+export const hasPopover = () => [...popovers.values()].some(panel => !panel.hidden);
+
 export function closePopovers(exceptPanel?: string) {
-  for (const p of POPOVERS) {
-    if (p.panel === exceptPanel) continue;
-    $(p.panel).hidden = true;
-    $(p.btn).setAttribute("aria-expanded", "false");
+  for (const [button, panel] of popovers) {
+    if (panel.id === exceptPanel) continue;
+    panel.hidden = true;
+    button.setAttribute("aria-expanded", "false");
   }
-}
-function togglePopover(panelId: string) {
-  const el = $(panelId);
-  const next = el.hidden;
-  closePopovers(next ? panelId : undefined);
-  el.hidden = !next;
-  const entry = POPOVERS.find((p) => p.panel === panelId);
-  if (entry) $(entry.btn).setAttribute("aria-expanded", String(next));
-  // 图层弹层对齐「图层」按钮正下方，避免盖住左侧工具栏 #tools
-  if (next && panelId === "layersPanel") {
-    const btnRect = $("layersBtn").getBoundingClientRect();
-    const panelW = el.offsetWidth || 264;
-    const left = Math.max(64, Math.min(btnRect.left, window.innerWidth - panelW - 12));
-    el.style.left = `${Math.round(left)}px`;
-  }
+  if (!exceptPanel) previousInput = null;
 }
 
-export const hasPopover = () => POPOVERS.some(p => !$(p.panel).hidden);
+function dismissPopover() {
+  const input = previousInput;
+  closePopovers();
+  // 用户主动合上临时浮层才返回编辑，不抢夺切图、选单位或点空白后的焦点。
+  if (input?.isConnected && !input.closest("[hidden]")) input.focus({ preventScroll: true });
+}
+
+// 只在常驻栏尺寸变化时更新边界。聊天和详情无需知道时间轴在小屏上折成了几行。
+function observeEdges() {
+  const edges = new Map<Element, string>([
+    [$("bar"), "--bar-height"],
+    [$("replayDock"), "--dock-height"],
+    [$("followBar"), "--follow-height"],
+  ]);
+  const observer = new ResizeObserver(entries => {
+    for (const { target, borderBoxSize } of entries) {
+      document.body.style.setProperty(edges.get(target)!, `${Math.ceil(borderBoxSize[0].blockSize)}px`);
+    }
+  });
+  for (const node of edges.keys()) observer.observe(node, { box: "border-box" });
+}
 
 export function setupPopovers(view: View, openGrid: () => void) {
-  for (const id of ["layersPanel", "planPanel", "hintPanel", "gridPanel", "memberPanel"]) {
-    const entry = POPOVERS.find((p) => p.panel === id)!;
-    $(entry.btn).addEventListener("click", (e) => {
-      e.stopPropagation();
-      togglePopover(id);
-      if (id === "gridPanel" && !$(id).hidden) openGrid();
+  observeEdges();
+  for (const button of document.querySelectorAll<HTMLButtonElement>("button[aria-controls]")) {
+    const panel = $(button.getAttribute("aria-controls")!);
+    if (!panel?.classList.contains("popover")) continue;
+    popovers.set(button, panel);
+    button.addEventListener("click", e => {
+      // room.ts 会先切换房间面板并在打开时刷新列表。
+      const opening = panel.id === "roomPanel" ? !panel.hidden : panel.hidden;
+      if (!opening) return dismissPopover();
+      closePopovers(panel.id);
+      panel.hidden = false;
+      button.setAttribute("aria-expanded", "true");
+      if (panel.id === "gridPanel") openGrid();
+      if (panel.id === "layersPanel") {
+        const left = Math.max(64, Math.min(button.getBoundingClientRect().left, innerWidth - panel.offsetWidth - 12));
+        panel.style.left = `${Math.round(left)}px`;
+      }
+      if (panel.id !== "roomPanel") e.stopPropagation();
     });
+    panel.querySelectorAll(".pop-close").forEach(close => close.addEventListener("click", dismissPopover));
   }
-  // 房间按钮已有 room.ts 切换逻辑，这里只需在打开房间时互斥收起其他弹层并同步 aria-expanded
-  $("roomBtn").addEventListener("click", () => {
-    const opened = !$("roomPanel").hidden;
-    if (opened) closePopovers("roomPanel");
-    $("roomBtn").setAttribute("aria-expanded", String(opened));
+  addEventListener("pointerdown", e => {
+    const target = e.target as HTMLElement | null;
+    if (!target) return;
+    const trigger = target.closest("button");
+    if (trigger && popovers.has(trigger)) {
+      if (!hasPopover()) previousInput = document.querySelector("#rightRail :is(input, textarea):focus");
+      return;
+    }
+    if (!target.closest(".popover")) closePopovers();
   });
-  document.querySelectorAll<HTMLButtonElement>(".pop-close").forEach((b) => {
-    b.addEventListener("click", () => closePopovers());
-  });
-  addEventListener("pointerdown", (e) => {
-    const t = e.target as HTMLElement | null;
-    if (!t) return;
-    if (t.closest(".popover, #layersBtn, #planBtn, #memberBtn, #roomBtn, #hintBtn, #gridBtn")) return;
-    closePopovers();
-  });
+  document.addEventListener("keydown", e => {
+    if (e.key !== "Escape" || e.isComposing || !hasPopover() || document.querySelector("dialog[open]")) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dismissPopover();
+  }, true);
   // 防止点击顶栏按钮后残留焦点，导致按空格平移时误触按钮
   $("bar").addEventListener("click", (e) => {
     const b = (e.target as HTMLElement).closest("button");
