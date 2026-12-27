@@ -10,7 +10,7 @@
     "build": "tsc --noEmit && vite build",
     "test": "node --experimental-strip-types --test tests/*.test.mjs",
     "preview": "vite preview",
-    "maps": "../.venv/bin/python scripts/build_maps.py",
+    "maps": "../.venv/bin/python scripts/build_maps.py && node --experimental-strip-types scripts/build_structures.mjs",
     "deploy": "scripts/deploy.sh",
     "package": "scripts/package.sh"
   },

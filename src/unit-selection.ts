@@ -42,6 +42,7 @@ interface SelectionHost {
   catalog: UnitCatalog;
   idle(): boolean;
   select(ids: string[], dragging?: boolean): void;
+  preview(marks: Mark[], delta: Point): void;
   move(marks: Mark[], delta: Point, dragId: string): void;
 }
 
@@ -54,7 +55,22 @@ export function bindUnitSelection(host: SelectionHost) {
   let last: { id: string; time: number } | undefined;
   let start: { x: number; y: number; pointer: number; add: boolean } | undefined;
   let drag: { id: string; key: string; pointer: number; x: number; y: number; collapse: boolean;
-    moved: boolean; origins: Mark[] } | undefined;
+    moved: boolean; origins: Mark[]; delta?: Point } | undefined;
+
+  let frame = 0;
+  function endPreview() {
+    cancelAnimationFrame(frame);
+    frame = 0;
+    overlay.previewDrag([]);
+  }
+
+  function valid(origins: Mark[]) {
+    return editor.writable && !editor.inReplay && origins.every(m => {
+      const current = editor.get(m.id);
+      return current?.type === "unit" && m.unitId === current.unitId && current.map === m.map &&
+        current.pts[0][0] === m.pts[0][0] && current.pts[0][1] === m.pts[0][1];
+    });
+  }
 
   function pick(x: number, y: number) {
     const r = canvas.getBoundingClientRect();
@@ -74,6 +90,7 @@ export function bindUnitSelection(host: SelectionHost) {
       overlay.board.highlight(new Set());
     }
     const moved = drag?.moved;
+    if (moved) endPreview();
     start = drag = down = last = undefined;
     if (moved && !editor.inReplay) host.select(overlay.selectedIds);
     return active;
@@ -139,7 +156,7 @@ export function bindUnitSelection(host: SelectionHost) {
     }
     const d = drag;
     if (!d || d.pointer !== e.pointerId || (!d.moved && Math.hypot(e.clientX - d.x, e.clientY - d.y) < 4)) return;
-    if (!editor.writable || editor.inReplay || d.origins.some(m => editor.get(m.id)?.type !== "unit")) return void cancel();
+    if (!valid(d.origins)) return void cancel();
     const p = pick(e.clientX, e.clientY);
     if (!p || !view.hf?.inside(...p)) return;
     if (!d.moved) {
@@ -148,7 +165,12 @@ export function bindUnitSelection(host: SelectionHost) {
       host.select(overlay.selectedIds, true);
     }
     const anchor = d.origins.find(m => m.id === d.id)!.pts[0];
-    host.move(d.origins, [p[0] - anchor[0], p[1] - anchor[1]], d.key);
+    d.delta = [p[0] - anchor[0], p[1] - anchor[1]];
+    // 拖动只在本帧预览最新位置。松手再一次性写入文档、同步和撤销历史。
+    if (!frame) frame = requestAnimationFrame(() => {
+      frame = 0;
+      if (drag === d && d.delta) host.preview(d.origins, d.delta);
+    });
   });
 
   addEventListener("pointerup", e => {
@@ -165,8 +187,11 @@ export function bindUnitSelection(host: SelectionHost) {
     } else if (drag?.pointer === e.pointerId) {
       const d = drag;
       drag = undefined;
-      if (d.moved) host.select(overlay.selectedIds);
-      else if (d.collapse && editor.get(d.id)?.type === "unit") host.select([d.id]);
+      if (d.moved) {
+        endPreview();
+        if (d.delta && valid(d.origins)) host.move(d.origins, d.delta, d.key);
+        if (!editor.inReplay) host.select(overlay.selectedIds);
+      } else if (d.collapse && editor.get(d.id)?.type === "unit") host.select([d.id]);
     } else if (down && Math.hypot(e.clientX - down[0], e.clientY - down[1]) < 4) {
       host.select([]);
     }

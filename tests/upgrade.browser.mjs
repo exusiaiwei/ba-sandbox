@@ -22,7 +22,12 @@ function build() {
   mkdirSync(old);
   mkdirSync(current);
   const archive = join(tmp, "old.tar");
-  assert.deepEqual(execFileSync("git", ["show", base + ":package-lock.json"]), readFileSync("package-lock.json"));
+  // 两版共用依赖。仅允许项目自身的版本号变化，仍逐项核对所有依赖。
+  const previous = JSON.parse(execFileSync("git", ["show", base + ":package-lock.json"]));
+  const next = JSON.parse(readFileSync("package-lock.json"));
+  previous.version = next.version;
+  previous.packages[""].version = next.packages[""].version;
+  assert.deepEqual(previous, next);
   execFileSync("git", ["archive", "-o", archive, base, "--", ...files], { cwd: root });
   execFileSync("tar", ["-xf", archive, "-C", old]);
   for (const file of files) cpSync(join(root, file), join(current, file), { recursive: true });
@@ -124,10 +129,10 @@ async function migrate(page, useFile = false) {
   await page.waitForSelector("#planMigration");
   assert.equal(await page.isDisabled(".pm-save"), true);
   await page.check(".pm-coords input");
-  assert.match(await page.innerText(".pm-unresolved"), /请指定原单位表/);
+  assert.match(await page.innerText(".pm-unresolved"), /请载入旧版单位数据/);
   if (useFile) {
     await chooseFile(page, ".pm-file", join(old, "public/units.json"));
-    await page.waitForSelector(".pm-source span:text('本机')");
+    await page.waitForSelector(".pm-source span:text('已载入旧版数据')");
   } else await page.click(".pm-site");
   await page.check('.pm-options [value="preserve"]');
   assert.match(await page.innerText(".pm-unresolved"), /建筑/);
@@ -170,7 +175,7 @@ try {
   // 同一份旧存档的两个升级路径。直接启动时自动恢复，房间链接不改变本地编辑目标。
   const direct = await browser.newContext({ viewport, deviceScaleFactor: 0.5 });
   const seed = await direct.newPage();
-  await seed.goto(origin + "/units.json");
+  await seed.goto(origin + "/maps/index.json");
   await seed.evaluate(rows => new Promise((resolve, reject) => {
     const req = indexedDB.open("ba-sandbox:local-default");
     req.onupgradeneeded = () => {

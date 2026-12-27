@@ -389,12 +389,18 @@ def main():
     mod_slot_count = 0
     mod_opt_count = 0
 
+    # 机组由实录生成，不是可部署的规划单位。只收录这六类，排除同类别的靶标等对象。
+    crew_ids = {322, 323, 324, 325, 326, 327}
+    crew = []
     # 可用专精和运输配置决定常规编制。保留军械库及改装子单位的 ID，供旧方案、回放反查。
     # 剧情、训练靶和编辑器对象不作为可部署的单位。
     for uid, du in db_units.items():
-        if not (du["DisplayInArmory"] or du["IsUnitModification"] or uid in unit_specs):
+        is_crew = uid in crew_ids
+        if is_crew and (du["CategoryType"] != 4 or du["HUDName"] not in ("Pilot", "Pilots") or du["Type"] != 2):
+            raise ValueError(f"需核对机组编号 {uid}")
+        if not (is_crew or du["DisplayInArmory"] or du["IsUnitModification"] or uid in unit_specs):
             continue
-        if du["CountryId"] not in nation_of or du["CategoryType"] == 4:
+        if du["CountryId"] not in nation_of or (du["CategoryType"] == 4 and not is_crew):
             if uid in unit_specs:
                 raise ValueError(f"尚未支持的编制单位 {uid}: {du['HUDName']}")
             continue
@@ -408,7 +414,7 @@ def main():
         base_label = du["ThumbnailFileName"]
         common = {
             "id": uid, "nation": nation_of[du["CountryId"]],
-            "cat": CATEGORY[du["CategoryType"]], "role": ROLE[du["Role"]], "type": UNIT_TYPE[du["Type"]],
+            "cat": "Infantry" if is_crew else CATEGORY[du["CategoryType"]], "role": ROLE[du["Role"]], "type": UNIT_TYPE[du["Type"]],
             "h": du["Height"], "len": du["Length"], "wid": du["Width"],
             "specs": sorted(set(unit_specs.get(uid, []))),
         }
@@ -435,7 +441,7 @@ def main():
                 rec["men"] = base_men
             if ab_tags:
                 rec["ab"] = ab_tags
-            out.append(rec)
+            (crew if is_crew else out).append(rec)
             continue
 
         # 收集所有被改装选项触及到的炮塔 ID（含其子炮塔）和能力 ID
@@ -705,6 +711,15 @@ def main():
     }
     version = manifest["game_version"]
     data = {"gameVersion": version, "specs": specs, "units": out, "artillerySmoke": smoke}
+    if {u["id"] for u in crew} != crew_ids or any(not u.get("hidden") for u in crew):
+        raise ValueError("需核对机组编号或编制")
+    # 单独纳入回放解码器修订，避免使已有本机规划和房间失效。
+    entries = [json.dumps(u, ensure_ascii=False, allow_nan=False) for u in sorted(crew, key=lambda u: u["id"])]
+    (HERE / "src/replay-crew.ts").write_text(
+        '// 由 scripts/build_units.py 生成，仅供同版站点录像使用。\n'
+        'import { createUnitCatalog } from "./units.ts";\n\n'
+        f'export const crew = createUnitCatalog({{ gameVersion: "{version}", specs: [], units: [\n'
+        + "".join(f'  {row},\n' for row in entries) + '] });\n')
     OUT.write_text(json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")))
     print(f"客户端 {version} · {len(visible_ids)} 个可选单位 / {len(out)} 条记录 / {len(specs)} 个专精")
     print(f"{mod_unit_count} 个可改装单位 / {mod_slot_count} 槽位 / {mod_opt_count} 选项 → {OUT.relative_to(HERE)}")

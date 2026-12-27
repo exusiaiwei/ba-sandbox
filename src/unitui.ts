@@ -68,6 +68,10 @@ export class UnitUI {
       catalog, editor: this.editor, overlay: this.overlay, tools: this.tools, view: this.view,
       idle: () => this.tools.tool === "pan" || (this.tools.tool === "unit" && this.pending === null),
       select: (ids, dragging) => this.select(ids, dragging),
+      preview: (marks, delta) => {
+        const shifted = this.shift(marks, delta, false);
+        this.overlay.previewDrag(shifted.map(({ patch }, i) => ({ ...marks[i], ...patch })));
+      },
       move: (marks, delta, dragId) => this.editor.updateMany(this.shift(marks, delta, false), dragId),
     });
     this.editor.onTargetChange(() => {

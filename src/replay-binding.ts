@@ -1,4 +1,5 @@
 // 绑定只解释一份录像。单位表切换不重读 ZIP，也不能改变地图几何或控制房间。
+import { crew } from "./replay-crew.ts";
 import { sameVisionRules } from "./vision-rules.ts";
 import type { Environment } from "./environment.ts";
 import type { ReplayScope } from "./room-protocol.ts";
@@ -35,7 +36,15 @@ export function bindReplayScene(raw: RawReplay, environment: Environment, map: M
     throw new Error("录像与地图坐标不匹配");
   }
 
-  const parsed = bindReplay(raw, environment.catalog, map.size[1], map.caps);
+  // 机组数据属于回放。历史表和其他环境不能按同号 ID 借用站点数据。
+  const { catalog } = environment;
+  const replayCatalog = environment.source === "site" && catalog.gameVersion === crew.gameVersion ? {
+    ...catalog,
+    unitDef: (id: number | undefined) => catalog.unitDef(id) ?? crew.unitDef(id),
+    resolve: (id: number, mods?: Record<number, number>) =>
+      catalog.unitDef(id) ? catalog.resolve(id, mods) : crew.unitDef(id),
+  } : catalog;
+  const parsed = bindReplay(raw, replayCatalog, map.size[1], map.caps);
   const missing = new Set<number>();
   let unmatchedLoadouts = 0;
   for (const track of parsed.units) {

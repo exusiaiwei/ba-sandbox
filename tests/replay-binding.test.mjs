@@ -111,3 +111,18 @@ test("真实地图索引只按完整名称和已登记别名绑定录像", () =>
   }
   assert.equal(replayMap({ mapSceneName: "LeninPowerPlant" }, catalog).slug, "nuclear-lenin");
 });
+
+test("同版站点能识别实录中的机组，不占规划目录，不覆盖已有定义，也不借给其他环境", () => {
+  const ids = [322, 323, 324, 325, 326, 327];
+  const raw = { ...recording, units: ids.map(unitId => ({ ...recording.units[0], unitId, netId: unitId, optionIds: [] })) };
+  const catalog = createUnitCatalog({ gameVersion: "1.5.0.1", specs: [], units: [{ id: 322, name: "Override" }] });
+  for (const privateOnly of [true, false]) {
+    const link = bindReplayScene(raw, { ...site, catalog }, map, privateOnly);
+    assert.equal(link.missingUnits, 0);
+    assert.equal(trackUnitDef(link.parsed.units[0]).name, "Override");
+    assert.equal(trackUnitDef(link.parsed.units[1]).name, "Pilots");
+    assert.equal(catalog.unitDef(323), undefined);
+  }
+  assert.equal(bindReplayScene(raw, { ...local, catalog }, map, true).missingUnits, 5);
+  assert.equal(bindReplayScene(raw, site, map, true).missingUnits, 6);
+});

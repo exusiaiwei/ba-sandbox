@@ -66,11 +66,11 @@ test(source + " · #57 两种迁移都保留 AT4CS-RS，缺表、错表、失效
     const missing = previewPlan(plan, site, { mode });
     assert.deepEqual(missing.marks, []);
     assert.deepEqual(missing.unresolved[0].mark, plan.marks[0]);
-    assert.throws(() => previewPlan(plan, site, { mode, source: site }), /修订不符/);
+    assert.throws(() => previewPlan(plan, site, { mode, source: site }), /原版本不符/);
     const invalid = { ...plan, marks: [{ ...plan.marks[0], mods: { 814: 3346 } }] };
     assert.match(previewPlan(invalid, site, options).unresolved[0].reason, /814.*3346/);
     const changed = { ...plan, mapRevisions: { [map.slug]: "different" } };
-    assert.match(previewPlan(changed, site, options).unresolved[0].reason, /地图修订/);
+    assert.match(previewPlan(changed, site, options).unresolved[0].reason, /地图版本/);
   }
   assert.equal(serializePlan(plan), before);
 });

@@ -18,12 +18,12 @@ export async function previewMigration(doc: MigrationDocument, site: Environment
       <p class="pm-policy"></p>
       <div class="pm-source">
         <span></span>
-        <button type="button" class="pm-site">按站点表解释</button>
-        <button type="button" class="pm-file">选择原单位表</button>
+        <button type="button" class="pm-site">使用当前版本</button>
+        <button type="button" class="pm-file">载入旧版单位数据</button>
         <input type="file" accept=".json,application/json" hidden>
       </div>
       <p class="pm-error" role="alert"></p>
-      <label class="pm-coords chk"><input type="checkbox">按站点同名地图解释旧坐标。建筑和路线另行核对。</label>
+      <label class="pm-coords chk"><input type="checkbox">在当前地图上沿用旧坐标。驻楼位置和路线另行核对。</label>
       <div class="pm-list"></div>
       <p class="pm-note"></p>
     </div>
@@ -42,7 +42,7 @@ export async function previewMigration(doc: MigrationDocument, site: Environment
   let table = known ? site : undefined;
   let report: MigrationReport;
   let pending: AbortController | undefined;
-  el("header small").textContent = "站点 " + site.gameVersion;
+  el("header small").textContent = "游戏 " + site.gameVersion;
   el(".pm-coords").hidden = !doc.marks.some(m => !doc.mapRevisions[m.map] && maps.has(m.map));
   source.hidden = known || !hasUnits;
   el(".pm-site").hidden = !!revision;
@@ -54,16 +54,15 @@ export async function previewMigration(doc: MigrationDocument, site: Environment
       ? "优先保留原武器和能力，无法唯一对应的配装会单独保留。"
       : "未改装的槽位使用新版默认值，手动选择的挂载仍逐项核对。";
     const description = el(".pm-source span");
-    description.title = table?.unitsRevision ?? revision ?? "";
     description.textContent = table
-      ? `原单位表 · ${table === site ? "站点" : "本机"} ${table.unitsRevision.slice(0, 8)} · ${table.catalog.units.length} 个单位 · ${table.gameVersion || "游戏版本未知"}`
-      : revision ? "需原单位表 " + revision.slice(0, 8) : "原单位表未知";
+      ? (table === site ? "按当前版本核对" : "已载入旧版数据") + (table.gameVersion ? " · " + table.gameVersion : "")
+      : revision ? "需要这份方案原来使用的单位数据" : "旧方案没有记录游戏版本";
     report = previewPlan(doc, site, {
       mode: preserve ? "preserve" : "defaults", source: table,
       trustLegacyCoordinates: el<HTMLInputElement>('[type="checkbox"]').checked,
     });
     list.replaceChildren();
-    for (const [status, title] of [["unresolved", "无法确认"], ["changed", "有变化"], ["same", "可直接复制"]] as const) {
+    for (const [status, title] of [["unresolved", "待核对"], ["changed", "有变化"], ["same", "可直接复制"]] as const) {
       const rows = report.rows.filter(r => r.status === status);
       if (!rows.length) continue;
       const group = document.createElement("details");
@@ -74,9 +73,7 @@ export async function previewMigration(doc: MigrationDocument, site: Environment
       group.append(summary);
       const counts = new Map<string, number>();
       for (const row of rows) {
-        const original = Object.hasOwn(doc.mapRevisions, row.map) ? doc.mapRevisions[row.map] : null;
-        const map = maps.get(row.map) ?? row.map;
-        const label = (original ? map + " · " + original.slice(0, 8) : map) + " / " + row.label;
+        const label = (maps.get(row.map) ?? row.map) + " / " + row.label;
         const key = label + "\n" + row.detail;
         counts.set(key, (counts.get(key) ?? 0) + 1);
       }
@@ -131,12 +128,12 @@ export async function previewMigration(doc: MigrationDocument, site: Environment
       const request = pending = new AbortController();
       // 换文件期间或校验失败时，不把上次成功读取的表显示成新结果。
       table = undefined;
-      error.textContent = "正在读取原单位表…";
+      error.textContent = "正在读取旧版数据…";
       render();
       try {
         const next = await bindLocalUnits(site, await selected.arrayBuffer(), request.signal);
         request.signal.throwIfAborted();
-        if (revision && revision !== next.unitsRevision) throw new Error("单位表修订与方案不符，请选择原文件。");
+        if (revision && revision !== next.unitsRevision) throw new Error("这份数据与旧方案不匹配，请选择当时使用的文件。");
         table = next;
         error.textContent = "";
       } catch (e) {

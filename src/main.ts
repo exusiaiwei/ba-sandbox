@@ -42,7 +42,7 @@ const editor = new EditorSession(store);
 let site: Environment;
 let plans: ReturnType<typeof setupPlans> | undefined;
 let setFlightCatalog: ReturnType<typeof initFlight>;
-minis.marks = editor;
+minis.marks = { get: id => overlay.dragMark(id) ?? editor.get(id) };
 overlay.unitTop = (m) => minis.topOf(m);
 let maps: readonly MapEntry[] = [];
 let slug = "";

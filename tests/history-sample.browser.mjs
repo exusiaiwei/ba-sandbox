@@ -28,7 +28,7 @@ try {
   await page.addInitScript(() => localStorage.setItem("ba-sandbox:prefs", JSON.stringify({
     layers: { shadows: false, trees: false, buildings: false },
   })));
-  await page.goto(vite.resolvedUrls.local[0] + "#black-coast", { waitUntil: "domcontentloaded" });
+  await page.goto(vite.resolvedUrls.local[0] + "?catalogLab=1#black-coast", { waitUntil: "domcontentloaded" });
   await page.waitForFunction(() => window.sb?.view.hf && document.getElementById("loading").hidden);
   const snapshot = () => page.evaluate(() => JSON.parse(sb.store.exportJSON()));
   const camera = () => page.evaluate(() => sb.view.getCam());
@@ -102,9 +102,9 @@ try {
   await page.setInputFiles("#importFile", original);
   await page.setInputFiles(picker, units);
   await page.waitForSelector(".pm-changed");
-  assert.match(await page.textContent(".pm-source span"), /游戏版本未知/);
+  assert.match(await page.textContent(".pm-source span"), /已载入旧版数据/);
   await page.setInputFiles(picker, other);
-  await page.waitForFunction(() => document.querySelector(".pm-error").textContent.includes("不符"));
+  await page.waitForFunction(() => document.querySelector(".pm-error").textContent.includes("不匹配"));
   assert.ok(await save.isDisabled());
   assert.equal(await page.locator(".pm-changed").count(), 0);
   assert.deepEqual(await snapshot(), before);
