@@ -1,0 +1,71 @@
+/* 同一列里，头部自然占位、详情按内容收缩、末端靠下。只有真实面板截取地图事件。 */
+body {
+  --rail-top: calc(var(--bar-height, 40px) + 18px);
+  --rail-bottom: 64px;
+}
+body.replay-mode {
+  --dock-top: max(72px, var(--dock-height, 52px) + 20px);
+  --rail-bottom: calc(var(--dock-top) + 35px); /* 坐标入口及间距 */
+}
+#rightRail {
+  position: fixed;
+  container: rail / size;
+  z-index: 18;
+  right: var(--sp-3);
+  top: var(--rail-top);
+  bottom: var(--rail-bottom);
+  width: min(280px, calc(100vw - 24px));
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  --rail-gap: 7px;
+  --head-offset: 3px;
+  gap: var(--rail-gap);
+  pointer-events: none;
+}
+#rightRail > * { pointer-events: auto; }
+.rail-head { position: relative; flex: none; margin-top: var(--head-offset); }
+.rail-head:has(> button[hidden]) { display: none; }
+.rail-head > .popover {
+  position: absolute;
+  top: calc(100% + var(--rail-gap));
+  right: 0;
+  max-height: calc(100cqh - 100% - var(--rail-gap) - var(--head-offset));
+  overflow-y: auto;
+}
+.rail-detail, .rail-end {
+  position: relative;
+  min-height: 0;
+  width: 100%;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.rail-end {
+  flex: 0 1 390px;
+  margin-top: auto;
+}
+.rail-detail:not([hidden]) ~ .rail-end {
+  --preferred-height: clamp(264px, 40dvh, 336px);
+  flex-basis: var(--preferred-height);
+  min-height: min(var(--preferred-height), 65%);
+}
+
+@media (max-width: 880px) {
+  /* 窄屏下跟随条占一整行。 */
+  #stage #followBar { top: var(--rail-top); }
+  #rightRail { top: calc(var(--rail-top) + var(--follow-height, 0px)); }
+}
+
+/* 矮横屏上同列排不下聊天与详情时使用左邻空位，保留输入焦点。 */
+@media (min-width: 520px) {
+  @container rail (height < 270px) {
+    .rail-detail:has(~ .rail-end:not([hidden])) {
+      position: absolute;
+      right: calc(100% + var(--rail-gap));
+      top: 0;
+      max-height: 100%;
+      width: min(280px, 100vw - 365px);
+    }
+    .rail-detail:not([hidden]) ~ .rail-end { min-height: 0; }
+  }
+}

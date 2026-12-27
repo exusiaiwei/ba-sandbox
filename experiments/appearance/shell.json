@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "id": "porcelain",
+  "revision": "r1",
+  "shell": { "surface": "ivory", "accent": "#80531d", "radius": 12 }
+}

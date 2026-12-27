@@ -15,7 +15,8 @@ import { RING_COLORS, unitRings, type UnitCatalog, type UnitDef } from "./units"
 import { teamColor, type Team } from "./replay-colors";
 import { unitIcon } from "./icons";
 import type { PlanningObserver } from "./scene-contract";
-import { buildPlateInnerHtml, ensurePlateDefs, layoutRoofSquads, MAN_ICON_SVG, renderFlankIconsHtml } from "./plate-hud";
+import { BoardLayer } from "./board/layer.ts";
+import { createPiece, type Piece } from "./board/renderer.ts";
 import "./plate-hud.css";
 import { smokeRingTexture } from "./smoke-tex";
 import {
@@ -75,9 +76,7 @@ interface Label {
   /** 离地高度（米，不含垂直夸张）；默认 LIFT */
   lift?: () => number;
   /** 规划单位标牌元信息（用于驻楼多队归组排版） */
-  unitMark?: Mark;
-  unitDef?: UnitDef;
-  nameLen?: number;
+  unit?: { mark: Mark; def?: UnitDef; piece: Piece; mount(): Piece };
 }
 
 interface ArrowHead {
@@ -161,57 +160,15 @@ export class Overlay {
   private lastMarks: readonly Mark[] = [];
   private capOwners: (-1 | 0 | 1)[] | null = null;
   private capOwnerSig = "";
-  private roofNodes = new Map<string, { el: HTMLElement; pill: HTMLElement; isStack: boolean; sig: string }>();
-  private pinnedRoofs = new Set<string>();
-  private hoveredRoof: string | null = null;
-  private roofCloseTimer: number | undefined;
+  readonly board: BoardLayer<string>;
 
   constructor(private view: View, private labelRoot: HTMLElement, private catalog?: UnitCatalog) {
-    ensurePlateDefs();
+    this.board = new BoardLayer(labelRoot, () => this.placeLabels());
     for (const g of Object.values(this.groups)) view.overlay.add(g);
     view.onBeforeRender(() => this.syncArrows());
     view.onFrame(() => this.placeLabels());
     view.onResize((w, h) => {
       for (const m of this.materials) m.resolution.set(w, h);
-    });
-    // 规划沙盘驻楼 ≥3 队叠牌点击固定/收起与悬停展开（全委托，不干扰单位拖拽）
-    this.labelRoot.addEventListener("pointerdown", (e) => {
-      if (e.button !== 0) return;
-      const btn = (e.target as HTMLElement).closest<HTMLButtonElement>("button.roof-pill");
-      if (!btn) return;
-      const key = btn.closest<HTMLElement>("[data-roof-key]")?.dataset.roofKey;
-      if (!key) return;
-      e.preventDefault();
-      e.stopPropagation();
-      if (this.pinnedRoofs.has(key)) this.pinnedRoofs.delete(key);
-      else this.pinnedRoofs.add(key);
-      this.placeLabels();
-    });
-    this.labelRoot.addEventListener("pointerover", (e) => {
-      const key = (e.target as HTMLElement).closest<HTMLElement>("[data-roof-key]")?.dataset.roofKey ?? null;
-      if (!key) return;
-      if (this.roofCloseTimer !== undefined) {
-        clearTimeout(this.roofCloseTimer);
-        this.roofCloseTimer = undefined;
-      }
-      if (this.hoveredRoof !== key) {
-        this.hoveredRoof = key;
-        this.placeLabels();
-      }
-    });
-    this.labelRoot.addEventListener("pointerout", (e) => {
-      if (!this.hoveredRoof) return;
-      const key = this.hoveredRoof;
-      const nextKey = (e.relatedTarget as HTMLElement | null)?.closest<HTMLElement>("[data-roof-key]")?.dataset.roofKey ?? null;
-      if (nextKey === key) return;
-      if (this.roofCloseTimer !== undefined) clearTimeout(this.roofCloseTimer);
-      this.roofCloseTimer = window.setTimeout(() => {
-        this.roofCloseTimer = undefined;
-        if (this.hoveredRoof === key) {
-          this.hoveredRoof = null;
-          this.placeLabels();
-        }
-      }, 220);
     });
   }
 
@@ -260,20 +217,25 @@ export class Overlay {
     this.clear("remote");
     this.setPreview(null);
     this.setMeasure(null);
-    for (const r of this.roofNodes.values()) r.el.remove();
-    this.roofNodes.clear();
-    this.pinnedRoofs.clear();
-    this.hoveredRoof = null;
-    if (this.roofCloseTimer !== undefined) {
-      clearTimeout(this.roofCloseTimer);
-      this.roofCloseTimer = undefined;
-    }
+    this.board.clear();
   }
 
   /** 2D/3D 切换后深度测试不同，全部重建 */
   refresh() {
     this.rebuildObjectives();
     this.setMarks(this.lastMarks);
+  }
+
+  /** 只重挂当前棋子，保持标绘、视野、拖动预览和驻楼展开状态。 */
+  refreshAppearance() {
+    for (const list of Object.values(this.labels)) {
+      for (const { unit } of list) {
+        if (!unit) continue;
+        unit.piece.dispose();
+        unit.piece = unit.mount();
+      }
+    }
+    this.placeLabels();
   }
 
   get selectedIds() {
@@ -291,8 +253,8 @@ export class Overlay {
   ) {
     const ids = new Set(typeof selection === "string" ? [selection] : selection);
     this.selected = ids.size ? { ...opts, ids, preset: opts.preset ?? "dual" } : null;
-    for (const { el, unitMark } of this.labels.marks) {
-      if (unitMark) el.classList.toggle("sel", ids.has(unitMark.id));
+    for (const { unit } of this.labels.marks) {
+      if (unit) unit.piece.update({ selected: ids.has(unit.mark.id) });
     }
     this.rebuildSelection();
   }
@@ -358,7 +320,11 @@ export class Overlay {
       }
     });
     g.clear();
-    for (const l of this.labels[key]) l.el.remove();
+    if (key === "marks") this.board.beginFrame();
+    for (const l of this.labels[key]) {
+      l.unit?.piece.dispose();
+      l.el.remove();
+    }
     this.labels[key] = [];
     this.arrows[key] = [];
   }
@@ -498,186 +464,64 @@ export class Overlay {
 
   private placeLabels() {
     const w = this.view.canvas.clientWidth, h = this.view.canvas.clientHeight;
-    const roofBuckets = new Map<string, { b: BuildingHit; color: Mark["color"]; items: Label[] }>();
-    const roofLabels = new Set<Label>();
-
+    this.board.beginFrame();
+    const roofBuckets = new Map<string, { b: BuildingHit; items: Label[] }>();
+    const roofLabels = new Map<Label, "solo" | "group">();
+    const counts = new Map<number, number>();
     for (const l of this.labels.marks) {
-      const m = l.unitMark;
-      const u = l.unitDef;
-      if (!m || !u || u.type !== "Infantry" || m.garrison === false) continue;
+      if (l.unit?.def?.type !== "Infantry" || l.unit.mark.garrison === false) continue;
+      const m = l.unit.mark;
       const b = this.garrisonInfo?.(m);
       if (!b?.canEnterNow) continue;
       const key = `${b.idx}:${m.color}`;
       let bucket = roofBuckets.get(key);
-      if (!bucket) {
-        bucket = { b, color: m.color, items: [] };
-        roofBuckets.set(key, bucket);
-      }
+      if (!bucket) roofBuckets.set(key, bucket = { b, items: [] });
       bucket.items.push(l);
+      counts.set(b.idx, (counts.get(b.idx) ?? 0) + 1);
     }
-
-    const multiColorByBld = new Map<number, string[]>();
-    for (const [key, bucket] of roofBuckets) {
-      if (bucket.items.length < 2) {
+    for (const [key, { b, items }] of roofBuckets) {
+      if (counts.get(b.idx) === 1) {
+        roofLabels.set(items[0], "solo");
         roofBuckets.delete(key);
-        continue;
-      }
-      for (const l of bucket.items) roofLabels.add(l);
-      const list = multiColorByBld.get(bucket.b.idx) ?? [];
-      list.push(key);
-      multiColorByBld.set(bucket.b.idx, list);
+      } else for (const l of items) roofLabels.set(l, "group");
     }
 
     for (const list of Object.values(this.labels)) {
       for (const l of list) {
-        if (roofLabels.has(l)) continue;
+        const roof = roofLabels.get(l);
+        if (roof === "group") continue;
         const p = this.view.project(l.x, l.y, l.lift ? l.lift() / this.view.exag : LIFT);
         const on = p.visible && p.x > -50 && p.y > -50 && p.x < w + 50 && p.y < h + 50;
+        if (on && l.unit && list === this.labels.marks) {
+          this.board.place({ id: l.unit.mark.id, el: l.el, piece: l.unit.piece }, p.x, p.y, { solo: roof === "solo" });
+          continue;
+        }
         l.el.style.display = on ? "" : "none";
         if (on && l.el.classList.contains("routeEta")) {
           // 终点贴近顶栏或右边框时，把时间牌放到另一侧。
           l.el.style.translate = (p.x > w - 225 ? "calc(-100% - 12px)" : "12px")
             + (p.y < 115 ? " 8px" : " calc(-100% - 6px)");
         }
-        if (on) {
-          l.el.style.transform = `translate(${p.x.toFixed(1)}px, ${p.y.toFixed(1)}px)`;
-          if (l.unitMark) {
-            l.el.classList.remove("roof-member", "roof-lead", "roof-stacked");
-            delete l.el.dataset.roofKey;
-            l.el.style.removeProperty("--stack-idx");
-          }
-        }
+        if (on) l.el.style.transform = `translate(${p.x.toFixed(1)}px, ${p.y.toFixed(1)}px)`;
       }
     }
 
-    const visibleRoofs = new Set<string>();
-    for (const [key, bucket] of roofBuckets) {
-      const { b, color, items } = bucket;
-      let leadIdx = 0;
-      let anySel = false;
-      let totalMen = 0;
-      for (let i = 0; i < items.length; i++) {
-        const it = items[i];
-        if (!anySel && it.unitMark && this.selected?.ids.has(it.unitMark.id)) {
-          leadIdx = i;
-          anySel = true;
-        }
-        if (it.unitDef?.men) totalMen += it.unitDef.men;
-      }
-      const leadLift = items[leadIdx].lift ? items[leadIdx].lift!() : (b.standH + LIFT);
-      const p = this.view.project(b.x, b.y, leadLift / this.view.exag);
-      const on = p.visible && p.x > -90 && p.y > -90 && p.x < w + 90 && p.y < h + 90;
-      if (!on) {
+    for (const [key, { b, items }] of roofBuckets) {
+      const lift = items[0].lift?.() ?? b.standH + LIFT;
+      const p = this.view.project(b.x, b.y, lift / this.view.exag);
+      if (!(p.visible && p.x > -90 && p.y > -90 && p.x < w + 90 && p.y < h + 90)) {
         for (const it of items) it.el.style.display = "none";
         continue;
       }
-      const sibKeys = multiColorByBld.get(b.idx) ?? [key];
-      const tierLift = Math.max(0, sibKeys.indexOf(key)) * 54;
-      const rx = p.x;
-      const ry = p.y - tierLift;
-      const isStack = items.length >= 3;
-      const expanded = !isStack || this.pinnedRoofs.has(key) || this.hoveredRoof === key;
-      let roofSpan = 84;
-
-      if (!isStack || expanded) {
-        const widths = items.map((it) => Math.max(58, Math.min(96, (it.nameLen ?? 6) * 6.5 + 12)));
-        const layout = layoutRoofSquads(widths, leadIdx, 6, 54);
-        roofSpan = layout.span;
-        for (const slot of layout.slots) {
-          const it = items[slot.idx];
-          it.el.style.display = "";
-          it.el.style.transform = `translate(${(rx + slot.x).toFixed(1)}px, ${(ry - 26 - slot.rise).toFixed(1)}px)`;
-          it.el.classList.add("roof-member");
-          it.el.classList.toggle("roof-lead", slot.idx === leadIdx);
-          it.el.classList.remove("roof-stacked");
-          it.el.style.removeProperty("--stack-idx");
-          if (isStack) it.el.dataset.roofKey = key;
-          else delete it.el.dataset.roofKey;
-        }
-      } else {
-        const lead = items[leadIdx];
-        lead.el.style.display = "";
-        lead.el.style.transform = `translate(${rx.toFixed(1)}px, ${(ry - 26).toFixed(1)}px)`;
-        lead.el.classList.add("roof-member", "roof-lead");
-        lead.el.classList.remove("roof-stacked");
-        lead.el.dataset.roofKey = key;
-        lead.el.style.removeProperty("--stack-idx");
-
-        let stackSlot = 0;
-        for (let i = 0; i < items.length; i++) {
-          if (i === leadIdx) continue;
-          stackSlot++;
-          const it = items[i];
-          it.el.dataset.roofKey = key;
-          it.el.classList.add("roof-member", "roof-stacked");
-          it.el.classList.remove("roof-lead");
-          if (stackSlot > 2) {
-            it.el.style.display = "none";
-            continue;
-          }
-          it.el.style.display = "";
-          it.el.style.transform = `translate(${(rx + stackSlot * 6).toFixed(1)}px, ${(ry - 26 - stackSlot * 3.5).toFixed(1)}px)`;
-          it.el.style.setProperty("--stack-idx", String(stackSlot));
-        }
-      }
-
-      visibleRoofs.add(key);
-      let rNode = this.roofNodes.get(key);
-      if (!rNode) {
-        const el = document.createElement("div");
-        el.className = "rroof";
-        const pill = document.createElement(isStack ? "button" : "span");
-        if (isStack) (pill as HTMLButtonElement).type = "button";
-        pill.className = "roof-pill";
-        el.appendChild(pill);
-        this.labelRoot.appendChild(el);
-        rNode = { el, pill, isStack, sig: "" };
-        this.roofNodes.set(key, rNode);
-      } else if (rNode.isStack !== isStack) {
-        const pill = document.createElement(isStack ? "button" : "span");
-        if (isStack) (pill as HTMLButtonElement).type = "button";
-        pill.className = "roof-pill";
-        rNode.pill.replaceWith(pill);
-        rNode.pill = pill;
-        rNode.isStack = isStack;
-        rNode.sig = "";
-      }
-      rNode.el.style.display = "";
-      rNode.el.style.setProperty("--c", COLORS[color]?.hex ?? "#f0c786");
-      rNode.el.style.setProperty("--roof-span", `${Math.round(roofSpan)}px`);
-      rNode.el.style.transform = `translate(${rx.toFixed(1)}px, ${ry.toFixed(1)}px)`;
-      if (isStack) rNode.el.dataset.roofKey = key;
-      else delete rNode.el.dataset.roofKey;
-      rNode.el.classList.toggle("sel", anySel);
-      rNode.el.classList.toggle("expanded", isStack && expanded);
-      const sig = `${isStack ? 1 : 0}|${items.length}|${totalMen}`;
-      if (sig !== rNode.sig) {
-        rNode.sig = sig;
-        if (isStack) {
-          rNode.pill.innerHTML = totalMen > 0
-            ? `<b>×${items.length}</b><i></i><span>${MAN_ICON_SVG}${totalMen}</span>`
-            : `<b>×${items.length}</b>`;
-          rNode.pill.title = totalMen > 0
-            ? `同楼 ${items.length} 队 · 总兵力 ${totalMen} 人 · 悬停展开，点击固定/收起`
-            : `同楼 ${items.length} 队 · 悬停展开，点击固定/收起`;
-        } else {
-          rNode.pill.innerHTML = totalMen > 0
-            ? `<span>${MAN_ICON_SVG}${totalMen}</span>`
-            : `<b>×${items.length}</b>`;
-          rNode.pill.title = totalMen > 0
-            ? `同楼 ${items.length} 队 · 总兵力 ${totalMen} 人`
-            : `同楼 ${items.length} 队`;
-        }
-      }
+      this.board.placeRoof(key, b.idx, p.x, p.y, items.map(({ unit, el }) => {
+        const { mark, def, piece } = unit!;
+        return {
+          id: mark.id, el, piece, selected: !!this.selected?.ids.has(mark.id),
+          color: COLORS[mark.color]?.hex ?? "#f0c786", men: def?.men ?? 0,
+        };
+      }));
     }
-
-    for (const [key, rNode] of this.roofNodes) {
-      if (!visibleRoofs.has(key)) {
-        rNode.el.remove();
-        this.roofNodes.delete(key);
-        if (this.hoveredRoof === key) this.hoveredRoof = null;
-      }
-    }
+    this.board.endFrame();
   }
 
   // ---------- 内容 ----------
@@ -905,37 +749,31 @@ export class Overlay {
         break;
       case "unit": {
         const u = this.resolveMark(m);
-        const sel = this.selected?.ids.has(m.id) ? " sel" : "";
-        const prev = key === "preview" ? " preview" : "";
+        const preview = key === "preview";
         const name = u?.name ?? "未知单位";
-        const roofTag = key === "preview" && (m.roof ?? 0) > 2 ? `<small class="roof">进楼</small>` : "";
-        const html = buildPlateInnerHtml(u ? unitIcon(u, m.color) : "?", `${escapeHtml(name)}${roofTag}`);
-        const el = this.label(key, p0[0], p0[1], html, `unit${sel}${prev}`, col);
-        if (key !== "preview") {
+        const el = this.label(key, p0[0], p0[1], "", "unit", col);
+        const inBld = u?.type === "Infantry" && m.garrison !== false && this.garrisonInfo?.(m)?.canEnterNow;
+        const inForest = !preview && (u?.type === "Vehicle" || u?.type === "Infantry")
+          && !inBld && this.hf?.cover(p0[0], p0[1]) === FOREST;
+        if (!preview) {
           el.dataset.id = m.id;
-          const inBld = Boolean(u?.type === "Infantry" && m.garrison !== false && this.garrisonInfo?.(m)?.canEnterNow);
-          const inForest = Boolean(
-            u && (u.type === "Vehicle" || u.type === "Infantry") && !inBld && this.hf?.cover(p0[0], p0[1]) === FOREST,
-          );
-          if (inForest) {
-            const flankL = el.querySelector<HTMLElement>(".mc-flank-l");
-            if (flankL) flankL.innerHTML = renderFlankIconsHtml(true, 0, 0, 0).left;
-          }
           const tip = [name];
           if (u?.men) tip.push(`${u.men} 人`);
           if (inForest) tip.push("林中隐蔽");
           el.title = tip.join(" · ");
         }
-        const list = this.labels[key];
-        const entry = list[list.length - 1];
-        entry.lift = key === "preview"
-          ? () => (m.roof ?? 0) + LIFT
-          : () => (this.unitTop ? this.unitTop(m) : LIFT);
-        if (key === "marks") {
-          entry.unitMark = m;
-          entry.unitDef = u;
-          entry.nameLen = name.length;
-        }
+        const mount = () => {
+          const piece = createPiece(el, {
+            mode: "plan", icon: u ? unitIcon(u, m.color) : "?", name, enterBuilding: preview && (m.roof ?? 0) > 2,
+          });
+          if (preview) piece.update({ preview: true });
+          if (this.selected?.ids.has(m.id)) piece.update({ selected: true });
+          if (inForest) piece.update({ flank: { inForest, ifvSupplyTier: 0, flareTier: 0, ammoTier: 0 } });
+          return piece;
+        };
+        const entry = this.labels[key].at(-1)!;
+        entry.lift = preview ? () => (m.roof ?? 0) + LIFT : () => this.unitTop?.(m) ?? LIFT;
+        entry.unit = { mark: m, def: u, piece: mount(), mount };
         break;
       }
     }

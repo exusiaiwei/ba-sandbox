@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "id": "round-grove",
+  "revision": "r1",
+  "vegetation": { "crown": "round", "tint": "#ebffdf", "roughness": 0.84 }
+}

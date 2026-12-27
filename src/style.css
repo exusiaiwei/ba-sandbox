@@ -1,3 +1,6 @@
+@import "./shell/instruments.css";
+@import "./shell/rail.css";
+
 /* 断箭战术沙盘 — 全幅悬浮指挥台布局（Operate 模式，4px 间距基数） */
 :root {
   --bg: #111210;
@@ -157,25 +160,15 @@ button:disabled { opacity: 0.36; cursor: default; }
   min-height: 38px;
 }
 .hud-cluster::before,
-#tools::before,
 .popover::before,
-#unitPanel::before,
-#unitCard::before,
-#replayCard::before,
-#replayDrawer::before,
-#replayDock::before,
-#ringOpts::before,
-#routeOpts::before,
-#flightOpts::before,
-#toolBanner::before,
-#chatPanel::before {
+.shell-rim::before {
   content: "";
   position: absolute;
   left: 14px;
   right: 14px;
   top: 0;
   height: 1px;
-  background: linear-gradient(90deg, transparent, rgba(240, 199, 134, 0.58), transparent);
+  background: linear-gradient(90deg, transparent, var(--rim, rgba(240, 199, 134, 0.58)), transparent);
   pointer-events: none;
   z-index: 2;
 }
@@ -622,15 +615,7 @@ button:disabled { opacity: 0.36; cursor: default; }
 .uitem small { display: block; color: var(--muted); font-size: 10px; margin-top: 0.5px; }
 
 /* ---------- 右侧微缩单位详情卡（沙盘与回放共用手表刻度仪语言，280px 紧凑体量） ---------- */
-#unitCard,
-#replayCard {
-  position: fixed;
-  right: var(--sp-3);
-  top: 58px;
-  width: 280px;
-  z-index: 16;
-  max-height: calc(100vh - 116px);
-  overflow-y: auto;
+.rail-detail {
   background: var(--panel-bg);
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
@@ -1489,7 +1474,7 @@ body.replay-mode #hintBtn { bottom: 19px; }
   position: fixed;
   top: 58px;
   left: 62px;
-  bottom: 64px;
+  bottom: max(64px, var(--dock-height, 52px) + 12px);
   width: 308px;
   z-index: 17;
   display: flex;
@@ -1776,42 +1761,33 @@ body.replay-mode #hintBtn { bottom: 19px; }
 
 /* 全局战况 */
 .rp-kd-card {
-  background: var(--surface-2);
-  border: 1px solid var(--line);
-  border-radius: var(--r-sm);
   padding: 9px 10px;
   margin-bottom: 10px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  font-variant-numeric: tabular-nums;
+  gap: var(--sp-2);
 }
-.rp-kd-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 8px;
-}
+.rp-kd-head { align-items: flex-start; }
 .rp-kd-title {
   display: flex;
   flex-direction: column;
   gap: 1px;
   min-width: 0;
 }
-.rp-kd-title b { font-size: 12px; font-weight: 700; color: var(--text); }
+.rp-kd-title b { font-size: var(--instrument-value); font-weight: 700; color: var(--text); }
 .rp-kd-title span { font-size: 10.5px; color: var(--muted); white-space: nowrap; }
 .rp-kd-seg {
   display: inline-flex;
   padding: 2px;
   border-radius: var(--r-sm);
-  background: rgba(14, 15, 13, 0.72);
+  background: var(--instrument-switch);
   border: 1px solid var(--line);
   flex: none;
 }
 .rp-kd-seg button {
   height: 22px;
   padding: 0 8px;
-  font-size: 11px;
+  font-size: var(--instrument-caption);
   font-weight: 600;
   border: none;
   border-radius: 4px;
@@ -1824,7 +1800,7 @@ body.replay-mode #hintBtn { bottom: 19px; }
 }
 .rp-totals {
   color: var(--muted);
-  font-size: 11px;
+  font-size: var(--instrument-caption);
   line-height: 1.4;
   text-align: center;
   background: var(--surface);
@@ -1835,8 +1811,6 @@ body.replay-mode #hintBtn { bottom: 19px; }
   width: 100%;
   table-layout: fixed;
   border-collapse: collapse;
-  font-size: 11px;
-  white-space: nowrap;
 }
 .rp-vs th, .rp-vs td { padding: 3px 0; }
 .rp-vs tr > :first-child { text-align: left; }
@@ -1888,7 +1862,7 @@ body.replay-mode #hintBtn { bottom: 19px; }
   gap: 8px;
   padding-top: 6px;
   border-top: 1px solid var(--line);
-  font-size: 11px;
+  font-size: var(--instrument-caption);
   color: var(--muted);
 }
 .rp-cap-strip .cv {
@@ -2160,7 +2134,6 @@ body.replay-mode #hintBtn { bottom: 19px; }
 @media (max-width: 860px) {
   #toolBanner { display: none !important; }
   #unitPanel { width: 260px; }
-  #unitCard, #replayCard { width: 280px; }
   #rpScore { display: none; }
 }
 @media (max-height: 760px) {
@@ -2247,6 +2220,26 @@ body.brief {
 }
 
 
+/* 进度一行，速度和开关一行，给右下角快捷键入口留出空间。 */
+@media (max-width: 760px) {
+  #replayDock {
+    left: var(--sp-3);
+    right: 48px;
+    width: auto;
+    transform: none;
+    flex-wrap: wrap;
+    gap: 4px;
+    padding: 5px;
+  }
+  #replayDock .sep { display: none; }
+  #rpSyncTag { max-width: calc(100% - 112px); overflow: hidden; text-overflow: ellipsis; }
+  .rp-scrub-wrap { min-width: 0; flex: 1 1 calc(100% - 140px); }
+  #rpSpeed { margin-right: auto; }
+  #rpSpeed button { padding-inline: 2px; }
+  .rp-toggles { gap: 2px; }
+  .rp-toggles button.icon { width: 26px; }
+}
+
 @media (max-width: 955px) {
   #bar .pill-btn { padding-inline: 5px; }
   #bar .brand { display: none; }
@@ -2330,9 +2323,12 @@ body.brief {
   display: inline-flex; height: 22px; color: var(--accent); background: var(--accent-soft);
   border-color: #e6c28650; font-size: 13px; padding: 0 6px; vertical-align: middle;
 }
-body.replay-mode #gridBtn { bottom: 72px; right: 12px; }
-body.replay-mode #gridPanel { bottom: 110px; }
-body.replay-mode #gridNotice { bottom: 80px; }
+body.replay-mode #gridBtn { bottom: var(--dock-top); right: 12px; }
+body.replay-mode #gridPanel {
+  bottom: calc(var(--dock-top) + 38px);
+  max-height: calc(100dvh - var(--rail-top) - var(--dock-top) - 38px);
+}
+body.replay-mode #gridNotice { bottom: calc(var(--dock-top) + 8px); }
 #gridCursor { display: flex; align-items: center; gap: 7px; padding: 5px 8px; }
 #gridCursor i {
   position: relative; width: 15px; height: 15px;

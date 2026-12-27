@@ -31,10 +31,10 @@ export const BRASS_CLASP_SVG = `<svg class="mh-clasp" viewBox="0 0 64 36" fill="
   <g stroke="#080b0a" stroke-width="3.2" stroke-linecap="square" stroke-linejoin="miter">
     <path d="M2 11V5.2L5.2 2H11M53 2H58.8L62 5.2V11M2 25V30.8L5.2 34H11M53 34H58.8L62 30.8V25"/>
   </g>
-  <g stroke="url(#ba-brass)" stroke-width="1.45" stroke-linecap="square" stroke-linejoin="miter">
+  <g stroke="var(--piece-metal, url(#ba-brass))" stroke-width="1.45" stroke-linecap="square" stroke-linejoin="miter">
     <path d="M2 11V5.2L5.2 2H11M53 2H58.8L62 5.2V11M2 25V30.8L5.2 34H11M53 34H58.8L62 30.8V25"/>
   </g>
-  <path d="M16 2h32M16 34h32" stroke="#f0c786" stroke-opacity=".28" stroke-width=".85"/>
+  <path d="M16 2h32M16 34h32" stroke="var(--piece-metal, #f0c786)" stroke-opacity=".28" stroke-width=".85"/>
   <path d="M32 .5 34 2 32 3.5 30 2Z" fill="#fff3ca" stroke="#080b0a" stroke-width=".7"/>
 </svg>`;
 
@@ -218,55 +218,4 @@ export function applyPlateStatus(
     if (cache.flankLEl) cache.flankLEl.innerHTML = html.left;
     if (cache.flankREl) cache.flankREl.innerHTML = html.right;
   }
-}
-
-export interface RoofSlot {
-  /** 原输入数组中的下标 */
-  idx: number;
-  /** 相对屋顶锚点的水平偏移（px） */
-  x: number;
-  /** 相对最底排的向上抬升偏移（px） */
-  rise: number;
-}
-
-/**
- * 同栋楼多队步兵展开排版（每行最多 3 队；4 队排成 2×2；≥3 队展开时将主队置中，零跳动）。
- * 返回各队相对锚点的 (x, rise) 及最底排托线跨度 span。
- */
-export function layoutRoofSquads(
-  widths: readonly number[],
-  leadIdx: number,
-  gap = 6,
-  rowStep = 48,
-): { slots: RoofSlot[]; span: number } {
-  const n = widths.length;
-  if (n === 0) return { slots: [], span: 0 };
-  const order: number[] = [];
-  for (let i = 0; i < n; i++) {
-    if (i !== leadIdx) order.push(i);
-  }
-  const firstRowCols = Math.ceil(n / Math.ceil(n / 3));
-  const leadPos = n >= 3 ? Math.floor(firstRowCols / 2) : Math.min(leadIdx, order.length);
-  order.splice(leadPos, 0, leadIdx);
-
-  const slots: RoofSlot[] = [];
-  let rise = 0;
-  let bottomSpan = 0;
-  for (let i = 0; i < n;) {
-    const remaining = n - i;
-    const cols = Math.ceil(remaining / Math.ceil(remaining / 3));
-    let span = gap * (cols - 1);
-    for (let j = 0; j < cols; j++) span += widths[order[i + j]];
-    if (i === 0) bottomSpan = span;
-    let x = -span / 2;
-    for (let j = 0; j < cols; j++) {
-      const idx = order[i + j];
-      const w = widths[idx];
-      slots.push({ idx, x: x + w / 2, rise });
-      x += w + gap;
-    }
-    rise += rowStep;
-    i += cols;
-  }
-  return { slots, span: Math.max(54, bottomSpan - 12) };
 }

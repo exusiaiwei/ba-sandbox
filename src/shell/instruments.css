@@ -1,0 +1,48 @@
+/* 全局战况与房间状态共享这组语义。字体、阵营色和状态值由应用提供。 */
+.instrument {
+  --accent: var(--shell-accent, #f0c786);
+  --accent-soft: color-mix(in srgb, var(--accent) 14%, transparent);
+  --instrument-success: #88d9b8;
+  --instrument-error: #ff9185;
+  --instrument-switch: rgb(14 15 13 / 72%);
+  --instrument-caption: 11px;
+  --instrument-value: 12px;
+  --rim: color-mix(in srgb, var(--accent) 58%, transparent);
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+.instrument-inset {
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: max(0px, var(--shell-radius, 10px) - 4px);
+}
+.instrument.popover { border-radius: max(0px, var(--shell-radius, 10px) - 1px); }
+.instrument-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+}
+.instrument-grid { font-size: var(--instrument-caption); white-space: nowrap; }
+
+/* 本机深色底图优先。实验表面只在已接入的面板内覆盖，不改变棋子与地图。 */
+[data-surface="ivory"] body.brief .instrument { --accent: #f0c786; }
+[data-surface="ivory"] body:not(.brief) .instrument {
+  color-scheme: light;
+  --surface: #e7dfce;
+  --surface-2: #fffaf0;
+  --surface-3: #efe7d5;
+  --panel-bg: linear-gradient(180deg, #fffaf1, #f4eddd);
+  --text: #282b26;
+  --muted: #585b54;
+  --line: rgb(66 54 37 / 19%);
+  --line-strong: rgb(66 54 37 / 43%);
+  --line-brass: rgb(96 72 35 / 39%);
+  --accent: color-mix(in srgb, var(--shell-accent, #f0c786) 40%, #281906);
+  --instrument-switch: #ebe4d6;
+  --instrument-success: #1c6a50;
+  --instrument-error: #a13829;
+}
+[data-surface="ivory"] body:not(.brief) .instrument :is(.t0, .t1) {
+  color: color-mix(in srgb, var(--team), black 25%);
+}

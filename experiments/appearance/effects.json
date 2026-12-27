@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "id": "ember-burst",
+  "revision": "r1",
+  "effects": { "destruction": "burst", "scale": 1, "fragments": 9 }
+}

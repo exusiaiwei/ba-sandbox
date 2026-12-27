@@ -61,30 +61,9 @@ export function bindUnitSelection(host: SelectionHost) {
     return view.pick(x - r.left, y - r.top);
   }
 
-  // 以不随高亮移动的 HUD 中心做命中测试，折叠的楼内小队共用领队位置。
+  // 标记层与画布同占整个视口。每帧只投影一次，框选/双击沿用同一组可见对象。
   function visible(left = 0, top = 0, right = innerWidth, bottom = innerHeight) {
-    const units = labels.querySelectorAll<HTMLElement>(".unit[data-id]");
-    const hit = new Set<string>();
-    const roofs = new Set<string>();
-    for (const el of units) {
-      if (!el.style.transform || el.classList.contains("roof-stacked")) continue;
-      const r = el.querySelector(".mini-hud")!.getBoundingClientRect();
-      if (!r.width || !r.height) continue;
-      const x = r.left + r.width / 2, y = r.top + r.height / 2;
-      if (x < left || x > right || y < top || y > bottom) continue;
-      hit.add(el.dataset.id!);
-      if (el.dataset.roofKey && el.classList.contains("roof-lead")) roofs.add(el.dataset.roofKey);
-    }
-    if (roofs.size) for (const el of units) {
-      if (el.classList.contains("roof-stacked") && roofs.has(el.dataset.roofKey!)) hit.add(el.dataset.id!);
-    }
-    return hit;
-  }
-
-  function highlight(hit: Set<string>) {
-    for (const el of labels.querySelectorAll<HTMLElement>(".unit[data-id]")) {
-      el.classList.toggle("in-box", hit.has(el.dataset.id!));
-    }
+    return overlay.board.inRect(left, top, right, bottom);
   }
 
   function cancel() {
@@ -92,7 +71,7 @@ export function bindUnitSelection(host: SelectionHost) {
     if (start) {
       if (canvas.hasPointerCapture(start.pointer)) canvas.releasePointerCapture(start.pointer);
       box.hidden = true;
-      highlight(new Set());
+      overlay.board.highlight(new Set());
     }
     const moved = drag?.moved;
     start = drag = down = last = undefined;
@@ -101,9 +80,9 @@ export function bindUnitSelection(host: SelectionHost) {
   }
 
   labels.addEventListener("pointerdown", e => {
-    const el = (e.target as Element).closest<HTMLElement>(".unit[data-id]");
-    if (!el || !e.isPrimary || e.button !== 0 || editor.inReplay) return;
-    const id = el.dataset.id!;
+    if (!e.isPrimary || e.button !== 0 || editor.inReplay) return;
+    const id = overlay.board.target(e);
+    if (id === undefined) return;
     if (tools.tool === "eraser") return void editor.remove([id]);
     const mark = editor.get(id);
     if (!mark || !host.idle()) return;
@@ -155,7 +134,7 @@ export function bindUnitSelection(host: SelectionHost) {
       const hit = visible(left, top, right, bottom);
       box.hidden = false;
       Object.assign(box.style, { left: left + "px", top: top + "px", width: right - left + "px", height: bottom - top + "px" });
-      highlight(hit);
+      overlay.board.highlight(hit);
       return;
     }
     const d = drag;

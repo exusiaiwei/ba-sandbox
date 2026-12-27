@@ -100,7 +100,7 @@
   z-index: 6;
 }
 :is(.rlbl, .lbl.unit):is(.sel, .in-box) .ms {
-  transform: translateY(-1.5px);
+  transform: translateY(var(--plate-lift, -1.5px));
 }
 :is(.rlbl, .lbl.unit):is(.sel, .in-box) .ms:has(.gl) {
   filter: drop-shadow(0 1px 0 #070a09) drop-shadow(0 3.5px 4px rgba(4, 7, 6, 0.86));
@@ -171,11 +171,11 @@
 }
 :is(.rlbl, .lbl.unit:not(.preview)).in-box .mh-clasp {
   opacity: 0.82;
-  transform: translateY(-1.5px);
+  transform: translateY(var(--plate-lift, -1.5px));
 }
 :is(.rlbl, .lbl.unit:not(.preview)).sel .mh-clasp {
   opacity: 1;
-  transform: translateY(-1.5px);
+  transform: translateY(var(--plate-lift, -1.5px));
 }
 
 /* 圆润微胶囊血条（受损才显现，选中时随剪影和黄铜扣同步轻抬） */
@@ -197,7 +197,7 @@
   display: block;
 }
 :is(.rlbl, .lbl.unit):is(.sel, .in-box) .mh-hp {
-  transform: translateY(-1.5px);
+  transform: translateY(var(--plate-lift, -1.5px));
 }
 :is(.rlbl, .lbl.unit) .mh-hp-fill {
   display: block;
@@ -285,7 +285,7 @@
 }
 :is(.rlbl, .lbl.unit):is(.sel, .in-box) .mc-flank-l,
 :is(.rlbl, .lbl.unit):is(.sel, .in-box) .mc-flank-r {
-  transform: translateY(-1.5px);
+  transform: translateY(var(--plate-lift, -1.5px));
 }
 /* 驻楼步兵多队并排时右翼仅可能出现缺弹图标，紧贴图标右上侧避免蹭到相邻班组 */
 :is(.rlbl, .lbl.unit).roof-member .mc-flank-r {
@@ -406,9 +406,42 @@
 /* 驻楼步兵多队归组：被折叠在后的虚影牌与共享底托微徽（.rroof） */
 :is(.rlbl, .lbl.unit).roof-member .nm {
   padding-inline: 2px;
-  max-width: 92px;
+  max-width: var(--roof-name-width, var(--piece-name-width, 92px));
   overflow: hidden;
   text-overflow: ellipsis;
+}
+/* 驻楼名称只改变可见性。为同楼注记留出一行，选中、悬停和战损均不移动剪影。 */
+:is(.rlbl, .lbl.unit):is(.roof-member, .roof-solo) {
+  --plate-lift: 0px;
+}
+:is(.rlbl, .lbl.unit):is(.roof-member, .roof-solo):not(.piece-side) {
+  padding-bottom: 16px;
+}
+:is(.rlbl, .lbl.unit):is(.roof-member, .roof-solo):not(.piece-side) .nm {
+  position: absolute;
+  bottom: 0;
+  left: 50%;
+  translate: -50% 0;
+  width: max-content;
+  margin: 0;
+}
+:is(.rlbl, .lbl.unit).roof-member:not(.roof-named) .nm,
+:is(.rlbl, .lbl.unit).roof-solo:not(:hover, .sel) .nm {
+  visibility: hidden;
+}
+:is(.rlbl, .lbl.unit).roof-member.roof-shared:not(.piece-side) .nm {
+  left: calc(50% + var(--roof-name-span) / 2);
+  max-width: calc(var(--roof-name-width) + var(--roof-name-span));
+  font-size: var(--nm-size);
+  letter-spacing: .015em;
+  pointer-events: none;
+}
+/* 长名先收紧字距，保留原行高，避免剪影和选框上下移动。 */
+:is(.rlbl, .lbl.unit).roof-tight:not(.piece-side) .nm {
+  padding-inline: 1px;
+  font-size: calc(var(--nm-size) * .9);
+  line-height: calc(var(--nm-size) * 1.15);
+  letter-spacing: -.02em;
 }
 :is(.rlbl, .lbl.unit).roof-lead {
   z-index: 4;
@@ -421,12 +454,12 @@
   opacity: calc(0.64 - var(--stack-idx, 1) * 0.16);
   pointer-events: none;
 }
-:is(.rlbl, .lbl.unit).roof-stacked :is(.nm, .mini-hud, .mh-stress-back) {
+:is(.rlbl, .lbl.unit).roof-stacked :is(.nm, .mini-hud, .mh-stress-back, .side-frame, .mc-crits, .mc-flank-l, .mc-flank-r) {
   opacity: 0;
   pointer-events: none;
 }
 
-/* 同楼底托锚点（独立对象池元素，居于底托细线与落地针正中，展开时原地零跳动） */
+/* 同楼底托与剪影独立定位，显名只需移动底托。 */
 .rroof {
   position: absolute;
   left: 0;
@@ -437,6 +470,23 @@
   z-index: 5;
   pointer-events: none;
   will-change: transform;
+}
+/* 人数底托在收名时贴近剪影。保持展开前后的命中区域连通，避免底托移出指针后反复开合。 */
+.rroof:not(.show-names) {
+  translate: -50% calc(-100% - var(--roof-lift, 0px));
+}
+.rroof.show-names .roof-pill::before {
+  content: "";
+  position: absolute;
+  inset: calc(-1px - var(--roof-lift, 0px)) -1px 100%;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .rroof { transition: translate 130ms ease-out; }
+  :is(.rlbl, .lbl.unit).roof-named .nm { animation: roof-caption-in 130ms ease-out; }
+}
+@keyframes roof-caption-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
 .rroof.dim {
   opacity: 0.2;
@@ -608,4 +658,112 @@
   }
   .rlbl.pressured:not(.unspotted) .mh-stress-back { opacity: 0.34; }
   .rlbl.critical-stress:not(.unspotted) .mh-stress-back { opacity: 0.50; }
+}
+
+/* 侧注棋子。62px 高的占位在受损、收名、远景悬停时都以剪影为中心。 */
+:is(.rlbl, .lbl.unit).piece-side {
+  width: var(--piece-w);
+  pointer-events: none;
+  height: 62px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  --clasp-w: calc(var(--piece-w) + 10px);
+}
+:is(.rlbl, .lbl.unit).piece-side .ms {
+  position: absolute;
+  scale: var(--piece-scale);
+}
+/* 透明留白必须穿透到下方棋子。主体、侧注和可悬停的状态图标各自接收事件。 */
+:is(.rlbl, .lbl.unit).piece-side:not(.preview, .roof-stacked) .ms {
+  width: var(--pw);
+  height: var(--piece-hit-height);
+  pointer-events: auto;
+}
+:is(.rlbl, .lbl.unit).piece-side:not(.preview, .roof-stacked, .compact) .nm {
+  pointer-events: auto;
+}
+:is(#replayLabels, #labels).passthrough .piece-side :is(.ms, .nm) {
+  pointer-events: none;
+}
+:is(.rlbl, .lbl.unit).piece-side .ms svg {
+  max-height: var(--ph);
+}
+:is(.rlbl, .lbl.unit).piece-side .mh-stress-back {
+  top: 17px;
+}
+:is(.rlbl, .lbl.unit).piece-side .side-frame {
+  position: absolute;
+  width: 100%;
+  height: var(--ph);
+  pointer-events: none;
+  z-index: 3;
+}
+:is(.rlbl, .lbl.unit).piece-side .mh-hp {
+  top: calc(50% + 15px);
+}
+:is(.rlbl, .lbl.unit).piece-side .nm {
+  position: absolute;
+  top: 50%;
+  left: calc(100% + 6px);
+  translate: 0 -50%;
+  margin: 0;
+  padding-inline: 3px;
+  border-left: 1.5px solid var(--piece-metal);
+  width: max-content;
+  max-width: var(--roof-name-width, var(--piece-name-width));
+  text-align: left;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.rlbl.piece-side.compact:hover .nm {
+  pointer-events: none;
+}
+.lbl.unit.piece-side.preview .roof {
+  position: absolute;
+  top: calc(50% + 10px);
+  left: calc(100% + 10px);
+  color: var(--piece-metal);
+  font-weight: 700;
+}
+:is(.rlbl, .lbl.unit).piece-side .mc-crits {
+  inset: 0 auto 0 -12px;
+  display: grid;
+  grid-template-rows: repeat(4, 1fr);
+  align-items: center;
+  translate: -50% 0;
+}
+.piece-side .mc-aim { grid-row: 1; }
+.piece-side .mc-load { grid-row: 2; }
+.piece-side .mc-opt { grid-row: 3; }
+.piece-side .mc-mob { grid-row: 4; }
+:is(.rlbl, .lbl.unit).piece-side .mc-crit {
+  position: static;
+  translate: none;
+}
+/* 原来的战术标记移到剪影上下两行，给左侧四个部件和右侧名称让位。 */
+:is(.rlbl, .lbl.unit).piece-side :is(.mc-flank-l, .mc-flank-r) {
+  flex-direction: row;
+  gap: 0;
+  left: 50%;
+  translate: -50% 0;
+}
+:is(.rlbl, .lbl.unit).piece-side .mc-flank-l {
+  top: 1px;
+  bottom: auto;
+}
+:is(.rlbl, .lbl.unit).piece-side .mc-flank-r {
+  top: auto;
+  bottom: 0;
+}
+:is(.rlbl, .lbl.unit).piece-side :is(.mc-flank-l, .mc-flank-r) .mc-tac,
+:is(.rlbl, .lbl.unit).piece-side :is(.mc-flank-l, .mc-flank-r) .mc-tac svg {
+  width: 10px;
+  height: 10px;
+}
+:is(.rlbl, .lbl.unit).piece-side:is(.sel, .in-box) :is(.mc-flank-l, .mc-flank-r) {
+  transform: none;
+}
+:is(.rlbl, .lbl.unit).roof-stacked :is(.mc-tac, .mc-crit) {
+  pointer-events: none;
 }

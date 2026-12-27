@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "id": "side-study",
+  "revision": "r1",
+  "board": { "renderer": "side", "maxWidth": 144, "gap": 8, "accent": "#f8dca0" }
+}
