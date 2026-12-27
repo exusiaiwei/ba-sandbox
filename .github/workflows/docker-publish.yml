@@ -2,11 +2,16 @@ name: Build and Push Docker Images
 
 on:
   push:
-    branches: ["main"]
+    branches: ["main", "beta"]
     tags: ["v*"]
   pull_request:
     branches: ["main"]
   workflow_dispatch:
+
+# 快速推送时串行发布 beta 镜像，避免较早的构建晚完成、覆盖新版本。
+concurrency:
+  group: ${{ github.ref == 'refs/heads/beta' && 'ba-sandbox-beta' || github.run_id }}
+  cancel-in-progress: false
 
 env:
   REGISTRY: ghcr.io
