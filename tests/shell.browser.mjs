@@ -30,6 +30,8 @@ try {
     });
     new RoomChat({ onRoomChange() {} }, () => null);
     setupPopovers({}, () => $("gridInput").focus());
+    const { setupReleaseNotes } = await import("/src/shell/release-notes.ts");
+    setupReleaseNotes({ unitDef: () => undefined });
     const members = new Map(Array.from({ length: 5 }, (_, i) => [i, {
       user: { name: "队友 " + i },
       health: { phase: i ? "ready" : "download", percent: 67, revision: 1, samples: [125, 139, 151] },
@@ -61,10 +63,14 @@ try {
   await transitions();
   assert.deepEqual(await colors(), classic);
   assert.equal(await page.textContent("#memberSummary"), "4 / 5 已同步");
+  const release = page.locator("#releaseBtn");
+  assert.ok(await release.evaluate(el => el.classList.contains("unread")));
+  assert.ok(await page.locator("#releasePanel").isHidden());
+  assert.ok(!(await page.textContent("#releaseChanges")).includes("珐琅剪影"));
   for (const [width, height] of [[1440,900], [960,700], [390,844], [854,480], [640,360], [568,320], [320,568]]) {
     await page.setViewportSize({ width, height });
     await settle();
-    const boxes = await page.evaluate(() => ["bar", "memberBtn", "replayCard", "chatPanel", "gridBtn", "replayDock"]
+    const boxes = await page.evaluate(() => ["bar", "memberBtn", "replayCard", "chatPanel", "gridBtn", "replayDock", "releaseBtn"]
       .map(id => document.getElementById(id).getBoundingClientRect().toJSON()));
     for (let i = 0; i < boxes.length; i++) {
       const b = boxes[i];
@@ -89,6 +95,17 @@ try {
       x: boxes[3].x, y: boxes[3].y, width: boxes[3].width, height: boxes[3].height,
     });
     await page.keyboard.press("Escape");
+    assert.ok(await input.evaluate(el => el === document.activeElement));
+    await release.click();
+    await transitions();
+    const log = await page.locator("#releasePanel").boundingBox();
+    assert.ok(log.x >= 0 && log.x + log.width <= width && log.y >= 0 && log.y + log.height <= boxes[4].top);
+    assert.ok(await page.locator("#releasePanel").evaluate(el => el.scrollWidth <= el.clientWidth));
+    assert.ok(await release.evaluate(el => !el.classList.contains("unread")));
+    assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem("ba-sandbox:prefs")).seenRelease),
+      JSON.parse(readFileSync("src/releases.json"))[0].version);
+    await page.keyboard.press("Escape");
+    assert.ok(await page.locator("#releasePanel").isHidden());
     assert.ok(await input.evaluate(el => el === document.activeElement));
     assert.equal(await input.inputValue(), "保留这段草稿");
   }

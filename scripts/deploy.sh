@@ -8,8 +8,8 @@ cd "$(dirname "$0")/.."
 : "${DEPLOY_HOST:?请设置 DEPLOY_HOST（ssh 主机）}"
 DEPLOY_DIR="${DEPLOY_DIR:-/srv/ba-sandbox}"
 
-if [ ! -f public/game/labels/index.json ]; then
-  echo "提示：没有游戏标牌（public/game/labels），这次部署会只用北约军标。" >&2
+if [ ! -f public/game/labels/index.json ] && [ ! -f public/game/enamel/index.json ]; then
+  echo "提示：未安装经典或珐琅剪影，这次部署会只用北约军标。" >&2
 fi
 
 source scripts/server-files.sh

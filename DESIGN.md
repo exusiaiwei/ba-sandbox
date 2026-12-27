@@ -36,6 +36,8 @@
 
 规划和回放各自判断可见性、单位身份、状态和允许的操作。把显示所需字段交给 `createPiece`，隐藏单位不得进入可点击投影。标题和名称采用纯文本。标牌图像通过现有图标解析器生成，在没有本机标牌时使用军标。
 
+图标统一由 [unitIcon](src/icons.ts) 解析。挂载珐琅母版后默认使用战棋色，已有的本机选择优先。缺少单个剪影时尝试经典标牌和军标。显式指定其他图标目录时不混入站点母版。棋子外观用 `board.finish` 选择 `engraved`（精雕）或 `airy`（清透）。用户的图标类型和配色独立于外观包。染色后仍使用固定的标牌尺寸，切换时不改变队伍和选区。
+
 绘制器在宿主元素内实现 `measure`、`update`、`dispose`。框选、选中、筛选变暗、开火可同时发生。测量给出相对投影点的四边占位、框选点、点击区、独立名称范围和叠牌偏移。DOM 绘制器要把点击区落实到实际元素，透明留白放行。鼠标按下时通过宿主对象找到单位，框选使用已投影的坐标。业务代码不查找绘制器内部元素。
 
 默认版把损伤图标放在血条上方。实验版将四个部件放在左侧独立位置。新的排版可以选择其他位置。固定镜头下，单位受损不改变自身或同楼相邻班的位置。只有默认版检查损伤图标在血条上方。
@@ -62,6 +64,7 @@
 
 - 运行 `npm test` 和 `npm run build`。检查生产产物不包含展示间及实验清单。
 - 浏览器用例接受本机 Playwright 的入口路径作为首个参数。按需设置 `CHROMIUM_PATH`。例如 `node tests/appearance.browser.mjs /path/to/playwright/index.mjs`。
+- `enamel.browser.mjs` 使用合成母版验证懒加载、换色、缓存和失败回退。
 - `piece.browser.mjs`、`plate-anchor.browser.mjs` 和 `board.browser.mjs` 检查位置、状态组合、长短名同楼、透明区命中和双击。另跑 `planning.browser.mjs` 检查真实地图操作。
 - `shell.browser.mjs` 检查宽屏、窄屏和矮横屏。用 `appearance.browser.mjs` 检查拖拽、坏配置和连续切换，用 `shared-review.browser.mjs` 检查五人复盘和换片时迟到的配置。
 - `effects.browser.mjs` 检查试放、合成录像切入、暂停换肤和进度回拖。用 `effects.test.mjs` 验证默认位置、确定性、实例容量及释放。

@@ -135,6 +135,12 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - name: Draft release notes for a stable version
         env:
           GH_TOKEN: ${{ github.token }}
@@ -146,4 +152,5 @@ jobs:
           # A retry must preserve any notes already edited by the maintainer.
           existing=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[].tag_name')
           if grep -Fxq "$TAG" <<< "$existing"; then exit 0; fi
-          gh release create "$TAG" --verify-tag --title "$TAG" --draft --generate-notes
+          notes=$(node scripts/release-notes.mjs "$TAG")
+          gh release create "$TAG" --verify-tag --title "$TAG" --draft --generate-notes --notes "$notes"

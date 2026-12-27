@@ -12,6 +12,7 @@ interface Prefs {
   color?: MarkColor;
   ringR?: number;
   miniScale?: number;
+  seenRelease?: string;
   icons?: IconMode;
   iconPalette?: IconPalette;
   peer?: { name: string; color: string };
