@@ -41,7 +41,7 @@ function blocked(storage) {
   assert.equal(storage.canUndo(), false);
   assert.equal(storage.canRedo(), false);
   const version = storage.revision;
-  storage.commit({ type: "insert", mark: mark("denied") });
+  storage.commit({ type: "insert", marks: [mark("denied")] });
   assert.equal(storage.undo(), false);
   assert.equal(storage.redo(), false);
   assert.equal(storage.get("denied"), undefined);
@@ -284,4 +284,58 @@ test("同一毫秒的标绘在删除重加和撤销后仍按相同顺序观察",
     assert.deepEqual(scene.observe(), memory.observe());
   }
   assert.deepEqual(scene.observe().marks.map(m => m.id), ["b", "a"]);
+});
+
+test("整组新增、平移、转向、删除各占一步，两种后端保持顺序、通知和历史一致", t => {
+  const store = fixture(t);
+  const scene = scenario(store);
+  const memory = createScenario({ id: store.sceneId, map: "coast" });
+  let frames = 0;
+  store.onChange(() => frames++);
+  function both(command, ids, changed = true) {
+    const before = frames;
+    for (const s of [scene, memory]) assert.equal(s.execute(command), changed);
+    assert.deepEqual(scene.observe(), memory.observe());
+    assert.equal(frames - before, Number(changed));
+    assert.deepEqual(scene.observe().marks.map(m => m.id), ids.split(""));
+  }
+  both(put(mark("x", 2)), "x");
+  both({ type: "putMany", marks: [{ ...unit("c"), at: 3 }, unit("a"), unit("b")] }, "abxc");
+  both({ type: "undo" }, "x");
+  both({ type: "redo" }, "abxc");
+  const move = (a, b) => ({ type: "updateMany", dragId: "drag",
+    updates: [drag("a", a), drag("b", b)].map(({ id, patch }) => ({ id, patch })) });
+  // 同一手势中两个单位依次吸附，不能因此把历史拆成两步。
+  both(move(2, 1), "abxc");
+  both(move(2, 1), "abxc", false);
+  both(move(2, 4), "abxc");
+  both(move(3, 5), "abxc");
+  both({ type: "undo" }, "abxc");
+  assert.deepEqual(scene.observe().marks.slice(0, 2).map(m => m.pts[0][0]), [1, 1]);
+  both({ type: "redo" }, "abxc");
+  assert.deepEqual(scene.observe().marks.slice(0, 2).map(m => m.pts[0][0]), [3, 5]);
+  both({ type: "updateMany", updates: ["a", "b"].map(id => ({ id, patch: { yaw: 2 } })) }, "abxc");
+  both({ type: "remove", ids: ["a", "b"] }, "xc");
+  both({ type: "undo" }, "abxc");
+  assert.equal(scene.observe().marks[0].yaw, 2);
+  both({ type: "undo" }, "abxc");
+  assert.equal(scene.observe().marks[0].yaw, undefined);
+});
+
+test("编组校验拒绝部分成功，禁止越图、重复目标、拖动改属性和只读写入", t => {
+  const store = fixture(t);
+  for (const scene of [scenario(store), createScenario({ id: "local", map: "coast" })]) {
+    const a = { id: "a", patch: { pts: [[5, 6]] } };
+    scene.execute({ type: "putMany", marks: [unit("a"), unit("b")] });
+    const before = scene.observe();
+    assert.throws(() => scene.execute({ type: "putMany", marks: [unit("c"), { ...unit("d"), map: "city" }] }), /地图/);
+    assert.throws(() => scene.execute({ type: "putMany", marks: [unit("c"), unit("c")] }), /重复/);
+    assert.throws(() => scene.execute({ type: "updateMany", updates: [a, a] }), /重复/);
+    assert.throws(() => scene.execute({ type: "updateMany", dragId: "grip", updates: [a, { id: "b", patch: { yaw: 1 } }] }), /拖动/);
+    assert.equal(scene.execute({ type: "updateMany", updates: [a, { ...a, id: "gone" }] }), false);
+    assert.equal(scene.observe(), before);
+  }
+  store.setSceneFrozen(true);
+  assert.equal(scenario(store).execute({ type: "putMany", marks: [unit("c")] }), false);
+  assert.equal(scenario(store).execute({ type: "updateMany", updates: [{ id: "b", patch: { yaw: 1 } }] }), false);
 });

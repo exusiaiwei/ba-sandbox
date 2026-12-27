@@ -39,8 +39,12 @@ export interface Mark {
 /** 增量编辑不能换标记身份、地图、时间或单位类型。 */
 export type MarkPatch = Partial<Pick<Mark, "label" | "pts" | "color" | "mods" | "yaw" | "alt" | "garrison" | "roof">>;
 
+export type MarkUpdate = { id: string; patch: MarkPatch };
+
 export type ScenarioCommand =
   | { type: "put"; mark: Mark }
+  | { type: "putMany"; marks: readonly Mark[] }
+  | { type: "updateMany"; updates: readonly MarkUpdate[]; dragId?: string }
   | { type: "remove"; id: string }
   | { type: "remove"; ids: readonly string[] }
   | { type: "update"; id: string; patch: MarkPatch; dragId?: string }
@@ -64,10 +68,10 @@ export interface Scenario {
   fork(newId: string): Scenario;
 }
 
-/** 一次提交是一个撤销步骤。只有同一手势连续拖动同一单位才合并。 */
+/** 一次提交是一个撤销步骤。只有同一手势连续拖动同一组单位才合并。 */
 export type SceneEdit =
-  | { type: "insert"; mark: Mark }
-  | { type: "replace"; mark: Mark; dragId?: string }
+  | { type: "insert"; marks: readonly Mark[] }
+  | { type: "replace"; marks: readonly Mark[]; dragKey?: string }
   | { type: "delete"; ids: readonly string[] };
 
 /** 每个后端绑定一个文档。场景负责单图作用域和业务校验，存储负责事务及本地历史。 */

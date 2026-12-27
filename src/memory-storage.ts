@@ -12,9 +12,11 @@ export function memoryStorage(initial: readonly Mark[]): SceneStorage {
   let lastDrag: string | undefined;
   let revision = 0;
   function apply(changes: Change[], reverse = false) {
-    // 删除从后往前做，恢复时从前往后插回。
+    // 按最终位置从前向后插入，按原位置从后向前删除。撤销时顺序相反。
+    const inserting = !changes[0].before;
+    const forward = reverse ? !inserting : inserting;
     for (let i = 0; i < changes.length; i++) {
-      const { index, before, after } = changes[reverse ? i : changes.length - 1 - i];
+      const { index, before, after } = changes[forward ? i : changes.length - 1 - i];
       const from = reverse ? after : before, to = reverse ? before : after;
       if (from && to) marks[index] = to;
       else if (to) marks.splice(index, 0, to);
@@ -37,30 +39,41 @@ export function memoryStorage(initial: readonly Mark[]): SceneStorage {
     commit(edit: SceneEdit) {
       const changes: Change[] = [];
       if (edit.type === "insert") {
-        const mark = edit.mark;
-        if (!order.has(mark.id)) order.set(mark.id, order.size);
-        const index = marks.findIndex(m => m.at > mark.at ||
-          (m.at === mark.at && order.get(m.id)! > order.get(mark.id)!));
-        changes.push({ index: index < 0 ? marks.length : index, after: edit.mark });
+        for (const m of edit.marks) if (!order.has(m.id)) order.set(m.id, order.size);
+        const compare = (a: Mark, b: Mark) => a.at - b.at || order.get(a.id)! - order.get(b.id)!;
+        let pos = 0;
+        for (const after of [...edit.marks].sort(compare)) {
+          while (pos < marks.length && compare(marks[pos], after) < 0) pos++;
+          changes.push({ index: pos + changes.length, after });
+        }
       } else if (edit.type === "replace") {
-        const index = marks.findIndex(m => m.id === edit.mark.id);
-        changes.push({ index, before: marks[index], after: edit.mark });
+        const next = new Map(edit.marks.map(m => [m.id, m]));
+        marks.forEach((before, index) => {
+          const after = next.get(before.id);
+          if (after) changes.push({ index, before, after });
+        });
       } else {
         const ids = new Set(edit.ids);
         marks.forEach((before, index) => {
           if (ids.has(before.id)) changes.push({ index, before });
         });
       }
-      const dragId = edit.type === "replace" ? edit.dragId : undefined;
-      const previous = history[cursor - 1]?.[0];
-      if (dragId && dragId === lastDrag && previous?.after?.id === changes[0].after?.id) {
-        previous.after = changes[0].after;
+      if (!changes.length) return;
+      const dragKey = edit.type === "replace" ? edit.dragKey : undefined;
+      if (dragKey && dragKey === lastDrag) {
+        const previous = history[cursor - 1];
+        const byIndex = new Map(previous.map(c => [c.index, c]));
+        for (const change of changes) {
+          const old = byIndex.get(change.index);
+          if (old) old.after = change.after;
+          else previous.push(change);
+        }
       } else {
         history.length = cursor;
         cursor++;
         history.push(changes);
       }
-      lastDrag = dragId;
+      lastDrag = dragKey;
       apply(changes);
     },
   };

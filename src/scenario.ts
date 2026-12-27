@@ -98,25 +98,46 @@ export function createScenario({ id, map, marks = [], storage, annotations = fal
       switch (command.type) {
         case "undo": return backend.undo();
         case "redo": return backend.redo();
-        case "put": {
-          if (backend.get(command.mark.id)) throw new Error("标记 ID 重复");
-          backend.commit({ type: "insert", mark: prepare(command.mark, true) });
+        case "put":
+        case "putMany": {
+          const incoming = command.type === "put" ? [command.mark] : command.marks;
+          if (!incoming.length) return false;
+          const seen = new Set<string>();
+          const marks = incoming.map(m => {
+            if (seen.has(m.id) || backend.get(m.id)) throw new Error("标记 ID 重复");
+            seen.add(m.id);
+            return prepare(m, true);
+          });
+          backend.commit({ type: "insert", marks });
           break;
         }
-        case "update": {
-          const before = here(command.id);
-          if (!before) return false;
-          const patch = command.patch;
-          checkPatch(before, patch, annotations);
-          const keys = Object.keys(patch) as (keyof MarkPatch)[];
+        case "update":
+        case "updateMany": {
+          const updates = command.type === "update" ? [command] : command.updates;
           const { dragId } = command;
-          if (dragId !== undefined) {
-            checkId(dragId);
-            if (!patch.pts || keys.some(k => k !== "pts" && k !== "roof")) throw new Error("拖动只能调整位置");
+          if (dragId !== undefined) checkId(dragId);
+          const targets = new Set<string>();
+          const marks: Mark[] = [];
+          // 任一成员已被移除或校验失败时，整组都不提交。
+          for (const { id, patch: input } of updates) {
+            if (targets.has(id)) throw new Error("标记 ID 重复");
+            targets.add(id);
+            const before = here(id);
+            if (!before) return false;
+            const patch = input.pts && !Object.hasOwn(input, "roof") && before.roof !== undefined
+              ? { ...input, roof: undefined } : input;
+            checkPatch(before, patch, annotations);
+            const keys = Object.keys(patch) as (keyof MarkPatch)[];
+            if (dragId && (!patch.pts || keys.some(k => k !== "pts" && k !== "roof"))) {
+              throw new Error("拖动只能调整位置");
+            }
+            if (keys.every(k => unchanged(before, patch, k))) continue;
+            marks.push(prepare({ ...before, ...patch }, keys.includes("pts") && !unchanged(before, patch, "pts")));
           }
-          if (keys.every(k => unchanged(before, patch, k))) return false;
-          const mark = prepare({ ...before, ...patch }, keys.includes("pts") && !unchanged(before, patch, "pts"));
-          backend.commit({ type: "replace", mark, dragId });
+          if (!marks.length) return false;
+          // 步兵吸附时部分成员可能暂时不动。手势按完整选区识别，只写实际变化的标记。
+          const dragKey = dragId && JSON.stringify([dragId, ...Array.from(targets).sort()]);
+          backend.commit({ type: "replace", marks, dragKey });
           break;
         }
         case "remove":
