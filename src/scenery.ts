@@ -49,7 +49,16 @@ function rand(i: number) {
   return x - Math.floor(x);
 }
 
-function shapeGeometry(shape: BuildingShape): THREE.BufferGeometry {
+type RenderShape = BuildingShape | "tower";
+function shapeGeometry(shape: RenderShape): THREE.BufferGeometry {
+  if (shape === "tower") {
+    // 宽底、收腰、内凹塔口。低模剖面沿遮挡图中的同心等高线收窄。
+    const profile = [[.50, -.5], [.50, -.43], [.49, -.41], [.46, -.19], [.40, .1],
+      [.32, .33], [.29, .45], [.30, .47], [.30, .5], [.26, .5], [.26, .43], [.31, .18], [0, .18]];
+    const geo = new THREE.LatheGeometry(profile.map(([r, y]) => new THREE.Vector2(r, y)), 24).toNonIndexed();
+    geo.computeVertexNormals();
+    return geo;
+  }
   if (shape === "cyl") return new THREE.CylinderGeometry(0.5, 0.5, 1, 18);
   if (shape === "sphere") return new THREE.SphereGeometry(0.5, 16, 12);
   return new THREE.BoxGeometry(1, 1, 1);
@@ -72,6 +81,9 @@ function buildingMaterial(brief: THREE.IUniform<boolean>, terrain: THREE.IUnifor
         bool day = uTerrain && !isOrthographic && dayRoof.r > 0.0;
         ${FACADE_VERTEX}
         vRoof = day ? dayRoof : roofColor;
+        #ifdef HOLLOW_TOP
+          if (position.y < .25) vRoof *= .065;
+        #endif
         vUp = objectNormal.y;
         // 天光补在东侧立面，靠墙脚渐暗。方向固定在世界坐标，转镜头时不会跑动。
         vec3 wall = transformDirectionByInverseViewMatrix(transformedNormal, viewMatrix);
@@ -93,7 +105,7 @@ function buildingMaterial(brief: THREE.IUniform<boolean>, terrain: THREE.IUnifor
 }
 
 interface ShapeBucket {
-  shape: BuildingShape;
+  shape: RenderShape;
   mesh: THREE.InstancedMesh;
   baseWall: Float32Array;
   baseRoof: Float32Array;
@@ -268,15 +280,17 @@ export class Scenery {
   private makeBuildings(index: BuildingIndex, structures?: number[]) {
     const art = scenicStructures(index.data, structures);
     const { src, types, count } = art;
-    const byShape: Record<BuildingShape, { bIdx: number[]; boxIdx: number[] }> = {
+    const byShape: Record<RenderShape, { bIdx: number[]; boxIdx: number[] }> = {
       box: { bIdx: [], boxIdx: [] },
       cyl: { bIdx: [], boxIdx: [] },
       sphere: { bIdx: [], boxIdx: [] },
+      tower: { bIdx: [], boxIdx: [] },
     };
     for (let bIdx = 0; bIdx < count; bIdx++) {
       const t = types[src[bIdx * 8 + 7]];
       if (!t) continue;
-      const sh: BuildingShape = t.shape ?? "box";
+      const sh: RenderShape = bIdx >= index.data.count && t.shape === "cyl" && src[bIdx * 8 + 5] > 50
+        ? "tower" : t.shape ?? "box";
       const list = byShape[sh];
       for (let b = 0; b < t.boxes.length; b++) {
         list.bIdx.push(bIdx);
@@ -286,7 +300,7 @@ export class Scenery {
 
     const buckets: ShapeBucket[] = [];
     const c = new THREE.Color();
-    for (const shape of ["box", "cyl", "sphere"] as BuildingShape[]) {
+    for (const shape of ["box", "cyl", "sphere", "tower"] as const) {
       const list = byShape[shape];
       const n = list.bIdx.length;
       if (n === 0) continue;
@@ -299,7 +313,7 @@ export class Scenery {
         const bIdx = list.bIdx[k];
         const t = types[src[bIdx * 8 + 7]];
         const i = bIdx * 8;
-        styles[2 * k] = facadeStyle(t.cls, shape, t.boxes, list.boxIdx[k], t.name);
+        styles[2 * k] = shape === "tower" ? 0 : facadeStyle(t.cls, shape, t.boxes, list.boxIdx[k], t.name);
         if (styles[2 * k]) {
           const ground = this.hf!.ground(src[i], src[i + 1]);
           styles[2 * k + 1] = wallBase(t.boxes, list.boxIdx[k], src[i + 5], ground - src[i + 2] + .5);
@@ -320,7 +334,9 @@ export class Scenery {
       const roofAttr = new THREE.InstancedBufferAttribute(roof, 3);
       const wallAttr = new THREE.InstancedBufferAttribute(wall, 3);
       geo.setAttribute("roofColor", roofAttr);
-      const mesh = new THREE.InstancedMesh(geo, buildingMaterial(this.brief, this.terrain), n);
+      const material = buildingMaterial(this.brief, this.terrain);
+      if (shape === "tower") material.defines = { ...material.defines, HOLLOW_TOP: 1 };
+      const mesh = new THREE.InstancedMesh(geo, material, n);
       mesh.instanceColor = wallAttr;
       mesh.userData.building = true;
       mesh.castShadow = mesh.receiveShadow = this.castShadows;

@@ -125,10 +125,12 @@ test("回放绘制按图层和点亮结果更新实例，退出清空烟幕、�
     tMs: 2000, units: [{ track, x: 8, y: 10, elev: 100 }], shots: [], missiles: [],
     smokes: [{ unitNetId: 7, x: 9, y: 10, r: 45, t: 0, endT: 20000 }],
     supplies: [{ supply: { ...track, x: 10, y: 12, initialPoints: 100 }, points: 90 }],
-    recentKills: [{ x: 12, y: 14, victimNetId: 10, t: 1500 }],
+    collapses: [],
+    recentKills: [{ x: 12, y: 14, victimTeam: 1, victimNetId: 10, t: 1500 }],
   };
   const layers = {
     colors: new ReplayColors([], 0), matchesCat: () => true, filterPlayerId: null,
+    visible: () => true, team: "all", showTracers: false, siteVersion: "1.5.0.1",
     showSmokes: true, showSupplies: true, hideUnit: () => false, hideSupply: () => false,
   };
   meshes.group.visible = true;
@@ -137,14 +139,31 @@ test("回放绘制按图层和点亮结果更新实例，退出清空烟幕、�
   const pools = [];
   meshes.group.traverse(m => { if (m.isInstancedMesh) pools.push(m); });
   assert.equal(pools.length, 10);
-  assert.ok(pools.every(m => m.count === 1 && m.instanceMatrix.array.slice(0, 16).every(Number.isFinite)));
+  assert.ok(pools.every(m => m.count > 0 && m.instanceMatrix.array.slice(0, m.count * 16).every(Number.isFinite)));
   assert.equal(lines.geometry.drawRange.count, 2);
   meshes.draw(hf, frame, {}, { ...layers, showSmokes: false, hideSupply: () => true, hideUnit: () => true });
   assert.equal(pools.filter(m => m.count).length, 3); // 仅剩击杀效果
   assert.equal(lines.geometry.drawRange.count, 0);
   assert.equal(frame.smokes.length, 1);
+  const crossfire = {
+    ...frame, recentKills: [],
+    shots: [{ shot: { t: 1980, weaponSlot: 19, shooterNetId: 7, targetNetId: 8 },
+      ax: 10, ay: 10, ae: 2, bx: 90, by: 90, be: 3, team: 0, ageMs: 20 }],
+    missiles: [{ track: { team: 1, clientId: 3 }, x: 10, y: 10, elev: 20, px: 20, py: 20, pe: 21 }],
+  };
+  const replay = { unitByNetId: new Map([[7, track], [8, { netId: 8, team: 1 }]]) };
+  const active = { ...layers, showTracers: true };
+  meshes.draw(hf, crossfire, replay, active);
+  const fire = meshes.group.getObjectByName("replay-fire").children;
+  assert.ok(fire.every(m => m.count > 0));
+  meshes.draw(hf, crossfire, replay, { ...active, team: 0, visible: id => id === 7 });
+  assert.ok(fire.every(m => m.count === 0)); // 隐藏的瞄准目标和敌方导弹
+  assert.equal(lines.geometry.drawRange.count, 2); // 只剩本机垂线
+  meshes.draw(hf, frame, replay, { ...active, visible: () => false });
+  assert.ok(pools.slice(-3).every(m => m.count === 0));
   meshes.draw(hf, frame, {}, layers);
   meshes.clear();
+  assert.equal(meshes.group.getObjectByName("replay-fire"), undefined);
   assert.equal(meshes.group.visible, false);
   assert.ok(pools.every(m => m.count === 0));
   assert.equal(lines.geometry.drawRange.count, 0);

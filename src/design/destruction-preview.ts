@@ -1,4 +1,5 @@
 import type { View } from "../view.ts";
+import { FireLayer } from "../effects/fire.ts";
 import { DESTRUCTION_MS, EffectsLayer } from "../effects/layer.ts";
 
 export interface PreviewHost {
@@ -11,6 +12,8 @@ export interface PreviewHost {
 export function setupDestructionPreview(host: PreviewHost, root: HTMLElement) {
   const { view } = host;
   const layer = new EffectsLayer(view.scene);
+  const kind = root.querySelector<HTMLSelectElement>("[data-fx-kind]")!;
+  let fire: FireLayer | undefined;
   const play = root.querySelector<HTMLButtonElement>("[data-fx-play]")!;
   const restart = root.querySelector<HTMLButtonElement>("[data-fx-restart]")!;
   const slider = root.querySelector<HTMLInputElement>("[data-fx-seek]")!;
@@ -32,6 +35,8 @@ export function setupDestructionPreview(host: PreviewHost, root: HTMLElement) {
     playing = false;
     age = 0;
     layer.clear();
+    fire?.dispose();
+    fire = undefined;
     sync();
     view.requestRender();
   }
@@ -71,9 +76,33 @@ export function setupDestructionPreview(host: PreviewHost, root: HTMLElement) {
       if (playing) view.requestRender();
     }
     const { x, z, hf } = sample;
-    layer.draw([{ kind: "destruction", seed: 208, x, z, ground: hf.meshHeight(x, z) * view.exag, atMs: 0 }], age, view.mode);
+    const ground = hf.meshHeight(x, z) * view.exag;
+    if (kind.value === "burst") {
+      layer.draw([{ kind: "destruction", seed: 208, x, z, ground, atMs: 0 }], age, view.mode);
+      return;
+    }
+    fire ??= new FireLayer(view.scene);
+    fire.begin();
+    if (kind.value === "fire") {
+      for (let i = 0; i < 3; i++) {
+        const t = age - i * 1500;
+        fire.gun("heavy", t, i, x - 46, ground + 6, z, x + 64, ground + 12, z - 40);
+        for (let j = 0; j < 5; j++) {
+          fire.gun("light", t - j * 135, j, x - 45, ground + 5, z + 18, x + 60, ground + 6, z - j * 2);
+          fire.gun("cannon", t - j * 230, j, x + 55, ground + 5, z - 54, x - 50, ground + 5, z - 26);
+        }
+      }
+    } else if (kind.value === "missile") {
+      const d = age % 2500 * .07 - 85;
+      fire.missile(x + d, ground + 22, z - 38, x + d - 49, ground + 18, z - 27);
+    } else if (kind.value === "flare") {
+      for (let i = 0; i < 7; i++)
+        fire.flare(age - i * 490, i, x - 30 + 9 * i, ground + 48, z - 40, .1, ground);
+    } else fire.collapse(age, 42, x, ground, z);
+    fire.end();
   });
 
+  kind.onchange = () => { stop(); seek(0, true, true); };
   play.onclick = () => seek(age === DESTRUCTION_MS ? 0 : age, !playing, age === DESTRUCTION_MS);
   restart.onclick = () => seek(0, true, true);
   rate.onclick = () => {
@@ -86,6 +115,11 @@ export function setupDestructionPreview(host: PreviewHost, root: HTMLElement) {
   view.requestRender();
   return {
     stop,
+    example(id: string) {
+      if (!Array.from(kind.options).some(option => option.value === id)) return;
+      kind.value = id;
+      seek(id === "burst" ? 240 : id === "fire" ? 55 : 920, false);
+    },
     preview(paused = false) {
       if (!sample || age === DESTRUCTION_MS) seek(paused ? 240 : 0, !paused);
     },

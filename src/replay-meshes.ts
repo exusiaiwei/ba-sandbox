@@ -3,8 +3,11 @@ import * as THREE from "three";
 import type { HeightField } from "./heightfield";
 import type { View } from "./view";
 import { DEFAULT_SUPPLY_R } from "./overlay";
-import { teamColor, type ReplayColors, type Team } from "./replay-colors";
-import { trackUnitDef, type ParsedReplay, type ReplayFrame, type ReplayUnitTrack } from "./replay";
+import type { ReplayColors, Team } from "./replay-colors";
+import { sampleUnitAt, trackUnitDef, type ParsedReplay, type ReplayFrame, type ReplayUnitTrack } from "./replay";
+import type { ReplayTimelineFrame } from "./replay-timeline";
+import { DUST_MS, FireLayer, FLARE_MS, gunForAmmo } from "./effects/fire.ts";
+import { ammoVersion } from "./effects/ammo.ts";
 import { EffectsLayer, MAX_DESTRUCTIONS, type Destruction } from "./effects/layer.ts";
 import { smokeRingTexture } from "./smoke-tex";
 import {
@@ -27,6 +30,9 @@ interface ReplayLayers {
   showSmokes: boolean;
   showSupplies: boolean;
   showTracers: boolean;
+  team: "all" | Team;
+  siteVersion?: string;
+  visible(id: number, team: Team): boolean;
   brief: boolean;
   matchesCat(track: ReplayUnitTrack): boolean;
   hideUnit(id: number, team: Team): boolean;
@@ -48,6 +54,7 @@ export class ReplayMeshes {
   private readonly supplyFillMesh: THREE.InstancedMesh;
   private readonly supplyPileMesh: THREE.InstancedMesh;
   private readonly supplyBeaconMesh: THREE.InstancedMesh;
+  private fire?: FireLayer;
   private readonly effects = new EffectsLayer(this.group);
   private readonly events: Destruction[] = [];
   private readonly lineGeo: THREE.BufferGeometry;
@@ -126,15 +133,17 @@ export class ReplayMeshes {
     this.group.visible = false;
     this.events.length = 0;
     this.effects.clear();
+    this.fire?.dispose();
+    this.fire = undefined;
     for (const mesh of this.pools) mesh.count = 0;
     this.lineGeo.setDrawRange(0, 0);
   }
 
-  draw(hf: HeightField, frame: ReplayFrame, replay: ParsedReplay, layers: ReplayLayers) {
+  draw(hf: HeightField, frame: ReplayTimelineFrame, replay: ParsedReplay, layers: ReplayLayers) {
     this.drawSmokes(hf, frame, layers);
     this.drawSupplies(hf, frame, layers);
     this.drawUnitsAndTracers(hf, frame, replay, layers);
-    this.drawEffects(hf, frame);
+    this.drawEffects(hf, frame, layers);
   }
 
   private drawSmokes(hf: HeightField, f: ReplayFrame, layers: ReplayLayers) {
@@ -156,7 +165,8 @@ export class ReplayMeshes {
       const life = Math.min(grow, fade);
       const sc = sm.r * life;
       // 完整烟幕高度 26–30 m，与树林齐高或略高于树冠，还原战术烟墙的立体压迫感
-      const h = is3d ? Math.max(18, Math.min(34, hf.rules.smokeHeight * 1.42 * life)) : 1.5;
+      const billow = 1 + .038 * Math.sin(age * .002 + sm.unitNetId);
+      const h = is3d ? Math.min(34, hf.rules.smokeHeight * 1.42) * Math.sqrt(life) * billow : 1.5;
       const rot = ((sm.unitNetId * 1.73 + sm.t * 0.0013 + age * 0.00004) % (Math.PI * 2));
       col.set(
         brief
@@ -231,9 +241,19 @@ export class ReplayMeshes {
     flush(this.supplyBeaconMesh, supIdx);
   }
 
-  private drawUnitsAndTracers(hf: HeightField, f: ReplayFrame, r: ParsedReplay, layers: ReplayLayers) {
+  private drawUnitsAndTracers(hf: HeightField, f: ReplayTimelineFrame, r: ParsedReplay, layers: ReplayLayers) {
     const { dummy, col } = this;
     const e = this.view.exag;
+    const fire = this.view.mode === "3d" && layers.showTracers
+      ? this.fire ??= new FireLayer(this.group) : undefined;
+    this.fire?.begin();
+    if (fire) for (let i = f.collapses.length - 1; i >= 0; i--) {
+      const event = f.collapses[i];
+      if (f.tMs - event.t >= DUST_MS) break;
+      const { x, y } = event;
+      if (x != null && y != null && hf.inside(x, y))
+        fire.collapse(f.tMs - event.t, event.idx, x, hf.meshHeight(x, y) * e, y);
+    }
     // 3. 单位地面光圈（按玩家分色）+ 空中单位垂线
     let uIdx = 0;
     let lIdx = 0;
@@ -258,6 +278,23 @@ export class ReplayMeshes {
       if (layers.hideUnit(u.track.netId, u.track.team)) continue;
       if (layers.filterPlayerId !== null && u.track.clientId !== layers.filterPlayerId) continue;
       if (!hf.inside(u.x, u.y)) continue;
+      if (fire && u.track.flareT && layers.visible(u.track.netId, u.track.team)) {
+        const { flareT, flareV, flareMax } = u.track;
+        let lo = 0, hi = flareT.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          if (flareT[mid] <= f.tMs) lo = mid + 1;
+          else hi = mid;
+        }
+        // 释放时的坐标固定在时间轴上，补给造成的数量增加不发射。
+        for (let i = lo - 1; i >= 0 && f.tMs - flareT[i] < FLARE_MS; i--) {
+          if (!flareV || flareV[i] >= (i ? flareV[i - 1] : flareMax ?? 0)) continue;
+          const p = sampleUnitAt(u.track, flareT[i]);
+          if (!p || p.inTransport || !hf.inside(p.x, p.y)) continue;
+          const ground = hf.meshHeight(p.x, p.y) * e;
+          fire.flare(f.tMs - flareT[i], i, p.x, ground + p.elev - hf.ground(p.x, p.y), p.y, p.yaw, ground);
+        }
+      }
       const pHex = layers.colors.player(u.track.clientId, u.track.team);
       const g = hf.meshHeight(u.x, u.y) * e;
       const alt = Math.max(0, u.elev - hf.ground(u.x, u.y));
@@ -283,32 +320,48 @@ export class ReplayMeshes {
     if (layers.showTracers) {
       for (const sh of f.shots) {
         if (!hf.inside(sh.ax, sh.ay) || !hf.inside(sh.bx, sh.by)) continue;
-        if (layers.hideUnit(sh.shot.shooterNetId, sh.team)) continue;
         const shooter = r.unitByNetId.get(sh.shot.shooterNetId);
+        if (!shooter || !layers.visible(shooter.netId, sh.team) || !layers.matchesCat(shooter) ||
+            (layers.filterPlayerId !== null && layers.filterPlayerId !== shooter.clientId)) continue;
+        const target = r.unitByNetId.get(sh.shot.targetNetId);
+        if (target && !layers.visible(target.netId, target.team)) continue;
         const fade = Math.max(0.2, 1 - sh.ageMs / 1400);
         const ga = hf.meshHeight(sh.ax, sh.ay) * e + Math.max(3, sh.ae - hf.ground(sh.ax, sh.ay));
         const gb = hf.meshHeight(sh.bx, sh.by) * e + Math.max(3, sh.be - hf.ground(sh.bx, sh.by));
-        const c = col.set(shooter ? layers.colors.player(shooter.clientId, sh.team) : teamColor(sh.team, layers.colors.own));
+        const kind = fire && layers.siteVersion === ammoVersion ? gunForAmmo(sh.shot.weaponSlot) : undefined;
+        if (fire && kind) {
+          fire.gun(kind, sh.ageMs, sh.shot.t + shooter.netId, sh.ax, ga, sh.ay, sh.bx, gb, sh.by);
+          continue;
+        }
+        const c = col.set(layers.colors.player(shooter.clientId, sh.team));
         pushLine(sh.ax, ga, sh.ay, sh.bx, gb, sh.by, c.r * fade, c.g * fade, c.b * fade, 1.0 * fade, 0.88 * fade, 0.35 * fade);
       }
       for (const m of f.missiles) {
-        if (!hf.inside(m.x, m.y)) continue;
+        // 导弹轨迹没有独立点亮记录，选边后仅绘制本方。
+        if (!hf.inside(m.x, m.y) || !hf.inside(m.px, m.py) ||
+            (layers.team !== "all" && m.track.team !== layers.team) ||
+            (layers.filterPlayerId !== null && m.track.clientId !== layers.filterPlayerId)) continue;
         const gy0 = hf.meshHeight(m.px, m.py) * e + Math.max(4, m.pe - hf.ground(m.px, m.py));
         const gy1 = hf.meshHeight(m.x, m.y) * e + Math.max(4, m.elev - hf.ground(m.x, m.y));
+        if (fire) {
+          fire.missile(m.x, gy1, m.y, m.px, gy0, m.py);
+          continue;
+        }
         const c = col.set(layers.colors.player(m.track.clientId, m.track.team));
         pushLine(m.px, gy0, m.py, m.x, gy1, m.y, c.r, c.g, c.b, 1.0, 1.0, 1.0);
       }
     }
+    this.fire?.end();
     (this.lineGeo.getAttribute("position") as THREE.BufferAttribute).needsUpdate = true;
     (this.lineGeo.getAttribute("color") as THREE.BufferAttribute).needsUpdate = true;
     this.lineGeo.setDrawRange(0, lIdx * 2);
   }
 
   /** 沿用回放已公开的击毁事件，不从射击终点或伤害量推断命中。 */
-  drawEffects(hf: HeightField, frame: ReplayFrame) {
+  private drawEffects(hf: HeightField, frame: ReplayFrame, layers: ReplayLayers) {
     this.events.length = 0;
     for (const k of frame.recentKills) {
-      if (!hf.inside(k.x, k.y)) continue;
+      if (!hf.inside(k.x, k.y) || !layers.visible(k.victimNetId, k.victimTeam)) continue;
       this.events.push({
         kind: "destruction", atMs: k.t, seed: k.victimNetId,
         x: k.x, z: k.y, ground: hf.meshHeight(k.x, k.y) * this.view.exag,

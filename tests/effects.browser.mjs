@@ -52,9 +52,20 @@ try {
   assert.deepEqual(await page.evaluate(() => [sb.view.getCam(), sb.editor.planning.observe().marks]), baseline);
   console.log("击毁试放、同帧换肤、半速、暂停、拖动通过，镜头与规划一致");
 
+  for (const [kind, age] of [["fire", 160], ["missile", 920], ["flare", 920], ["dust", 640]]) {
+    await page.selectOption("[data-fx-kind]", kind);
+    await page.locator("[data-fx-seek]").evaluate((slider, t) => {
+      slider.value = String(t);
+      slider.dispatchEvent(new Event("input"));
+    }, age);
+    await page.waitForFunction(() => sb.view.scene.getObjectByName("replay-fire")?.children.some(m => m.count > 0));
+    assert.equal(await page.evaluate(() => !!sb.view.scene.getObjectByName("destruction:burst")), false);
+  }
   await page.setInputFiles("#replayFile", fileURLToPath(new URL("./fixtures/black-coast.synthetic.replay.zip", import.meta.url)));
   await page.waitForFunction(() => sb.replay.isPrivate && !sb.replay.pending && document.querySelector("[data-fx-play]").disabled);
   assert.equal(await page.evaluate(() => !!sb.view.scene.getObjectByName("destruction:burst")), false);
+  assert.equal(await page.locator("#rpPickTable, #rpUnitFile, #rpRevisions, #rpEnvironment").count(), 0);
+  assert.equal(await page.evaluate(() => sb.replay.binding.raw), null);
   // 合成录像本身没有战损，补一条已知坐标的击毁，不触碰真实存档。
   await page.evaluate(() => {
     const r = sb.replay;
@@ -77,6 +88,7 @@ try {
   await page.evaluate(() => sb.replay.exit());
   await page.waitForFunction(() => !document.querySelector("[data-fx-play]").disabled);
   assert.ok(await page.evaluate(() => !sb.view.scene.getObjectByName("destruction:burst")));
+  assert.equal(await page.evaluate(() => !!sb.view.scene.getObjectByName("replay-fire")), false);
   assert.deepEqual(errors, []);
   console.log("合成录像切入、暂停换肤、跳转、退出清理通过");
 } finally {
