@@ -1,4 +1,5 @@
 // 曲射只有发射消息。单独为 3D 画面索引在途炮弹，不扩张开火状态、点亮或战报的时间窗。
+import { indexRounds } from "./replay-rounds.ts";
 import { indirectProfile, type IndirectAmmo } from "./flight.ts";
 import type { HeightField } from "./heightfield.ts";
 import { sampleUnitAt, trackUnitDef, type ParsedReplay, type ReplayShot } from "./replay.ts";
@@ -76,8 +77,6 @@ export interface Round {
 /** 只接受射手自身挂载表里的间射弹。没有实录散布和末段修正，按瞄准方向显示标称落区。 */
 export function artilleryTrack(replay: ParsedReplay, hf: HeightField) {
   const rounds: Round[] = [];
-  const shots = new Set<ReplayShot>();
-  let windowMs = 0;
   for (const shot of replay.shots) {
     if (shot.targetNetId > 0) continue;
     const shooter = replay.unitByNetId.get(shot.shooterNetId);
@@ -95,23 +94,6 @@ export function artilleryTrack(replay: ParsedReplay, hf: HeightField) {
     rounds.push({ shot, kind: ammo.kind, effect: effect(ammo.id), x, y,
       dx: (gx - x) / d, dy: (gy - y) / d, dh,
       start: hf.meshHeight(x, y), end: hf.meshHeight(gx, gy), flight });
-    shots.add(shot);
-    windowMs = Math.max(windowMs, (flight.duration + afterglow) * 1000);
   }
-  return {
-    replay, hf, shots,
-    // 发射时序与落地时序不同。二分选出可能仍在飞行或消散的各轮齐射。
-    at(tMs: number, draw: (round: Round, age: number) => void) {
-      let lo = 0, hi = rounds.length;
-      while (lo < hi) {
-        const mid = (lo + hi) >>> 1;
-        if (rounds[mid].shot.t < tMs - windowMs) lo = mid + 1;
-        else hi = mid;
-      }
-      for (; lo < rounds.length && rounds[lo].shot.t <= tMs; lo++) {
-        const round = rounds[lo], age = (tMs - round.shot.t) / 1000;
-        if (age < round.flight.duration + afterglow) draw(round, age);
-      }
-    },
-  };
+  return { replay, hf, ...indexRounds(rounds, round => round.flight.duration + afterglow) };
 }
