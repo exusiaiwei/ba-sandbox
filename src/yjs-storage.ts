@@ -9,7 +9,7 @@ export class YjsSceneStorage implements SceneStorage {
   private view?: { canWrite: () => boolean; changed: () => void };
   private version = 0;
   private readonly dragOrigin = {};
-  private dragged?: { id: string; dragId: string };
+  private dragKey?: string;
 
   constructor(doc: Y.Doc) {
     this.doc = doc;
@@ -41,7 +41,7 @@ export class YjsSceneStorage implements SceneStorage {
   }
 
   endDrag() {
-    this.dragged = undefined;
+    this.dragKey = undefined;
     this.history.stopCapturing();
   }
 
@@ -74,16 +74,16 @@ export class YjsSceneStorage implements SceneStorage {
 
   commit(edit: SceneEdit) {
     if (!this.writable) return;
-    const drag = edit.type === "replace" && edit.dragId;
-    if (drag && (this.dragged?.id !== edit.mark.id || this.dragged.dragId !== drag)) {
+    const drag = edit.type === "replace" && edit.dragKey;
+    if (drag && this.dragKey !== drag) {
       this.history.stopCapturing();
-      this.dragged = { id: edit.mark.id, dragId: drag };
+      this.dragKey = drag;
     }
     this.doc.transact(() => {
       if (edit.type === "delete") {
         for (const id of edit.ids) this.marks.delete(id);
       } else {
-        this.marks.set(edit.mark.id, edit.mark);
+        for (const mark of edit.marks) this.marks.set(mark.id, mark);
       }
     }, drag ? this.dragOrigin : null);
   }

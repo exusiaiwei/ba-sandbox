@@ -4,7 +4,7 @@ import { createScenario } from "./scenario.ts";
 import type { HeightField } from "./heightfield.ts";
 import type { Environment } from "./environment.ts";
 import type { MapData } from "./maps.ts";
-import type { Mark, MarkPatch, PlanningSession, Scenario, ScenarioCommand } from "./scene-contract.ts";
+import type { Mark, MarkPatch, MarkUpdate, PlanningSession, Scenario, ScenarioCommand } from "./scene-contract.ts";
 import type { Store } from "./store.ts";
 
 type Documents = Pick<Store, "sceneId" | "sceneStorage" | "shared" | "onChange" | "onDocChange" | "setSceneFrozen">;
@@ -125,6 +125,16 @@ export class EditorSession {
     const mark: Mark = { ...m, id: crypto.randomUUID(), at: Date.now() };
     if (!this.apply({ type: "put", mark })) throw new Error("当前场景无法新增标记");
     return mark;
+  }
+
+  addMany(entries: readonly Omit<Mark, "id" | "at">[]) {
+    const at = Date.now();
+    const marks = entries.map(m => ({ ...m, id: crypto.randomUUID(), at }));
+    return this.apply({ type: "putMany", marks }) ? marks : [];
+  }
+
+  updateMany(updates: readonly MarkUpdate[], dragId?: string) {
+    return this.apply({ type: "updateMany", updates, dragId });
   }
 
   update(id: string, patch: MarkPatch, dragId?: string) { return this.apply({ type: "update", id, patch, dragId }); }
