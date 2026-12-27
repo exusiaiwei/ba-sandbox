@@ -84,14 +84,20 @@ test("拒绝未知单位、无效改装和越界坐标，保留上一次有效�
   assert.deepEqual(plan.observe(), before);
 });
 
-test("缺少建筑和飞行数据时明确拒绝视野查询，单位信息仍可查", () => {
-  const plane = catalog.units.find(u => u.type === "Plane");
+test("缺少建筑数据时拒绝驻楼查询，固定翼按棋子飞行档位观察并使用对空探测距离", () => {
+  const plane = catalog.unitDef(447); // RQ-7 Shadow
   const plan = createPlanningSession({
     id: "local", environment: { id: "current", catalog }, map: grid(), mapRevision: "r1",
     marks: [mark("a", 10, 235), { ...mark("b", 290, 57), roof: 12 }, mark("c", 30, plane.id)],
   });
   assert.throws(() => plan.query(query), /建筑观察点/);
-  assert.throws(() => plan.query({ ...query, to: "c" }), /固定翼/);
+  const eye = () => plan.query({ type: "observer", id: "c" }).eye;
+  assert.equal(eye(), 120);
+  assert.equal(plan.query({ ...query, to: "c" }).range, 1000 * plane.stealth);
+  assert.equal(plan.query({ type: "visibility", from: "c", to: "a" }).detected, true);
+  plan.execute({ type: "update", id: "c", patch: { alt: "low" } });
+  assert.equal(eye(), 80);
+  assert.equal(plan.query({ type: "visibility", from: "c", to: "a" }).range, plane.vision[0] * catalog.unitDef(235).stealth);
   assert.equal(plan.query({ type: "unit", id: "c" }).id, plane.id);
   plan.execute({ type: "put", mark: { id: "ruin", type: "rubble", color: "warn", pts: [[160, 6]], map: slug, at: 2 } });
   assert.throws(() => plan.query(query), /建筑索引/);

@@ -7,14 +7,12 @@ import { baseRingGeometry } from "./board/base-ring";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { MeshoptDecoder } from "three/examples/jsm/libs/meshopt_decoder.module.js";
 import type { HeightField } from "./heightfield";
-import { HELICOPTER_ALTITUDE } from "./helicopter";
+import { altitudeOf } from "./units";
+export { ALTITUDE, altitudeOf } from "./units";
 import { COLORS } from "./mark-colors.ts";
 import type { Mark } from "./scene-contract.ts";
 import type { UnitCatalog, UnitDef } from "./units";
 import type { View } from "./view";
-
-/** 开阔地飞行高度（引擎米），固定翼为展示预设。 */
-export const ALTITUDE = { heli: HELICOPTER_ALTITUDE, plane: { low: 80, high: 120 } };
 
 interface ModelInfo {
   file: string;
@@ -35,15 +33,6 @@ export function modelKey(u: UnitDef): string {
   if (r === "Tank Destroyer") return `light_${n}`;
   if (u.cat === "Support") return `truck_${n}`;
   return `ifv_${n}`;
-}
-
-export function altitudeOf(u: UnitDef, m: Mark, hf: HeightField | null): number {
-  if (u.type === "Helicopter") {
-    const mode = m.alt ?? "low";
-    return hf?.helicopterAltitude(...m.pts[0], mode) ?? ALTITUDE.heli[mode];
-  }
-  if (u.type === "Plane") return ALTITUDE.plane[m.alt ?? "high"];
-  return 0;
 }
 
 const loader = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder);
@@ -230,6 +219,7 @@ export class Minis {
   private layout() {
     if (!this.hf || !this.visible) return;
     const hf = this.hf, e = this.view.exag;
+    const maxLift = this.view.mode === "3d" ? 6 * this.view.metersPerPixel() : 0;
     for (const [id, mini] of this.minis) {
       const m = (this.marks?.get(id));
       if (!m) continue;
@@ -247,6 +237,10 @@ export class Minis {
       mini.root.position.set(x, yy, y);
       mini.root.rotation.y = m.yaw ?? 0;
       mini.root.scale.setScalar(s);
+      // 只抬模型本体。底座、空中投影、名牌和眼高沿用真实落点。
+      const lift = maxLift ? Math.max(0, this.lift?.(id) ?? 0) : 0;
+      mini.body.position.y = Math.min(.23, maxLift / s) * lift;
+      mini.body.rotation.z = .028 * lift;
       if (mini.base) mini.base.visible = alt === 0;
       if (mini.stem) {
         mini.stem.position.set(x, g, y);
@@ -261,6 +255,7 @@ export class Minis {
 
   /** 由外部提供当前标注（按 id 查），layout 时读取最新位置和朝向 */
   marks: { get(id: string): Mark | undefined } | null = null;
+  lift?: (id: string) => number;
   /** 有效楼顶高度（如果所在建筑已摧毁则返回 0） */
   effectiveRoof: ((m: Mark) => number) | null = null;
 

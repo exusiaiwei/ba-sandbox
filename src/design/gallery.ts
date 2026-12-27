@@ -1,5 +1,8 @@
 import "./gallery.css";
+import { setupInkPreview } from "./ink-preview.ts";
+import { getFieldPalette } from "../appearance.ts";
 import { setupDestructionPreview, type PreviewHost } from "./destruction-preview.ts";
+import { setupEnamelPreview } from "./enamel-preview.ts";
 import { createPiece, type Piece } from "../board/renderer.ts";
 import { unitIcon } from "../icons.ts";
 import { renderOverviewCard } from "../shell/overview.ts";
@@ -43,10 +46,14 @@ export function setupGallery(control: DesignController, catalog: UnitCatalog, ho
         <button data-part="effects" title="切换回放击毁样式，本机规划时可试放">经典击毁</button>
       </div>
       <div class="dg-stage"><div class="rlbl" style="--c:#73b2ff"></div><div class="rlbl" style="--c:#ff857c"></div></div>
-      <div class="dg-actions"><button data-damage>修复</button><button data-camera>近看树林</button></div>
+      <div class="dg-switches dg-damage" role="group" aria-label="部件损伤位置">
+        <button data-crit="above">血条上方</button><button data-crit="below">剪影下沿</button><button data-crit="name">名称下方</button>
+      </div>
+      <div class="dg-actions"><button data-damage>修复</button><button data-ink aria-pressed="false">标注样线</button><button data-camera>近看树林</button></div>
+      <details class="dg-enamel"></details>
       <div class="dg-fx" role="group" aria-label="特效预览">
         <div class="dg-fx-head"><select aria-label="试放特效" data-fx-kind>
-          <option value="burst">击毁爆燃</option><option value="skull">仅击毁标记</option><option value="fire">枪炮齐射</option>
+          <option value="burst">击毁爆燃</option><option value="nuclear">核爆</option><option value="skull">仅击毁标记</option><option value="fire">枪炮齐射</option>
           <option value="missile">导弹尾焰</option><option value="flare">热诱弹</option>
           <option value="dust">倒楼扬尘</option><option value="vehicle">车辆扬尘</option>
           <option value="rotor">旋翼下洗</option><option value="wake">水面航迹</option>
@@ -63,27 +70,45 @@ export function setupGallery(control: DesignController, catalog: UnitCatalog, ho
     </section>`;
   document.body.append(gallery);
   const preview = setupDestructionPreview(host, gallery.querySelector(".dg-fx")!);
+  const enamel = setupEnamelPreview(host, catalog, gallery.querySelector(".dg-enamel")!);
   const buttons = Array.from(gallery.querySelectorAll<HTMLButtonElement>("[data-part]"));
   const button = (key: string) => gallery.querySelector<HTMLButtonElement>("[data-" + key + "]")!;
   const section = gallery.querySelector("section")!;
+  const clearInk = setupInkPreview(host, control, button("ink"));
+  const options = gallery.querySelectorAll<HTMLButtonElement>("[data-crit]");
+  function position(value: string | null) {
+    const pos = value === "above" || value === "name" ? value : "below";
+    document.documentElement.dataset.critPosition = pos;
+    for (const b of options) b.setAttribute("aria-pressed", String(b.dataset.crit === pos));
+  }
+  for (const b of options) b.onclick = () => position(b.dataset.crit!);
+  position(new URLSearchParams(location.search).get("damage"));
   const status = gallery.querySelector("output")!;
   const info = "本机预览 · 示例数据";
   status.textContent = info;
   overview(gallery.querySelector("[data-overview]")!);
 
-  let damaged = true;
+  const damageStates = [
+    { hpPct: 100, stressPct: 0, crit: 0, next: "单件受损" },
+    { hpPct: 81, stressPct: 18, crit: packCrit(0, 0, 1, 0), next: "四件受损" },
+    { hpPct: 47, stressPct: 58, crit: packCrit(1, 2, 1, 2), next: "修复" },
+  ];
+  let damage = 2;
   let pieces: Piece[] = [];
   function update() {
-    button("damage").textContent = damaged ? "修复" : "模拟战损";
-    for (const piece of pieces) piece.update(damaged ?
-      { hpPct: 47, stressPct: 58, crit: packCrit(1, 2, 1, 2) } : { hpPct: 100, stressPct: 0, crit: 0 });
+    const { next, ...state } = damageStates[damage];
+    button("damage").textContent = next;
+    for (const piece of pieces) piece.update(state);
   }
   function draw() {
+    enamel.draw();
     for (const piece of pieces) piece.dispose();
     pieces = Array.from(gallery.querySelectorAll<HTMLElement>(".rlbl"), (el, i) => {
-      const unit = catalog.unitDef(i ? 235 : 57);
+      const unit = catalog.unitDef(i ? 235 : 245);
+      const field = getFieldPalette();
+      el.style.setProperty("--c", field.classic ? (i ? "#ff857c" : "#73b2ff") : i ? field.marks.enemy : field.marks.own);
       const icon = unit ? unitIcon(unit, i ? "enemy" : "own", 18, el.style.getPropertyValue("--c")) : "?";
-      const piece = createPiece(el, { mode: "replay", icon, name: i ? "BMO-T" : "机械化步兵" });
+      const piece = createPiece(el, { mode: "replay", icon, name: unit?.name ?? "?" });
       const { selectionPoint, layout } = piece.measure();
       el.style.left = (i ? 75 : 25) + "%";
       el.style.transform = "translate(" + (layout.left - layout.right) / 2 + "px," + (43 - selectionPoint.y) + "px)";
@@ -92,13 +117,15 @@ export function setupGallery(control: DesignController, catalog: UnitCatalog, ho
     update();
   }
   draw();
+  const unbindField = control.onFieldChange(draw);
+  if (import.meta.hot) import.meta.hot.dispose(unbindField);
   for (const id of ["iconSel", "iconPalette"]) document.getElementById(id)?.addEventListener("change", draw);
   button("fold").onclick = () => {
     section.hidden = !section.hidden;
     button("fold").setAttribute("aria-expanded", String(!section.hidden));
   };
-  button("damage").onclick = () => { damaged = !damaged; update(); };
-  button("camera").onclick = () => { preview.stop(); status.textContent = grove() ? info : "跟随中，暂不移动镜头"; };
+  button("damage").onclick = () => { damage = (damage + 1) % damageStates.length; update(); };
+  button("camera").onclick = () => { clearInk(); preview.stop(); status.textContent = grove() ? info : "跟随中，暂不移动镜头"; };
   let saved: Selection = [];
   function reflect(parts: Selection) {
     for (const b of buttons) b.setAttribute("aria-pressed", String(parts.some(key => b.dataset.part === key)));
@@ -122,7 +149,7 @@ export function setupGallery(control: DesignController, catalog: UnitCatalog, ho
   }
   const example = new URLSearchParams(location.search).get("fx");
   if (example) preview.example(example);
-  button("reset").onclick = () => { preview.stop(); void change([]); };
+  button("reset").onclick = () => { clearInk(); position("below"); preview.stop(); enamel.reset(); void change([]); };
   for (const b of buttons) b.onclick = () => {
     const parts = buttons.filter(x => (x === b) !== (x.getAttribute("aria-pressed") === "true"));
     void change(parts.map(x => x.dataset.part as Selection[number]));

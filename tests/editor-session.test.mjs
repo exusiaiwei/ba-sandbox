@@ -19,10 +19,10 @@ function terrain(slug = map) {
 }
 
 // 真实 Store 与 EditorSession。只替代本地持久化和地图加载。
-function fixture(t) {
+function fixture(t, replayCatalog) {
   const plan = new Store();
   t.after(() => plan.doc.destroy());
-  const editor = new EditorSession(plan);
+  const editor = new EditorSession(plan, replayCatalog);
   const grid = terrain();
   editor.bindMap(grid, env);
   async function open() {
@@ -306,4 +306,32 @@ test("旧档图外标记能改名、复制和移回图内，但新坐标仍受�
     assert.ok(scene.execute({ type: "update", id: old.id, patch: { pts: [[1, 4]] } }));
     assert.ok(scene.execute({ type: "remove", id: old.id }));
   }
+});
+
+test("本机复盘可选择开启手摆单位，时间轴外的批注和规划各有独立的撤销栈", t => {
+  const { plan, editor } = fixture(t, () => catalog);
+  const piece = { ...mark("unit"), unitId: 57 };
+  const planned = editor.add(piece);
+  const before = Y.encodeStateAsUpdate(plan.doc);
+  editor.enterReplay(map);
+  assert.ok(editor.unitToolsEnabled);
+  assert.throws(() => editor.planning, /规划地图/);
+  const note = editor.add(piece);
+  assert.ok(editor.update(note.id, { pts: [[77, 21]], color: "enemy" }));
+  assert.deepEqual(editor.get(note.id).pts, [[77, 21]]);
+  editor.undo.undo();
+  assert.deepEqual(editor.get(note.id), note);
+  editor.undo.redo();
+  assert.equal(editor.get(note.id).color, "enemy");
+  assert.throws(() => editor.add({ ...piece, unitId: -7 }), /没有单位/);
+  assert.throws(() => editor.update(note.id, { pts: [[-1, 21]] }), /超出地图/);
+  assert.throws(() => editor.add({ ...mark("arrow"), route: {} }), /路线/);
+  assert.throws(() => editor.add(mark("rubble")), /地形/);
+  assert.deepEqual(Y.encodeStateAsUpdate(plan.doc), before);
+  editor.leaveReplay();
+  assert.deepEqual(editor.forMap(map), [planned]);
+  assert.equal(plan.undo.undoStack.length, 1);
+  editor.enterReplay(map);
+  assert.deepEqual(editor.forMap(map), []);
+  assert.equal(editor.undo.canUndo(), false);
 });

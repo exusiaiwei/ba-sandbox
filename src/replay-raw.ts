@@ -95,6 +95,8 @@ interface MissileLaunch {
 }
 
 export interface RawMissile extends MissileLaunch {
+  /** 0xd4 的末次变换与移除原因。与飞行中最后一帧分开，避免改动飞行轨迹与点亮。 */
+  terminal?: { x: number; z: number; elev: number; reason: number };
   netId: number;
   clientId: number;
   team: 0 | 1;
@@ -394,6 +396,7 @@ interface MutableUnit {
 }
 
 interface MutableMissile extends MissileLaunch {
+  terminal?: RawMissile["terminal"];
   netId: number;
   clientId: number;
   team: 0 | 1;
@@ -858,8 +861,14 @@ export async function decodeReplayRaw(zip: ZipReader, header: ReplayHeader): Pro
         // 不在此处立即计击杀或直接把残骸拉满 30 s；等流解析结束后按 UnitDeaths 与真实 30 s 清理延迟精确结算
       } else {
         const ms = missilesMap.get(netId);
-        if (ms && ms.despawnMs < 0) ms.despawnMs = tMs;
-        else {
+        if (ms && ms.despawnMs < 0) {
+          ms.despawnMs = tMs;
+          const end = pf.find(f => f.fn === 2)?.b;
+          if (end?.length === 37) {
+            const v = new DataView(end.buffer, end.byteOffset, end.byteLength);
+            ms.terminal = { x: v.getFloat32(0, true), elev: v.getFloat32(4, true), z: v.getFloat32(8, true), reason };
+          }
+        } else {
           const sp = suppliesMap.get(netId);
           if (sp && sp.despawnMs < 0) {
             sp.despawnMs = tMs;
@@ -1213,6 +1222,7 @@ export async function decodeReplayRaw(zip: ZipReader, header: ReplayHeader): Pro
   for (const m of missilesMap.values()) {
     missiles.push({
       ammoId: m.ammoId, shooterNetId: m.shooterNetId, targetNetId: m.targetNetId,
+      terminal: m.terminal,
       netId: m.netId,
       clientId: m.clientId,
       team: m.team,

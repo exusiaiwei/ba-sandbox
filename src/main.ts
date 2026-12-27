@@ -27,22 +27,28 @@ import { View, type ViewMode } from "./view";
 import { prefs, savePrefs } from "./preferences";
 import { askLabel, closePopovers, element as $, setupPopovers } from "./shell-ui";
 import { setupEditorControls } from "./editor-controls";
+import { syncFieldColors } from "./mark-colors";
 import { setupDisplay } from "./display-controls";
 import { setupReplayFiles } from "./replay-files";
 
 // ---------- 主体 ----------
 const view = new View($("stage"));
 const overlay = new Overlay(view, $("labels"));
+const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+overlay.motion.reduce(reducedMotion.matches);
+reducedMotion.addEventListener("change", e => overlay.motion.reduce(e.matches));
+overlay.manualFinish = "ivory-wire";
 const scenery = new Scenery(view.scene);
 const backdrop = new Backdrop(view.scene);
 const minis = new Minis(view);
 view.onBeforeRender(() => scenery.update(view.camera.position, view.mode, view.metersPerPixel()));
 const store = new Store();
-const editor = new EditorSession(store);
+const editor = new EditorSession(store, () => unitUI.activeCatalog);
 let site: Environment;
 let plans: ReturnType<typeof setupPlans> | undefined;
 let setFlightCatalog: ReturnType<typeof initFlight>;
 minis.marks = { get: id => overlay.dragMark(id) ?? editor.get(id) };
+minis.lift = id => overlay.motion.lift(id);
 overlay.unitTop = (m) => minis.topOf(m);
 let maps: readonly MapEntry[] = [];
 let slug = "";
@@ -84,7 +90,8 @@ const route: RouteUI = new RouteUI(view, overlay, editor, () => ({
   map: slug, color: tools.color, by: room?.name || "我",
 }), () => setTool("pan"));
 
-const unitUI = new UnitUI(view, overlay, editor, tools);
+const unitUI: UnitUI = new UnitUI(view, overlay, editor, tools, scenery);
+unitUI.onSelectUnit = () => replay.clearInspect();
 unitUI.onPendingChange = () => tools.syncInput();
 unitUI.onExit = () => setTool("pan");
 unitUI.onRoute = () => setTool("route");
@@ -154,6 +161,7 @@ function prepareScene(map: string, env: Environment, signal: AbortSignal) {
 }
 
 function bindScene(env: Environment) {
+  unitUI.bindCatalog(env.catalog);
   overlay.bindScene(env.catalog);
   minis.bindScene(env.catalog);
   setFlightCatalog(env.catalog);
@@ -163,6 +171,12 @@ const replay = new ReplayPlayer(view, overlay, scenery, store, {
   siteEnvironment: () => site,
   currentSlug: () => slug,
   onLocalCamera: () => room.stopFollow(),
+  onInspectUnit() {
+    if (overlay.selectedIds.length) unitUI.select(null);
+  },
+  onOpenDrawer() {
+    if (tools.tool === "unit") setTool("pan");
+  },
   async prepareMap(target, env, signal) {
     await loadingMap;
     signal.throwIfAborted();
@@ -326,6 +340,7 @@ function switchReplay(active: boolean, back?: ReturnType<typeof bookmark>) {
     bindScene(site);
     store.leaveShared();
   }
+  overlay.manualPieces = replay.isPrivate;
   // 共享批注绑定独立的复盘文档，私看则只在本机保留。
   if (replay.isPrivate) editor.enterReplay(slug);
   else if (editor.privateReplay) editor.leaveReplay();
@@ -337,6 +352,7 @@ function switchReplay(active: boolean, back?: ReturnType<typeof bookmark>) {
     syncRubble([]);
     hf?.setSmokes([]);
   }
+  unitUI.refresh();
   if (back) restoreBookmark(back);
   room.setPrivate(replay.isPrivate);
   if (!replay.isPrivate) room.mapChanged();
@@ -456,6 +472,7 @@ if (import.meta.env.DEV) Object.assign(window, { sb: { view, store, editor, mini
 
 // ---------- 启动 ----------
 async function start() {
+  syncFieldColors();
   $("loading").hidden = false;
   const [initial, hasLabels] = await Promise.all([loadSiteEnvironment(), initIcons()]);
   if (prefs.icons) setIconMode(prefs.icons);
@@ -509,17 +526,27 @@ async function start() {
   plans.ready();
   if (import.meta.env.DEV) {
     const { bindAppearance } = await import("./design/controller");
+    const { setupReplayEnamel } = await import("./design/replay-enamel");
+    const syncReplayEnamel = setupReplayEnamel(replay, { overlay, editor });
     const appearance = bindAppearance({
       refreshEffects() {
         replay.refreshEffects();
         view.requestRender();
       },
-      refreshBoard(finishChanged) {
-        overlay.refreshAppearance();
-        if (finishChanged) {
-          replay.refreshIcons();
-          unitUI.refresh();
-        } else replay.refreshAppearance();
+      refreshBoard(finishChanged, paletteChanged) {
+        if (finishChanged) overlay.planFinish = undefined;
+        if (paletteChanged) {
+          overlay.refresh();
+          minis.sync(editor.forMap(slug));
+          tools.syncInput();
+          replay.refreshPalette();
+        } else {
+          overlay.refreshAppearance();
+          if (finishChanged) replay.refreshIcons();
+          else replay.refreshAppearance();
+        }
+        if (finishChanged) syncReplayEnamel();
+        if (paletteChanged || finishChanged) unitUI.refresh();
         view.requestRender();
       },
       refreshVegetation() {
@@ -527,6 +554,8 @@ async function start() {
         view.invalidateShadows();
       },
     });
+    const { setupFieldPalette } = await import("./design/field-palette");
+    await setupFieldPalette(appearance);
     Object.assign(window, { sbAppearance: appearance });
     if (location.pathname === "/design") {
       const { setupGallery } = await import("./design/gallery");

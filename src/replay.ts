@@ -1,7 +1,7 @@
 // 《断箭》1.3+ .replay.zip 二进制流解析器、时间轴采样与战报统计。
 // 协议由 GameAssembly.dll / GalaxyCoreCommon + fight_*.replay.zip 实测验证。
 import type { HeightField, RubbleFootprint } from "./heightfield.ts";
-import { detectionRange, targetVisibility } from "./detection.ts";
+import { detectionRange, planeOptics, targetVisibility } from "./detection.ts";
 import { helicopterEye } from "./helicopter.ts";
 import type { Cap, MapEntry } from "./maps.ts";
 import {
@@ -56,7 +56,8 @@ export interface ReplayUnitTrack extends ReplayUnitData {
   y: Float32Array;
 }
 
-export interface ReplayMissileTrack extends Omit<RawMissile, "z"> {
+export interface ReplayMissileTrack extends Omit<RawMissile, "z" | "terminal"> {
+  terminal?: { x: number; y: number; elev: number; reason: number };
   /** 只有可作为独立视野目标的弹体才有高度档。 */
   band?: "low" | "high";
   y: Float32Array;
@@ -509,8 +510,9 @@ export function bindReplay(raw: RawReplay, catalog: ReplayCatalog, mapH: number,
     capEvents.sort((a, b) => a.t - b.t);
   }
 
-  const missiles = raw.missiles.map(({ z, ...m }) => ({
+  const missiles = raw.missiles.map(({ z, terminal, ...m }) => ({
     ...m, y: projectY(z, mapH), band: m.ammoId ? sensors?.missileBand(m.ammoId) : undefined,
+    terminal: terminal && { x: terminal.x, y: mapH - terminal.z, elev: terminal.elev, reason: terminal.reason },
   }));
   const supplies = raw.supplies.map(({ z, ...s }) => ({ ...s, y: mapH - z }));
   const { shots, smokes, artySmokes } = bindShots(raw, catalog, mapH, unitByNetId);
@@ -1140,7 +1142,7 @@ export function computeTeamSpotted(
     const visibility = targetVisibility(hf, e.x, e.y, def?.stealth ?? 1, isAir, e.inBuilding, e.firing);
 
     for (const f of observers) {
-      const optics = isPlane ? (alt > 65 ? f.vHigh || f.vLow : f.vLow || f.vHigh) : isHeli ? f.vLow : f.vGround;
+      const optics = isPlane ? planeOptics(f.vLow, f.vHigh, alt) : isHeli ? f.vLow : f.vGround;
       if (optics <= 0) continue;
       const dist = Math.hypot(e.x - f.x, e.y - f.y);
       const maxR = detectionRange(hf.rules, optics, visibility);

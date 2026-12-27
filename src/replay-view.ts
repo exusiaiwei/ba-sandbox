@@ -7,15 +7,17 @@ import { helicopterEye } from "./helicopter";
 import { activityBins } from "./replay-activity";
 import { downloadReplay, observeReplayProgress } from "./replay-sync";
 import { ReplayController } from "./replay-controller";
-import { ReplayColors, teamColor, type Team } from "./replay-colors";
+import { ReplayColors, type Team } from "./replay-colors";
+import { getFieldPalette } from "./appearance";
 import { iconTint, unitIcon } from "./icons";
+import type { EnamelFinish } from "./board/enamel.ts";
 import type { MapInfo } from "./maps";
 import type { Environment } from "./environment";
 import { bindReplayScene, rebindReplayUnits, replayMap, type ReplayBinding } from "./replay-binding";
 import { catalogLab, ReplayCatalogUI, readUnitTable } from "./replay-catalog-ui";
 import { impactTrack, type VisualFrame } from "./replay-impacts.ts";
 import { createReplayTimeline, type ReplayTimeline } from "./replay-timeline";
-import { formatDist, VIEWSHED_PRESETS, type Overlay, type ViewshedPreset } from "./overlay";
+import { formatDist, sightPresets, type Overlay, type ViewshedPreset } from "./overlay";
 import { describeCrit } from "./plate-hud";
 import { BoardLayer } from "./board/layer.ts";
 import { createPiece, type Piece } from "./board/renderer.ts";
@@ -43,6 +45,11 @@ import { statIconSvg } from "./game-icons";
 import { CAT_ORDER, CAT_ZH, unitModSummary, type UnitDef } from "./units";
 import type { View } from "./view";
 import { TeamFog, type GroundObserver } from "./team-fog";
+
+// 实时统计会反复命中同一结果，别让未变的文字和计分条也重新排版。
+function liveText(el: HTMLElement | null, text: string) {
+  if (el && el.textContent !== text) el.textContent = text;
+}
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -84,6 +91,8 @@ export interface ReplayHost {
   siteEnvironment(): Environment;
   currentSlug(): string;
   onLocalCamera(): void;
+  onInspectUnit?(): void;
+  onOpenDrawer?(): void;
   prepareMap(slug: string, env: Environment, signal: AbortSignal): Promise<{
     info: MapInfo;
     activate(privateOnly: boolean): void;
@@ -97,6 +106,8 @@ export interface ReplayHost {
 }
 
 export class ReplayPlayer {
+  /** 仅本机的回放剪影试样。未指定时沿用外观包。 */
+  enamelFinish?: EnamelFinish;
   private readonly meshes: ReplayMeshes;
   private fog: TeamFog;
   private readonly board: BoardLayer<number>;
@@ -148,11 +159,10 @@ export class ReplayPlayer {
     viewshed: true,
     preset: "dual",
   };
-  private rafId = 0;
   private lastUiSync = 0;
   private lastKdSync = 0;
   private lastSelSync = 0;
-  private scrubRaf = 0;
+  private scrubPending = false;
 
   // 房间共享回放状态
   private pending: { controller: AbortController; fileId: string | null; privateOnly: boolean } | null = null;
@@ -192,6 +202,10 @@ export class ReplayPlayer {
     });
     store.onLecture(() => this.updatePermissions());
     store.onActivity(() => this.updatePermissions());
+    view.onFrameStart(now => {
+      if (this.scrubPending) this.previewScrub(now);
+      else if (this.playing && this.playback.tick(now)) this.renderTick(now);
+    });
     view.onFrame(() => this.placeLabels());
   }
 
@@ -226,6 +240,7 @@ export class ReplayPlayer {
   private sampleFrame() {
     this.frame = this.present!(this.timeline!.sample(this.tMs));
     if (this.frame.rubbleChanged) this.view.invalidateShadows();
+    if (this.frame.environmentChanged) this.overlay.refreshManualSight();
   }
 
   /** 用户手动拖动地图时自动解除回放单位视角跟随 */
@@ -318,7 +333,7 @@ export class ReplayPlayer {
 
   private applyColors(own: Team, refresh = true) {
     if (!this.replay) return;
-    this.colors = new ReplayColors(this.replay.players.values(), own, this.selfByTeam[own]);
+    this.colors = new ReplayColors(this.replay.players.values(), own, this.selfByTeam[own], getFieldPalette().labels);
     const self = this.colors.self;
     const select = $<HTMLSelectElement>("rpSelf");
     const players = [...this.replay.players.values()].filter(p => p.team === own)
@@ -330,7 +345,7 @@ export class ReplayPlayer {
       b.setAttribute("aria-pressed", String(b.dataset.own === String(own)));
     }
     for (const team of [0, 1] as const) {
-      document.documentElement.style.setProperty(`--team-${team}`, teamColor(team, own));
+      document.documentElement.style.setProperty(`--team-${team}`, this.colors.team(team));
       $("rpPovBar").querySelector(`[data-pov="${team}"]`)!.textContent = this.colors.name(team);
     }
     this.overlay.setOwnTeam(own);
@@ -338,10 +353,21 @@ export class ReplayPlayer {
     try {
       localStorage.setItem(this.colorPrefKey, JSON.stringify({ own, self: this.selfByTeam }));
     } catch { /* 禁用存储时仍然可以切换本次配色 */ }
+    this.redrawColors();
+  }
+
+  /** 只换视觉色板，保留本人、阵营、时间轴与观察视角。 */
+  refreshPalette() {
+    if (!this.replay) return;
+    this.applyColors(this.colors.own, false);
+    this.redrawColors();
+  }
+
+  private redrawColors() {
     this.refreshIcons();
     this.syncSelectionOverlay();
     this.syncLifeBar();
-    this.renderDrawer();
+    if (this.activeTab !== "sorties") this.renderDrawer();
     this.view.requestRender();
   }
 
@@ -355,6 +381,10 @@ export class ReplayPlayer {
 
   /** 收起/展开左侧战报抽屉（例如打开单位库时临时让位） */
   setDrawerOpen(open: boolean) {
+    if (open && !this.drawerOpen && this.replay) {
+      if (this.activeTab === "overview") this.updateLiveStatsUI(true);
+      else if (this.activeTab === "sorties" && this.kdScope === "live") this.renderDrawer();
+    }
     this.drawerOpen = open;
     if (this.replay) $("replayDrawer").hidden = !open;
     $("rpDrawerBtn").classList.toggle("on", open);
@@ -423,7 +453,7 @@ export class ReplayPlayer {
     if (locked) {
       // 处理讲解开始时仍在拖动进度条、上传或解码本机文件的情况。
       if (this.pending?.fileId === null && !this.pending.privateOnly && this.store.watchingLecture) this.cancelLoad();
-      this.clearScrubFrame();
+      this.scrubPending = false;
       this.playback.cancelScrub();
       this.stopFollow();
       this.applyRoomState();
@@ -534,7 +564,7 @@ export class ReplayPlayer {
     this.syncSpeedBtns();
     this.syncPlayBtn();
     if (change === "seek") this.renderSeek(!this.playing);
-    this.syncLoop();
+    if (!this.playing) this.syncSelectionOverlay();
     this.updateSyncTag();
   }
 
@@ -751,7 +781,6 @@ export class ReplayPlayer {
     this.renderDrawer();
     this.seek(this.tMs, true, true);
     this.updateSyncTag();
-    if (this.playing) this.syncLoop();
   }
 
   private renderActivity() {
@@ -852,8 +881,7 @@ export class ReplayPlayer {
         return false;
       }
     }
-    this.stopLoop();
-    this.clearScrubFrame();
+    this.scrubPending = false;
     this.playback.close();
     this.replay = null;
     this.overlay.setOwnTeam(0);
@@ -900,7 +928,7 @@ export class ReplayPlayer {
   togglePlay(fromRemote = false) {
     if (!this.playback.togglePlay(fromRemote)) return;
     this.syncPlayBtn();
-    this.syncLoop();
+    if (!this.playing) this.syncSelectionOverlay();
   }
 
   setSpeed(v: number, fromRemote = false) {
@@ -913,7 +941,6 @@ export class ReplayPlayer {
 
   private pauseAt(tMs: number) {
     if (!this.playback.seek(tMs, { pause: true, force: true })) return false;
-    this.stopLoop();
     this.syncPlayBtn();
     this.renderSeek(true);
     return true;
@@ -936,32 +963,25 @@ export class ReplayPlayer {
     const target = this.playback.queueScrub(targetMs);
     if (target === null) return;
     $("rpTime").textContent = fmtTime(target);
-    if (this.scrubRaf) return;
-    this.scrubRaf = requestAnimationFrame(() => {
-      this.scrubRaf = 0;
-      if (!this.playback.previewScrub()) return;
-      this.sampleFrame();
-      this.sync3D(false);
-      this.syncTimelineUI(true, false, true);
-      if (this.selectedNetId !== null) {
-        const now = performance.now();
-        if (now - this.lastSelSync > 100) {
-          this.lastSelSync = now;
-          this.syncSelectionOverlay(true);
-          this.updateSelectedCardLive();
-        }
-      }
-      this.view.requestRender();
-    });
+    this.scrubPending = true;
   }
 
-  private clearScrubFrame() {
-    if (this.scrubRaf) cancelAnimationFrame(this.scrubRaf);
-    this.scrubRaf = 0;
+  private previewScrub(now: number) {
+    this.scrubPending = false;
+    if (!this.playback.previewScrub()) return;
+    this.sampleFrame();
+    this.sync3D(false);
+    this.syncTimelineUI(true, false, true);
+    if (this.selectedNetId !== null && now - this.lastSelSync > 100) {
+      this.lastSelSync = now;
+      this.syncSelectionOverlay(true);
+      this.updateSelectedCardLive();
+    }
+    this.view.requestRender();
   }
 
   private commitScrub(targetMs?: number) {
-    this.clearScrubFrame();
+    this.scrubPending = false;
     if (this.playback.commitScrub(targetMs)) this.renderSeek(true, true);
   }
 
@@ -973,21 +993,6 @@ export class ReplayPlayer {
     }
     return false;
   }
-
-  private syncLoop() {
-    if (!this.playing) {
-      this.stopLoop();
-      this.syncSelectionOverlay();
-    } else if (!this.rafId) {
-      this.rafId = requestAnimationFrame(this.tick);
-    }
-  }
-
-  private tick = (now: number) => {
-    this.rafId = 0;
-    if (this.playback.tick(now)) this.renderTick(now);
-    if (this.playing) this.rafId = requestAnimationFrame(this.tick);
-  };
 
   private renderTick(now: number) {
     if (!this.replay) return;
@@ -1014,11 +1019,6 @@ export class ReplayPlayer {
       this.syncSelectionOverlay(false);
       this.updateSelectedCardLive();
     }
-  }
-
-  private stopLoop() {
-    if (this.rafId) cancelAnimationFrame(this.rafId);
-    this.rafId = 0;
   }
 
   // ---------- 3D 渲染与标签更新 ----------
@@ -1075,7 +1075,7 @@ export class ReplayPlayer {
         if (this.hoveredNetId === nid) this.hoverUnit(null);
       };
       el.style.setProperty("--c", pHex);
-      const piece = createPiece(el, { mode: "replay", icon: def ? unitIcon(def, colKey, 18, pHex) : "?", name });
+      const piece = createPiece(el, { mode: "replay", icon: def ? unitIcon(def, colKey, 18, pHex, this.enamelFinish) : "?", name });
       const baseTitle = `${name}${pl?.name ? ` · ${pl.name}` : ""}`;
       el.title = baseTitle;
       this.labelRoot.appendChild(el);
@@ -1137,8 +1137,8 @@ export class ReplayPlayer {
       ({ loss }) => iconTint(this.colors.player(loss.victimClientId, loss.victimTeam)));
     const r = this.replay;
     const hf = this.view.hf;
-    const w = this.view.canvas.clientWidth;
-    const h = this.view.canvas.clientHeight;
+    const w = this.view.viewportWidth;
+    const h = this.view.viewportHeight;
     const mpp = this.view.metersPerPixel();
     const compact = mpp > 4.2;
     const brief = document.body.classList.contains("brief");
@@ -1275,7 +1275,8 @@ export class ReplayPlayer {
         const txt = fmtPts(sp.points);
         const sv = el.querySelector(".sv");
         if (sv && sv.textContent !== txt) sv.textContent = txt;
-        el.title = `补给点 · ${pl?.name ?? ""} · 剩余 ${Math.round(sp.points)} / ${Math.round(s.initialPoints)}`;
+        const title = `补给点 · ${pl?.name ?? ""} · 剩余 ${Math.round(sp.points)} / ${Math.round(s.initialPoints)}`;
+        if (el.title !== title) el.title = title;
       }
     }
     for (const [nid, el] of this.supplyPool) {
@@ -1286,6 +1287,7 @@ export class ReplayPlayer {
   // ---------- 单位点选与视野检查 ----------
 
   selectUnit(netId: number | null) {
+    if (netId !== null) this.host.onInspectUnit?.();
     if (this.selectedNetId !== netId) this.followSelected = false;
     this.selectedNetId = netId;
     this.syncLifeBar();
@@ -1431,7 +1433,7 @@ export class ReplayPlayer {
     const teamTag = this.colors.name(track.team);
     const colKey = this.colors.key(track.team);
     const km = (v: number) => (v > 0 ? formatDist(v) : "—");
-    const presetOpts = VIEWSHED_PRESETS
+    const presetOpts = sightPresets(def)
       .map((p) => `<option value="${p.id}" title="${esc(p.desc)}"${this.inspectOpts.preset === p.id ? " selected" : ""}>${esc(p.label)}</option>`)
       .join("");
     const lifeTxt = track.deathReason === 2
@@ -1458,7 +1460,7 @@ export class ReplayPlayer {
 
     card.hidden = false;
     card.innerHTML = `<div class="uc-head">
-        <span class="ms">${unitIcon(def, colKey, 18, pHex)}</span>
+        <span class="ms">${unitIcon(def, colKey, 18, pHex, this.enamelFinish)}</span>
         <div class="uc-title">
           <div class="uc-title-top"><h3>${esc(def.name)}</h3><span class="uc-cost-pill">${track.cost || def.cost} 点</span></div>
           <div class="sub"><i class="pdot" style="background:${pHex}"></i>${teamTag} · <span style="color:color-mix(in srgb, ${pHex}, white 48%)">${esc(pl?.name ?? "未知玩家")}</span> · ${lifeTxt}</div>
@@ -1552,7 +1554,7 @@ export class ReplayPlayer {
 
   private syncTimelineUI(full: boolean, forceKd = false, skipScrubInput = false) {
     if (!full || !this.frame) return;
-    $("rpTime").textContent = fmtTime(this.tMs);
+    liveText($("rpTime"), fmtTime(this.tMs));
     if (!skipScrubInput && !this.playback.scrubbing) {
       const scrub = $<HTMLInputElement>("rpScrub");
       scrub.value = this.tMs === this.replay?.header.durationMs ? scrub.max : String(Math.round(this.tMs));
@@ -1565,7 +1567,10 @@ export class ReplayPlayer {
       : diff < 0
         ? `<small class="pt t1" title="当前阶段 Bravo 占点领先值">+${-diff}</small>`
         : "";
-    $("rpScore").innerHTML = `<span class="vp-k">VP</span><span class="t0">${vp.alpha}</span><em>:</em><span class="t1">${vp.bravo}</span>${ptHtml}`;
+    const score = $("rpScore");
+    const scoreHtml = `<span class="vp-k">VP</span><span class="t0">${vp.alpha}</span><em>:</em><span class="t1">${vp.bravo}</span>${ptHtml}`;
+    if (score.innerHTML !== scoreHtml) score.innerHTML = scoreHtml;
+    if (!this.drawerOpen) return;
     if (this.activeTab === "overview") this.updateLiveStatsUI(forceKd);
     else if (this.activeTab === "sorties" && this.kdScope === "live" && (forceKd || performance.now() - this.lastKdSync > 700)) {
       this.lastKdSync = performance.now();
@@ -1585,22 +1590,22 @@ export class ReplayPlayer {
     const [a, b] = kd.byTeam;
     const total = a.killPts + b.killPts;
     const alpha = total ? Math.round(a.killPts / total * 100) : 50;
-    $("rpKdMeta").textContent = isLive ? `${phaseLabel(queryT)} · ${fmtTime(queryT)}` : `终场 · ${fmtTime(queryT)}`;
-    $("rpTotals").textContent = `双方合计　出动 ${a.spawned + b.spawned} · 在场 ${a.alive + b.alive} · 击毁 ${a.kills + b.kills}`;
+    liveText($("rpKdMeta"), isLive ? `${phaseLabel(queryT)} · ${fmtTime(queryT)}` : `终场 · ${fmtTime(queryT)}`);
+    liveText($("rpTotals"), `双方合计　出动 ${a.spawned + b.spawned} · 在场 ${a.alive + b.alive} · 击毁 ${a.kills + b.kills}`);
     $("rpKdTrack").classList.toggle("empty", !total);
     $("rpKdBarA").style.width = `${alpha}%`;
     for (const team of [0, 1] as const) {
       const row = kd.byTeam[team];
       const prefix = `rpTeam${team}`;
-      $(prefix + "Alive").textContent = String(row.alive);
-      $(prefix + "AlivePts").textContent = row.alivePts.toLocaleString("zh-CN");
-      $(prefix + "Kills").textContent = String(row.kills);
-      $(prefix + "KillPts").textContent = row.killPts.toLocaleString("zh-CN");
-      $(prefix + "Losses").textContent = String(row.losses);
-      $(prefix + "LossPts").textContent = row.lossPts.toLocaleString("zh-CN");
-      $(prefix + "Sorties").textContent = `${row.spawned} / ${row.exited}`;
-      $(prefix + "Ratio").textContent = fmtKdRatio(row.killPts, row.lossPts).short;
-      $(prefix + "Share").textContent = total ? `${team === 0 ? alpha : 100 - alpha}%` : "—";
+      liveText($(prefix + "Alive"), String(row.alive));
+      liveText($(prefix + "AlivePts"), row.alivePts.toLocaleString("zh-CN"));
+      liveText($(prefix + "Kills"), String(row.kills));
+      liveText($(prefix + "KillPts"), row.killPts.toLocaleString("zh-CN"));
+      liveText($(prefix + "Losses"), String(row.losses));
+      liveText($(prefix + "LossPts"), row.lossPts.toLocaleString("zh-CN"));
+      liveText($(prefix + "Sorties"), `${row.spawned} / ${row.exited}`);
+      liveText($(prefix + "Ratio"), fmtKdRatio(row.killPts, row.lossPts).short);
+      liveText($(prefix + "Share"), total ? `${team === 0 ? alpha : 100 - alpha}%` : "—");
     }
 
     const capEl = document.getElementById("rpCapStrip");
@@ -1618,7 +1623,8 @@ export class ReplayPlayer {
         else if (o === 1) c1++;
         else cn++;
       }
-      capEl.innerHTML = `<span class="ck">占点控制</span><span class="cv"><i class="cd c0"></i>${this.colors.own === 0 ? "我方" : "敌方"} <b>${c0}</b><i class="cd cn"></i>中立 <b>${cn}</b><i class="cd c1"></i>${this.colors.own === 1 ? "我方" : "敌方"} <b>${c1}</b></span>`;
+      const controls = `<span class="ck">占点控制</span><span class="cv"><i class="cd c0"></i>${this.colors.own === 0 ? "我方" : "敌方"} <b>${c0}</b><i class="cd cn"></i>中立 <b>${cn}</b><i class="cd c1"></i>${this.colors.own === 1 ? "我方" : "敌方"} <b>${c1}</b></span>`;
+      if (capEl.innerHTML !== controls) capEl.innerHTML = controls;
     }
 
     const body = $("rpBody");
@@ -1626,20 +1632,21 @@ export class ReplayPlayer {
       const pKd = fmtKdRatio(st.killPts, st.lossPts);
       const pill = body.querySelector<HTMLElement>(`[data-kd-pill="${pid}"]`);
       if (pill) {
-        pill.textContent = pKd.text;
-        pill.className = `kd-pill ${pKd.cls}`;
+        liveText(pill, pKd.text);
+        const cls = `kd-pill ${pKd.cls}`;
+        if (pill.className !== cls) pill.className = cls;
       }
       const cnt = body.querySelector<HTMLElement>(`[data-kd-cnt="${pid}"]`);
-      if (cnt) cnt.textContent = `出 ${st.spawned} · 杀 ${st.kills} / 损 ${st.losses}`;
+      liveText(cnt, `出 ${st.spawned} · 杀 ${st.kills} / 损 ${st.losses}`);
       const pts = body.querySelector<HTMLElement>(`[data-kd-pts="${pid}"]`);
-      if (pts) pts.textContent = `+${fmtPts(st.killPts)} / -${fmtPts(st.lossPts)}`;
+      liveText(pts, `+${fmtPts(st.killPts)} / -${fmtPts(st.lossPts)}`);
       const alive = body.querySelector<HTMLElement>(`[data-active="${pid}"]`);
-      if (alive) alive.textContent = `在场 ${st.alive} · ${st.alivePts} 点`;
+      liveText(alive, `在场 ${st.alive} · ${st.alivePts} 点`);
       const ec = samplePlayerEcon(r, pid, queryT);
       const ep = body.querySelector<HTMLElement>(`[data-econ-pts="${pid}"]`);
       const ei = body.querySelector<HTMLElement>(`[data-econ-inc="${pid}"]`);
-      if (ep) ep.textContent = ec ? `余额 ${Math.round(ec.pts)}` : "余额 —";
-      if (ei) ei.textContent = ec ? `${ec.inc >= 0 ? "+" : ""}${ec.inc.toFixed(1)}/s` : "";
+      liveText(ep, ec ? `余额 ${Math.round(ec.pts)}` : "余额 —");
+      liveText(ei, ec ? `${ec.inc >= 0 ? "+" : ""}${ec.inc.toFixed(1)}/s` : "");
     }
   }
 
@@ -1818,10 +1825,10 @@ export class ReplayPlayer {
         const base = trackBaseDef(r.unitByNetId.get(row.netIds[0]));
         const def = base ? trackUnitDef(r.unitByNetId.get(row.netIds[0])) ?? base : undefined;
         const colKey = this.colors.key(row.team);
-        const hex = fPl ? this.colors.player(fPl.id, fPl.team) : teamColor(row.team, this.colors.own);
+        const hex = fPl ? this.colors.player(fPl.id, fPl.team) : this.colors.team(row.team);
         const kd = fmtKdRatio(row.killPts, row.lossPts);
         return `<button type="button" class="rp-srow" data-sidx="${idx}">
-          <span class="ms">${def ? unitIcon(def, colKey, 16, hex) : "?"}</span>
+          <span class="ms">${def ? unitIcon(def, colKey, 16, hex, this.enamelFinish) : "?"}</span>
           <span class="sm">
             <span class="stop">
               <span class="snm" title="${esc(row.name)}">${esc(row.name)}</span>
@@ -1935,7 +1942,9 @@ export class ReplayPlayer {
       this.placeLabels();
     };
     $("rpDrawerBtn").onclick = () => {
-      this.setDrawerOpen(!this.drawerOpen);
+      const open = !this.drawerOpen;
+      if (open) this.host.onOpenDrawer?.();
+      this.setDrawerOpen(open);
     };
     $("rpRetry").onclick = () => void this.followRoom(true);
     $("rpDismiss").onclick = () => { $("rpSyncError").hidden = true; };

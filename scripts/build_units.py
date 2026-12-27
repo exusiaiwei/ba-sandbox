@@ -783,9 +783,20 @@ def main():
             kinds["thermobaric"].append(aid)
         elif a["FXPreset"].endswith("_INCENDIARY"):
             kinds["incendiary"].append(aid)
+    # 仅用明确的核爆特效预设。无独立轨迹的航弹和可拦截的巡航导弹分开处理。
+    nuclear_types = {
+        ("AMMUNITION_VFX_PRESET_NUKE", 400, False): "bomb",
+        ("AMMUNITION_VFX_PRESET_CRUISE_MISSLE_NUKE", 200, True): "missile",
+    }
+    nuclear = []
+    for aid, a in sorted(ammos.items()):
+        fx = nuclear_types.get((a["FXPreset"], a["TrajectoryType"], a["CanBeTargeted"]))
+        if fx:
+            nuclear.append([aid, fx])
     (HERE / "src/effects/ammo.ts").write_text(
         '// 由 scripts/build_units.py 生成，仅用于本站回放的外观。\n'
         f'export const ammoVersion = "{version}";\n'
+        + f'export const nuclear = new Map<number, "bomb" | "missile">({json.dumps(nuclear)});\n'
         + "".join(f'export const {k} = new Set({json.dumps(v)});\n' for k, v in kinds.items())
         + f'export const directSpeeds = new Map<number, number>({json.dumps(speeds)});\n'
         + 'export type GunAmmo = readonly [kind: "AP" | "HEAT" | "HE" | "HESH", speed: number,\n'

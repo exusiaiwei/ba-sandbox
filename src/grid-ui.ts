@@ -189,7 +189,7 @@ export class GridUI {
     const cam = this.view.getCam();
     cam.t = cell.center;
     // 定位小格时再靠近一级，保留原来的镜头朝向。
-    const height = this.view.metersPerPixel() * this.view.canvas.clientHeight;
+    const height = this.view.metersPerPixel() * this.view.viewportHeight;
     const span = (cell.sub === null ? GRID_STEP : GRID_STEP / 2) * Math.max(1, innerHeight / innerWidth);
     const scale = Math.max(1.7 * span, Math.min(3.2 * span, height)) / height;
     if (cam.o) cam.o = [cam.o[0] * scale, cam.o[1] * scale, cam.o[2] * scale];

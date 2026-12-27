@@ -1,6 +1,6 @@
 // 浏览器和无头规划共用的单图入口。存储由调用方提供，默认仅在内存中编辑。
 import { BuildingIndex, garrisonHeights, readBuildings, type BuildingData, type BuildingHit } from "./buildings.ts";
-import { detectionRange, targetVisibility } from "./detection.ts";
+import { detectionRange, planeOptics, targetVisibility } from "./detection.ts";
 import type { Environment } from "./environment.ts";
 import { DEFAULT_VISION_RULES, HeightField, type VisionRules } from "./heightfield.ts";
 import type { MapData } from "./maps.ts";
@@ -9,7 +9,7 @@ import type {
   Mark, ObserverQuery, PlanningObserver, PlanningSession, SceneStorage, SnapQuery, SnapResult, Visibility, VisibilityQuery,
 } from "./scene-contract.ts";
 import { planningInputs, rubbleIndex } from "./scene-inputs.ts";
-import { observer, type UnitCatalog, type UnitDef } from "./units.ts";
+import { altitudeOf, observer, type UnitCatalog, type UnitDef } from "./units.ts";
 export type { PlanningSession } from "./scene-contract.ts";
 
 export interface PlanningEnvironment {
@@ -58,7 +58,7 @@ function mapPoint(hf: HeightField, x: number, y: number): [number, number] {
 }
 
 // 旧标记靠坐标定位驻楼。图边或重叠时，从同一建筑的体块里选一个能反查回原楼号的点。
-function anchor(hf: HeightField, buildings: BuildingIndex, b: BuildingHit) {
+function anchor(hf: HeightField, buildings: Pick<BuildingIndex, "garrisonAt">, b: BuildingHit) {
   const center = mapPoint(hf, b.x, b.y);
   if (buildings.garrisonAt(...center)?.idx === b.idx) return center;
   for (const f of b.footprints) {
@@ -73,6 +73,22 @@ function anchor(hf: HeightField, buildings: BuildingIndex, b: BuildingHit) {
 
 function roof(b: BuildingHit) {
   return Math.max(0, Math.round(b.standH * 10) / 10);
+}
+
+export function snapInfantry(hf: HeightField, buildings: Pick<BuildingIndex, "findBuilding" | "garrisonAt">,
+  point: [number, number]): SnapResult {
+  const b = buildings.findBuilding(...point, 25);
+  const p = b && anchor(hf, buildings, b);
+  return b && p ? { p, roof: roof(b) } : { p: point };
+}
+
+export function validateUnit(mark: Mark, catalog: UnitCatalog) {
+  const def = catalog.unitDef(mark.unitId);
+  if (!def) throw new Error(`当前目录没有单位 ${mark.unitId}`);
+  for (const [slot, option] of Object.entries(mark.mods ?? {})) {
+    const mod = def.mods?.find(m => String(m.id) === slot);
+    if (!mod?.opts.some(o => o.id === option)) throw new Error(`无效改装 ${slot} → ${option}`);
+  }
 }
 
 interface Assets {
@@ -103,12 +119,7 @@ function bind(assets: Assets, hf: HeightField, id: string, marks: readonly Mark[
       for (const p of mark.pts) checkPoint(p);
     }
     if (mark.type !== "unit") return;
-    const def = catalog.unitDef(mark.unitId);
-    if (!def) throw new Error(`当前目录没有单位 ${mark.unitId}`);
-    for (const [slot, option] of Object.entries(mark.mods ?? {})) {
-      const mod = def.mods?.find(m => String(m.id) === slot);
-      if (!mod?.opts.some(o => o.id === option)) throw new Error(`无效改装 ${slot} → ${option}`);
-    }
+    validateUnit(mark, catalog);
   }
 
   // 存储的 revision 包括来自房间的编辑。鼠标移动时重复吸附无需更新动态输入，
@@ -143,13 +154,12 @@ function bind(assets: Assets, hf: HeightField, id: string, marks: readonly Mark[
   function sightPoint(key: string) {
     const { mark, unit } = lookup(key);
     const p = mark.pts[0];
-    if (unit.type === "Plane") throw new Error("规划视野暂不支持固定翼");
     const stationed = unit.type === "Infantry" && mark.garrison !== false;
     if (stationed && mark.roof && !buildings) throw new Error("驻楼视野需要建筑观察点");
     const building = stationed ? garrisonHeights(buildings, mark) : undefined;
-    const air = unit.type === "Helicopter";
-    const altitude = air ? hf.helicopterAltitude(...p, mark.alt ?? "low") : undefined;
-    const { eye, inBuilding } = observer(unit, hf, p, stationed, altitude, building?.eye)!;
+    const air = unit.type === "Helicopter" || unit.type === "Plane";
+    const altitude = air ? altitudeOf(unit, mark, hf) : undefined;
+    const { eye, inBuilding } = observer(unit, hf, p, stationed, altitude, building?.eye);
     return {
       unit, p, eye, air, inBuilding,
       clear: inBuilding ? hf.rules.selfClearance : hf.rules.openClearance,
@@ -172,9 +182,7 @@ function bind(assets: Assets, hf: HeightField, id: string, marks: readonly Mark[
       if (!unit) throw new Error(`当前目录没有单位 ${unitId}`);
       if (unit.type !== "Infantry" || !buildings) return { p: point };
       syncInputs();
-      const b = buildings.findBuilding(...point, 25);
-      const p = b && anchor(hf, buildings, b);
-      return b && p ? { p, roof: roof(b) } : { p: point };
+      return snapInfantry(hf, buildings, point);
     }
     if (request.type !== "visibility" && request.type !== "observer") throw new Error("未知查询");
     syncInputs();
@@ -187,9 +195,11 @@ function bind(assets: Assets, hf: HeightField, id: string, marks: readonly Mark[
     const b = sightPoint(request.to);
     const distance = Math.hypot(a.p[0] - b.p[0], a.p[1] - b.p[1]);
     const factor = targetVisibility(hf, ...b.p, b.unit.stealth, b.air, b.inBuilding, request.firing ?? false);
-    const range = detectionRange(hf.rules, a.unit.vision[b.air ? 1 : 0], factor);
+    const plane = b.unit.type === "Plane";
+    const [ground, low, high] = a.unit.vision;
+    const range = detectionRange(hf.rules, plane ? planeOptics(low, high, b.eye) : b.air ? low : ground, factor);
     const los = hf.lineOfSight(a.p, b.p, a.eye, b.eye, {
-      clearA: a.clear, clearB: b.clear, ignoreA: a.footprints, ignoreB: b.footprints,
+      ignoreForest: plane, clearA: a.clear, clearB: b.clear, ignoreA: a.footprints, ignoreB: b.footprints,
     });
     const detected = range > 0 && distance <= range && los.visible && los.requiredOptics <= range;
     return { distance, range, los, detected };

@@ -1,13 +1,16 @@
+import { ENAMEL_FINISHES, type EnamelFinish } from "./board/enamel.ts";
+import { FIELD_PALETTES, fieldPalettes, type FieldPalette } from "./board/field-palette.ts";
+
 /** 只描述本机呈现。单位、录像和地图环境都不持有此对象。 */
 export type Appearance = Readonly<{
-  board: Readonly<{ renderer: "classic" | "side"; finish: "engraved" | "airy"; maxWidth: number; gap: number; accent: string }>;
+  board: Readonly<{ renderer: "classic" | "side"; finish: EnamelFinish; fieldPalette: FieldPalette; maxWidth: number; gap: number; accent: string }>;
   shell: Readonly<{ surface: "classic" | "ivory"; accent: string; radius: number }>;
   effects: Readonly<{ destruction: "classic" | "burst"; scale: number; fragments: number }>;
   vegetation: Readonly<{ crown: "classic" | "round"; tint: string; roughness: number }>;
 }>;
 
 export const miniature: Appearance = Object.freeze({
-  board: Object.freeze({ renderer: "classic", finish: "engraved", maxWidth: 96, gap: 6, accent: "#f0c786" }),
+  board: Object.freeze({ renderer: "classic", finish: "glaze-medium", fieldPalette: "bright", maxWidth: 96, gap: 6, accent: "#f0c786" }),
   shell: Object.freeze({ surface: "classic", accent: "#f0c786", radius: 10 }),
   effects: Object.freeze({ destruction: "burst", scale: 1, fragments: 9 }),
   vegetation: Object.freeze({ crown: "classic", tint: "#ffffff", roughness: .97 }),
@@ -15,6 +18,7 @@ export const miniature: Appearance = Object.freeze({
 
 let current = miniature;
 export const getAppearance = () => current;
+export const getFieldPalette = () => fieldPalettes[current.board.fieldPalette];
 
 function record(value: unknown, keys: string[]) {
   if (!value || typeof value !== "object" || Array.isArray(value) ||
@@ -46,7 +50,7 @@ export function resolveAppearance(packs: readonly unknown[]): Appearance {
         case "board": {
           const b = { ...miniature.board, ...fields };
           if ((b.renderer !== "classic" && b.renderer !== "side") || !Number.isInteger(b.maxWidth) ||
-              (b.finish !== "engraved" && b.finish !== "airy") ||
+              !ENAMEL_FINISHES.includes(b.finish) || !FIELD_PALETTES.includes(b.fieldPalette) ||
               !range(b.maxWidth, 80, 200) || !range(b.gap, 2, 24) || !color(b.accent)) throw new Error("棋子参数无效");
           values.board = Object.freeze(b);
           break;

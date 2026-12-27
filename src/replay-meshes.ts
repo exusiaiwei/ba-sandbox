@@ -11,11 +11,13 @@ import { sampleUnitAt, trackUnitDef, type ParsedReplay, type ReplayFrame, type R
 import type { VisualFrame } from "./replay-impacts.ts";
 import { DUST_MS, FireLayer, FLARE_MS, gunForAmmo } from "./effects/fire.ts";
 import { ArtilleryLayer } from "./effects/artillery.ts";
+import { NuclearLayer, NUCLEAR_MS } from "./effects/nuclear.ts";
+import { nuclearTrack, type NuclearEvent } from "./replay-nuclear.ts";
 import { directTrack } from "./replay-direct.ts";
 import { artilleryTrack } from "./replay-artillery.ts";
 import { MotionLayer } from "./effects/motion.ts";
 import { MAX_SMOKES, SmokeLayer } from "./effects/smoke.ts";
-import { ammoVersion } from "./effects/ammo.ts";
+import { ammoVersion, nuclear } from "./effects/ammo.ts";
 import { EffectsLayer, MAX_DESTRUCTIONS, type Destruction } from "./effects/layer.ts";
 import { smokeRingTexture } from "./smoke-tex";
 import {
@@ -65,6 +67,8 @@ export class ReplayMeshes {
   private readonly supplyBeaconMesh: THREE.InstancedMesh;
   private fire?: FireLayer;
   private artillery?: ArtilleryLayer;
+  private nuclear?: NuclearLayer;
+  private blasts?: { replay: ParsedReplay; hf: HeightField; events: NuclearEvent[] };
   private rounds?: ReturnType<typeof artilleryTrack> & { direct: ReturnType<typeof directTrack> };
   private readonly effects = new EffectsLayer(this.group);
   private readonly events: Destruction[] = [];
@@ -145,6 +149,9 @@ export class ReplayMeshes {
     this.fire = undefined;
     this.artillery?.dispose();
     this.artillery = undefined;
+    this.nuclear?.dispose();
+    this.nuclear = undefined;
+    this.blasts = undefined;
     this.rounds = undefined;
     this.motion?.dispose();
     this.motion = undefined;
@@ -159,6 +166,26 @@ export class ReplayMeshes {
     this.drawSupplies(hf, frame, layers);
     this.drawUnitsAndTracers(hf, frame, replay, layers);
     this.drawEffects(hf, frame, layers);
+    this.drawNuclear(hf, frame.tMs, replay, layers);
+  }
+
+  private drawNuclear(hf: HeightField, now: number, replay: ParsedReplay, layers: ReplayLayers) {
+    this.nuclear?.begin();
+    if (layers.showTracers && layers.siteVersion === ammoVersion) {
+      if (this.blasts?.replay !== replay || this.blasts.hf !== hf) {
+        this.blasts = { replay, hf, events: nuclearTrack(replay, hf, layers.siteVersion) };
+      }
+      // 双方都能看到爆炸，不在命中前透露坐标、发射平台或隐藏弹道。
+      for (const event of this.blasts.events) {
+        if (now < event.atMs) break;
+        if (now - event.atMs >= NUCLEAR_MS ||
+            (layers.filterPlayerId !== null && event.clientId !== layers.filterPlayerId)) continue;
+        this.nuclear ??= new NuclearLayer(this.group);
+        const { x, z } = event;
+        this.nuclear.draw(x, hf.meshHeight(x, z) * this.view.exag, z, now - event.atMs, event.seed, this.view.mode);
+      }
+    }
+    this.nuclear?.end();
   }
 
   private drawSmokes(hf: HeightField, f: ReplayFrame, layers: ReplayLayers) {
@@ -353,6 +380,7 @@ export class ReplayMeshes {
     // 4. 火力弹道（按射手玩家色过渡到弹头亮黄）与导弹尾迹
     if (layers.showTracers) {
       for (const sh of f.shots) {
+        if (layers.siteVersion === ammoVersion && nuclear.has(sh.shot.weaponSlot)) continue;
         if (!hf.inside(sh.ax, sh.ay) || !hf.inside(sh.bx, sh.by)) continue;
         if (rounds?.shots.has(sh.shot) || rounds?.direct.shots.has(sh.shot)) continue;
         const shooter = visibleShooter(sh.shot.shooterNetId);

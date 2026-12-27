@@ -2,6 +2,7 @@
 import * as THREE from "three";
 import { DEFAULT_SMOKE_R, smokePuffs } from "./scene-inputs";
 export { DEFAULT_SMOKE_R, smokePuffs } from "./scene-inputs";
+import { MapInk, softenStroke, type ArrowHead, type StrokeKind } from "./board/strokes.ts";
 import { Line2 } from "three/examples/jsm/lines/Line2.js";
 import { LineGeometry } from "three/examples/jsm/lines/LineGeometry.js";
 import { LineMaterial } from "three/examples/jsm/lines/LineMaterial.js";
@@ -11,11 +12,15 @@ import type { BuildingHit } from "./scenery";
 import { coversMap, estimateRoute, routeTime } from "./route";
 import { COLORS } from "./mark-colors.ts";
 import type { Mark } from "./scene-contract.ts";
-import { observer, RING_COLORS, unitRings, type UnitCatalog, type UnitDef } from "./units";
+import { altitudeOf, observer, RING_COLORS, unitRings, type UnitCatalog, type UnitDef } from "./units";
 import { teamColor, type Team } from "./replay-colors";
+import { getFieldPalette } from "./appearance";
+import { objectiveRim } from "./board/field-palette";
+import type { EnamelFinish } from "./board/enamel";
 import { unitIcon } from "./icons";
 import type { PlanningObserver } from "./scene-contract";
 import { BoardLayer } from "./board/layer.ts";
+import { PieceMotion } from "./board/piece-motion.ts";
 import { createPiece, type Piece } from "./board/renderer.ts";
 import "./plate-hud.css";
 import { smokeRingTexture } from "./smoke-tex";
@@ -51,6 +56,11 @@ export const VIEWSHED_PRESETS: { id: ViewshedPreset; label: string; desc: string
   { id: "heli_high", label: "直升机 · 升高", desc: "升高直升机离地 40 m，仍使用低空视野。按 3 m 机身中心估算，视线越过树冠的部分不计林厚" },
 ];
 
+/** 仅对空或仅对地的单位临时回退到可观察的目标，保留玩家的目标偏好。 */
+export function sightPresets(u: UnitDef) {
+  return VIEWSHED_PRESETS.filter(p => u.vision[p.id === "heli" || p.id === "heli_high" ? 1 : 0] > 0);
+}
+
 export interface DemolishPreview {
   x: number;
   y: number;
@@ -77,14 +87,6 @@ interface Label {
   lift?: () => number;
   /** 规划单位标牌元信息（用于驻楼多队归组排版） */
   unit?: { mark: Mark; def?: UnitDef; piece: Piece; mount(): Piece };
-}
-
-interface ArrowHead {
-  geo: THREE.BufferGeometry;
-  tip: [number, number];
-  ux: number;
-  uy: number;
-  len: number;
 }
 
 /**
@@ -143,6 +145,7 @@ export class Overlay {
   private arrows: Record<keyof Overlay["groups"], ArrowHead[]> = {
     objectives: [], marks: [], draft: [], preview: [], measure: [], selection: [], remote: [],
   };
+  private ink = new MapInk();
   private lastArrowMpp = -1;
   private hasPreview = false;
   /** 本地草稿变化时回调（房间里用来广播"正在画的线"） */
@@ -150,10 +153,17 @@ export class Overlay {
   /** 选中的单位：显示射程圈、视野范围 */
   private selected: { ids: Set<string>; rings: boolean; viewshed: boolean; preset: ViewshedPreset; dragging?: boolean } | null = null;
   private materials = new Set<LineMaterial>();
+  private ringLines: Line2[] = [];
+  private selectionShape = "";
+  private sightSurface?: { rays: number; rings: number; mesh: THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial> };
   showObjectives = true;
   /** 兵模顶部高度（由 Minis 提供），单位名牌放在兵模上方 */
   unitTop: ((m: Mark) => number) | null = null;
   /** 规划视野只读取当前场景的观察点，回放观察点由录像时间轴提供。 */
+  manualPieces = false;
+  planFinish?: EnamelFinish;
+  manualFinish?: EnamelFinish;
+  get unitFinish() { return this.manualPieces ? this.manualFinish : this.planFinish; }
   planningObserver?: (id: string) => PlanningObserver;
   /** 驻楼所在建筑完整信息（用于传递精确足迹，彻底消除大型/高层建筑自身屋顶遮挡） */
   garrisonInfo: ((m: Mark) => BuildingHit | null) | null = null;
@@ -161,13 +171,19 @@ export class Overlay {
   private capOwners: (-1 | 0 | 1)[] | null = null;
   private capOwnerSig = "";
   readonly board: BoardLayer<string>;
+  readonly motion = new PieceMotion(() => this.view.requestRender());
 
   constructor(private view: View, private labelRoot: HTMLElement, private catalog?: UnitCatalog) {
     this.board = new BoardLayer(labelRoot, () => this.placeLabels());
+    view.onBeforeRender(() => {
+      if (this.motion.active) this.motion.advance(performance.now());
+    });
     for (const g of Object.values(this.groups)) view.overlay.add(g);
     view.onBeforeRender(() => this.syncArrows());
     view.onFrame(() => this.placeLabels());
+    this.ink.resize(view.viewportWidth, view.viewportHeight);
     view.onResize((w, h) => {
+      this.ink.resize(w, h);
       for (const m of this.materials) m.resolution.set(w, h);
     });
   }
@@ -199,15 +215,18 @@ export class Overlay {
     this.clearScene();
   }
 
-  setMap(hf: HeightField, info: MapInfo) {
+  setMap(hf: HeightField | null, info: MapInfo | null = hf?.data.info ?? null) {
     this.hf = hf;
     this.info = info;
     this.clearScene();
   }
 
   private clearScene() {
+    this.motion.clear();
+    this.dragMarks.clear();
     this.capOwners = null;
     this.capOwnerSig = "";
+    this.ink.dispose();
     this.lastArrowMpp = -1;
     this.rebuildObjectives();
     this.lastMarks = [];
@@ -275,24 +294,9 @@ export class Overlay {
     },
   ) {
     this.selected = null;
-    this.clear("selection");
-    const hf = this.hf;
-    if (!hf) return this.view.requestRender();
-    if (opts.viewshed) {
-      const vs = this.viewshedParams(u, opts.preset, inBuilding, opts.fast ?? false, opts.ignoreFootprints);
-      if (vs.optics > 0) this.viewshedMesh(pos, eye, vs.optics, vs.opts, colorHex);
-    }
-    if (opts.rings) {
-      const rings = unitRings(u);
-      rings.forEach((r, i) => {
-        const col = RING_COLORS[r.kind];
-        this.line("selection", circlePts(pos, r.r, 160), col, r.kind === "vision" ? 1.8 : 2.2, 0.95, r.kind === "vision" || r.kind === "air");
-        const a = RING_LABEL_ANGLES[i % RING_LABEL_ANGLES.length];
-        this.label("selection", pos[0] + Math.cos(a) * r.r, pos[1] + Math.sin(a) * r.r,
-          `${formatDist(r.r)}<small>${escapeHtml(r.label)}</small>`, "ringlbl", col);
-      });
-    }
-    this.view.requestRender();
+    if (!this.hf) return this.clearSelection();
+    this.drawSelection(u, pos, colorHex, opts.rings, opts.preset, opts.fast ?? false,
+      opts.viewshed ? { eye, inBuilding, footprints: opts.ignoreFootprints } : undefined);
   }
 
   clearSelection() {
@@ -309,12 +313,22 @@ export class Overlay {
   // ---------- 基础图元 ----------
 
   private clear(key: keyof Overlay["groups"]) {
+    if (key === "selection") {
+      this.ringLines.length = 0;
+      this.sightSurface = undefined;
+      this.selectionShape = "";
+    }
     const g = this.groups[key];
+    const released = new Set<THREE.BufferGeometry>();
     g.traverse((o) => {
       const m = o as THREE.Mesh;
-      if (m.geometry && !m.geometry.userData?.shared) m.geometry.dispose();
+      // 彩线与收边共用几何体。
+      if (m.geometry && !m.geometry.userData?.shared && !released.has(m.geometry)) {
+        m.geometry.dispose();
+        released.add(m.geometry);
+      }
       const mat = m.material as THREE.Material | undefined;
-      if (mat) {
+      if (mat && !this.ink.owns(mat)) {
         if (mat instanceof LineMaterial) this.materials.delete(mat);
         mat.dispose();
       }
@@ -360,12 +374,13 @@ export class Overlay {
       gapSize: this.view.metersPerPixel() * 7,
       depthTest: this.view.mode === "3d",
     });
-    mat.resolution.set(this.view.canvas.clientWidth, this.view.canvas.clientHeight);
+    mat.resolution.set(this.view.viewportWidth, this.view.viewportHeight);
     this.materials.add(mat);
     const l = new Line2(geo, mat);
     if (dashed) l.computeLineDistances();
     l.renderOrder = 10;
     this.groups[key].add(l);
+    return l;
   }
 
   /** 贴地圆盘填充 */
@@ -398,58 +413,24 @@ export class Overlay {
     this.groups[key].add(m);
   }
 
-  /** 箭头头部：贴地三角形。屏幕尺寸随缩放保持约 18 px（不随路径长度无限膨胀），并按上限封顶 */
-  private arrowHead(key: keyof Overlay["groups"], pts: [number, number][], color: string) {
-    const len = pathLength(pts);
-    if (len < 1e-3) return;
-    const tip = pts[pts.length - 1];
-    const lookback = Math.min(Math.max(len * 0.08, 12), 80, len * 0.5);
-    let back = pts[0], acc = 0;
-    for (let i = pts.length - 1; i > 0; i--) {
-      const d = Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
-      if (acc + d >= lookback && d > 0) {
-        const t = (lookback - acc) / d;
-        back = [pts[i][0] + (pts[i - 1][0] - pts[i][0]) * t, pts[i][1] + (pts[i - 1][1] - pts[i][1]) * t];
-        break;
-      }
-      acc += d;
-    }
-    const dx = tip[0] - back[0], dy = tip[1] - back[1], dl = Math.hypot(dx, dy) || 1;
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(9), 3));
-    const entry: ArrowHead = { geo, tip: [tip[0], tip[1]], ux: dx / dl, uy: dy / dl, len };
-    this.layoutArrow(entry, this.view.metersPerPixel());
-    this.arrows[key].push(entry);
-    const mat = new THREE.MeshBasicMaterial({ color, side: THREE.DoubleSide, depthTest: this.view.mode === "3d" });
-    const m = new THREE.Mesh(geo, mat);
-    m.frustumCulled = false;
-    m.renderOrder = 11;
-    this.groups[key].add(m);
+  private inkHeight = (x: number, y: number) => this.hf!.meshHeight(x, y) + LIFT;
+
+  private stroke(key: keyof Overlay["groups"], kind: StrokeKind,
+    pts: [number, number][], color: string) {
+    if (pts.length < 2) return;
+    const path = kind === "pen" || kind === "arrow" ? softenStroke(pts) : pts;
+    const head = this.ink.draw(this.groups[key], kind, this.drape(path), color,
+      key === "preview", this.view.metersPerPixel(), this.inkHeight);
+    if (head) this.arrows[key].push(head);
   }
 
-  private layoutArrow(a: ArrowHead, mpp: number) {
-    const hf = this.hf!;
-    const head = Math.min(Math.max(18 * mpp, 6), a.len * 0.45, 220);
-    const w = head * 0.48;
-    const [tx, ty] = a.tip;
-    const bx = tx - a.ux * head, by = ty - a.uy * head;
-    const p1x = bx - a.uy * w, p1y = by + a.ux * w;
-    const p2x = bx + a.uy * w, p2y = by - a.ux * w;
-    const pos = a.geo.getAttribute("position") as THREE.BufferAttribute;
-    pos.setXYZ(0, tx, hf.meshHeight(tx, ty) + LIFT * 1.2, ty);
-    pos.setXYZ(1, p1x, hf.meshHeight(p1x, p1y) + LIFT * 1.2, p1y);
-    pos.setXYZ(2, p2x, hf.meshHeight(p2x, p2y) + LIFT * 1.2, p2y);
-    pos.needsUpdate = true;
-    a.geo.computeBoundingSphere();
-  }
-
-  /** 缩放变化时同步更新箭头头部尺寸，保持和 4 px 箭身视觉比例一致 */
   private syncArrows() {
     if (!this.hf) return;
     const mpp = this.view.metersPerPixel();
     if (this.lastArrowMpp > 0 && Math.abs(mpp - this.lastArrowMpp) / this.lastArrowMpp < 0.01) return;
     this.lastArrowMpp = mpp;
-    for (const list of Object.values(this.arrows)) for (const a of list) this.layoutArrow(a, mpp);
+    this.ink.zoom(mpp);
+    for (const list of Object.values(this.arrows)) for (const a of list) a.layout(mpp, this.inkHeight);
   }
 
   private label(key: keyof Overlay["groups"], x: number, y: number, html: string, cls: string, color?: string) {
@@ -474,12 +455,13 @@ export class Overlay {
   }
 
   private placeLabels() {
-    const w = this.view.canvas.clientWidth, h = this.view.canvas.clientHeight;
+    const w = this.view.viewportWidth, h = this.view.viewportHeight;
     this.board.beginFrame();
     const roofBuckets = new Map<string, { b: BuildingHit; items: Label[] }>();
     const roofLabels = new Map<Label, "solo" | "group">();
     const counts = new Map<number, number>();
     for (const l of this.labels.marks) {
+      if (l.unit) l.unit.piece.update({ lift: this.motion.lift(l.unit.mark.id) });
       if (l.unit?.def?.type !== "Infantry" || l.unit.mark.garrison === false) continue;
       const m = this.dragMark(l.unit.mark.id) ?? l.unit.mark;
       const b = this.garrisonInfo?.(m);
@@ -591,17 +573,20 @@ export class Overlay {
   private rebuildObjectives() {
     this.clear("objectives");
     if (!this.info || !this.hf || !this.showObjectives) return this.view.requestRender();
+    const field = getFieldPalette();
+    const side = (team: number) => teamColor(team, this.ownTeam, field.labels);
     this.info.caps.forEach((c, idx) => {
       const owner = this.capOwners?.[idx] ?? -1;
-      const col = owner === -1 ? "#ffe08a" : teamColor(owner, this.ownTeam);
+      const col = owner === -1 ? field.brass : side(owner);
       const cls = owner === 0 ? "cap c0" : owner === 1 ? "cap c1" : "cap";
-      if (owner !== -1) this.polyFill("objectives", c.poly, c.c, col, 0.24);
-      const ring = [...c.poly, c.poly[0]];
-      this.line("objectives", ring, col, owner === -1 ? 2 : 3, 0.96);
-      this.label("objectives", c.c[0], c.c[1], c.label[0], cls);
+      const poly = field.classic ? c.poly : objectiveRim(c.poly);
+      if (owner !== -1) this.polyFill("objectives", poly, c.c, col, field.fill);
+      const width = field.classic ? (owner === -1 ? 2 : 3) : 2.45;
+      this.line("objectives", [...poly, poly[0]], col, width, field.classic ? .96 : 1);
+      this.label("objectives", c.c[0], c.c[1], c.label[0], field.classic ? cls : cls + " medallion", col);
     });
     for (const s of this.info.spawns)
-      this.label("objectives", s.p[0], s.p[1], UNIT_GLYPH[s.unit] ?? "?", "spawn", teamColor(s.team, this.ownTeam));
+      this.label("objectives", s.p[0], s.p[1], UNIT_GLYPH[s.unit] ?? "?", field.classic ? "spawn" : "spawn enamel", side(s.team));
     this.view.requestRender();
   }
 
@@ -688,11 +673,10 @@ export class Overlay {
     const p0 = m.pts[0];
     switch (m.type) {
       case "pen":
-        this.line(key, m.pts, col, 3);
+        this.stroke(key, "pen", m.pts, col);
         break;
       case "arrow":
-        this.line(key, m.pts, col, m.route ? 3 : 4, key === "preview" ? 0.65 : 1, key === "preview");
-        if (m.pts.length >= 2) this.arrowHead(key, m.pts, col);
+        this.stroke(key, m.route ? "route" : "arrow", m.pts, col);
         if (m.route) {
           const plan = m.route;
           const result = estimateRoute(m.pts, plan);
@@ -715,14 +699,14 @@ export class Overlay {
         break;
       case "area":
         if (m.r) {
-          this.disc(key, p0, m.r, col, 0.18);
-          this.line(key, circlePts(p0, m.r), col, 2.5);
+          this.disc(key, p0, m.r, col, 0.125);
+          this.stroke(key, "area", circlePts(p0, m.r, 128), col);
         }
         break;
       case "ring":
         if (m.r && Number.isFinite(m.r) && m.r > 0) {
           const full = coversMap(p0, m.r, this.hf!.W, this.hf!.H);
-          if (!full) this.line(key, circlePts(p0, m.r, 192), col, 2, key === "preview" ? 0.55 : 0.9, true);
+          if (!full) this.stroke(key, "ring", circlePts(p0, m.r, 192), col);
           const range = (m.r * UI_SCALE) % 10 === 0 ? formatDist(m.r) : (m.r * UI_SCALE) + " m";
           this.label(key, ...p0, "", "ringCenter", col);
           this.label(key, p0[0], p0[1] - (p0[1] >= m.r ? m.r : 0), range + (full ? " · 覆盖全图" : ""), "ring", col);
@@ -764,7 +748,7 @@ export class Overlay {
         const u = this.resolveMark(m);
         const preview = key === "preview";
         const name = u?.name ?? "未知单位";
-        const el = this.label(key, p0[0], p0[1], "", "unit", col);
+        const el = this.label(key, p0[0], p0[1], "", this.manualPieces ? "unit manual" : "unit", col);
         const inBld = u?.type === "Infantry" && m.garrison !== false && this.garrisonInfo?.(m)?.canEnterNow;
         const inForest = !preview && (u?.type === "Vehicle" || u?.type === "Infantry")
           && !inBld && this.hf?.cover(p0[0], p0[1]) === FOREST;
@@ -777,7 +761,8 @@ export class Overlay {
         }
         const mount = () => {
           const piece = createPiece(el, {
-            mode: "plan", icon: u ? unitIcon(u, m.color) : "?", name, enterBuilding: preview && (m.roof ?? 0) > 2,
+            mode: this.manualPieces ? "replay" : "plan",
+            icon: u ? unitIcon(u, m.color, this.manualPieces ? 18 : 22, undefined, this.unitFinish) : "?", name, enterBuilding: preview && (m.roof ?? 0) > 2,
           });
           if (preview) piece.update({ preview: true });
           if (this.selected?.ids.has(m.id)) piece.update({ selected: true });
@@ -797,6 +782,7 @@ export class Overlay {
   }
 
   setMarks(marks: readonly Mark[]) {
+    this.motion.retain(marks);
     this.lastMarks = marks;
     this.clear("marks");
     if (this.hf) for (const m of marks) this.drawMark("marks", m);
@@ -812,40 +798,92 @@ export class Overlay {
 
   // ---------- 选中单位：射程圈与真实视野 ----------
 
+  // 拖动预览和复盘批注都从当前场景读地形，不访问冻结的规划文档。
+  sceneObserver(m: Mark, u: UnitDef): PlanningObserver {
+    const hf = this.hf!, c = m.pts[0];
+    const stationed = u.type === "Infantry" && m.garrison !== false;
+    const b = stationed ? this.garrisonInfo?.(m) : null;
+    const altitude = u.type === "Helicopter" || u.type === "Plane" ? altitudeOf(u, m, hf) : undefined;
+    const { eye, inBuilding } = observer(u, hf, c, stationed, altitude, b?.eye);
+    return { eye, inBuilding, footprints: b?.canEnterNow ? b.footprints : undefined };
+  }
+
+  refreshManualSight() {
+    if (this.manualPieces && this.selectedId && this.selected?.viewshed) this.rebuildSelection();
+  }
+
   private rebuildSelection() {
-    this.clear("selection");
-    const sel = this.selected, hf = this.hf;
-    const id = this.selectedId;
+    const sel = this.selected, id = this.selectedId;
     const preview = id && this.dragMark(id);
-    const m = preview || (id && this.lastMarks.find((x) => x.id === id));
+    const m = preview || (id && this.lastMarks.find(x => x.id === id));
     const u = m && this.resolveMark(m);
-    if (!sel || !m || !u || !hf) return this.view.requestRender();
-    const c = m.pts[0];
-    if (sel.viewshed) {
-      let obs: PlanningObserver | undefined;
-      if (preview && u.type !== "Plane") {
-        const stationed = u.type === "Infantry" && m.garrison !== false;
-        const b = stationed ? this.garrisonInfo?.(m) : null;
-        const altitude = u.type === "Helicopter" ? hf.helicopterAltitude(...c, m.alt ?? "low") : undefined;
-        const { eye, inBuilding } = observer(u, hf, c, stationed, altitude, b?.eye)!;
-        obs = { eye, inBuilding, footprints: b?.canEnterNow ? b.footprints : undefined };
-      } else if (u.type !== "Plane") obs = this.planningObserver?.(m.id);
-      const vs = this.viewshedParams(u, sel.preset, obs?.inBuilding ?? false, sel.dragging ?? false, obs?.footprints);
-      if (obs && vs.optics > 0) {
-        this.viewshedMesh(c, obs.eye, vs.optics, vs.opts, COLORS[m.color]?.hex ?? "#fff");
-      }
+    if (!sel || !m || !u || !this.hf) {
+      this.clear("selection");
+      return this.view.requestRender();
     }
-    if (sel.rings) {
-      const rings = unitRings(u);
-      rings.forEach((r, i) => {
+    const obs = !sel.viewshed ? undefined : preview || this.manualPieces
+      ? this.sceneObserver(m, u) : this.planningObserver?.(m.id);
+    this.drawSelection(u, m.pts[0], COLORS[m.color]?.hex ?? "#fff", sel.rings, sel.preset, sel.dragging ?? false, obs);
+  }
+
+  // 拖动与回放共用。位置、眼高和遮挡每次重算，同一组圈保留 GPU 资源和标签。
+  private drawSelection(u: UnitDef, c: [number, number], color: string, showRings: boolean,
+    preset: ViewshedPreset, fast: boolean, obs?: PlanningObserver) {
+    const vs = obs && this.viewshedParams(u, preset, obs.inBuilding, fast, obs.footprints);
+    const rings = showRings ? unitRings(u) : [];
+    const shape = JSON.stringify([this.view.mode, rings, !!vs && vs.optics > 0]);
+    if (this.selectionShape !== shape) {
+      this.clear("selection");
+      this.selectionShape = shape;
+    }
+    if (obs && vs && vs.optics > 0) this.viewshedMesh(c, obs.eye, vs.optics, vs.opts, color);
+    rings.forEach((r, i) => {
+      const pts = circlePts(c, r.r, 160);
+      const a = RING_LABEL_ANGLES[i % RING_LABEL_ANGLES.length];
+      const x = c[0] + Math.cos(a) * r.r, y = c[1] + Math.sin(a) * r.r;
+      const line = this.ringLines[i];
+      if (line) {
+        this.labels.selection[i].x = x;
+        this.labels.selection[i].y = y;
+        this.updateRing(line, this.drape(pts));
+      } else {
         const col = RING_COLORS[r.kind];
-        this.line("selection", circlePts(c, r.r, 160), col, r.kind === "vision" ? 1.8 : 2.2, 0.95, r.kind === "vision" || r.kind === "air");
-        const a = RING_LABEL_ANGLES[i % RING_LABEL_ANGLES.length];
-        this.label("selection", c[0] + Math.cos(a) * r.r, c[1] + Math.sin(a) * r.r,
-          `${formatDist(r.r)}<small>${escapeHtml(r.label)}</small>`, "ringlbl", col);
-      });
-    }
+        this.ringLines.push(this.line("selection", pts, col, r.kind === "vision" ? 1.8 : 2.2, 0.95,
+          r.kind === "vision" || r.kind === "air")!);
+        this.label("selection", x, y, formatDist(r.r) + "<small>" + escapeHtml(r.label) + "</small>", "ringlbl", col);
+      }
+    });
     this.view.requestRender();
+  }
+
+  // Line2 的端点与虚线里程是成对的实例属性。更新贴地高度后同步里程和裁剪范围。
+  private updateRing(line: Line2, pts: number[]) {
+    const geo = line.geometry;
+    const { instanceStart: start, instanceEnd: end, instanceDistanceStart: d0, instanceDistanceEnd: d1 } = geo.attributes;
+    if (start.count !== pts.length / 3 - 1) {
+      geo.dispose();
+      line.geometry = new LineGeometry().setPositions(pts);
+      if (line.material.dashed) line.computeLineDistances();
+    } else {
+      let distance = 0;
+      for (let i = 0, j = 0; i < start.count; i++, j += 3) {
+        start.setXYZ(i, pts[j], pts[j+1], pts[j+2]);
+        end.setXYZ(i, pts[j+3], pts[j+4], pts[j+5]);
+        if (d0) {
+          d0.setX(i, distance);
+          distance = Math.fround(distance + Math.hypot(end.getX(i) - start.getX(i),
+            end.getY(i) - start.getY(i), end.getZ(i) - start.getZ(i)));
+          d1.setX(i, distance);
+        }
+      }
+      start.needsUpdate = end.needsUpdate = true;
+      if (d0) d0.needsUpdate = d1.needsUpdate = true;
+      geo.computeBoundingBox();
+      geo.computeBoundingSphere();
+    }
+    const mpp = this.view.metersPerPixel();
+    line.material.dashSize = mpp * 10;
+    line.material.gapSize = mpp * 7;
   }
 
   private viewshedParams(
@@ -859,6 +897,8 @@ export class Overlay {
     const base: ViewshedOptions = ignoreFootprints?.length
       ? { rays, inBuilding, ignoreFootprints }
       : { rays, inBuilding };
+    const available = sightPresets(u);
+    if (!available.some(p => p.id === preset)) preset = available[0]?.id ?? preset;
     switch (preset) {
       case "dual":
         return { optics: u.vision[0], opts: { ...base, targetH: 2, outerMul: 1, innerMul: 3 } };
@@ -884,7 +924,8 @@ export class Overlay {
     const rays = opts.rays ?? 360;
     const { rings, ringStep, vis } = hf.viewshed(c, eye, optics, opts);
     const dual = (opts.innerMul ?? 0) > 0;
-    const pos = new Float32Array(rays * (rings + 1) * 3), col = new Float32Array(rays * (rings + 1) * 4);
+    const geo = this.sightGeometry(rays, rings);
+    const pos = geo.attributes.position.array, col = geo.attributes.color.array;
     const cOuter = new THREE.Color(color);
     const cInner = cOuter.clone().lerp(new THREE.Color("#4ade80"), 0.5);
     for (let i = 0; i < rays; i++) {
@@ -903,7 +944,16 @@ export class Overlay {
         }
       }
     }
-    const Index = rays * (rings + 1) >= 65535 ? Uint32Array : Uint16Array;
+    geo.attributes.position.needsUpdate = true;
+    geo.attributes.color.needsUpdate = true;
+    geo.boundingSphere = null;
+  }
+
+  private sightGeometry(rays: number, rings: number) {
+    const prior = this.sightSurface;
+    if (prior && prior.rays === rays && prior.rings === rings) return prior.mesh.geometry;
+    const count = rays * (rings + 1);
+    const Index = count >= 65535 ? Uint32Array : Uint16Array;
     const idx = new Index(rays * rings * 6);
     let offset = 0;
     for (let i = 0; i < rays; i++) {
@@ -915,15 +965,23 @@ export class Overlay {
       }
     }
     const geo = new THREE.BufferGeometry();
-    geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
-    geo.setAttribute("color", new THREE.BufferAttribute(col, 4));
+    geo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(count * 3), 3).setUsage(THREE.DynamicDrawUsage));
+    geo.setAttribute("color", new THREE.BufferAttribute(new Float32Array(count * 4), 4).setUsage(THREE.DynamicDrawUsage));
     geo.setIndex(new THREE.BufferAttribute(idx, 1));
-    const mat = new THREE.MeshBasicMaterial({
-      vertexColors: true, transparent: true, depthWrite: false, side: THREE.DoubleSide, depthTest: this.view.mode === "3d",
-    });
-    const mesh = new THREE.Mesh(geo, mat);
-    mesh.renderOrder = 4;
-    this.groups.selection.add(mesh);
+    if (prior) {
+      prior.mesh.geometry.dispose();
+      prior.mesh.geometry = geo;
+      this.sightSurface = { rays, rings, mesh: prior.mesh };
+    } else {
+      const mat = new THREE.MeshBasicMaterial({
+        vertexColors: true, transparent: true, depthWrite: false, side: THREE.DoubleSide, depthTest: this.view.mode === "3d",
+      });
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.renderOrder = 4;
+      this.groups.selection.add(mesh);
+      this.sightSurface = { rays, rings, mesh };
+    }
+    return geo;
   }
 
   /** 队友的光标（带名字）和正在画的线 */

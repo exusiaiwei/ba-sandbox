@@ -56,6 +56,7 @@ function fixture() {
     ...record(1170, [0xd1, 0, 10, 0, 1, 22, 1, 10, 5, 8, 22, 18, 1, 2]),
     ...record(1200, [0, 0x51, 0, 0, ...zone]),
     ...record(1250, [0, 0x54, 0, 0, 8, 99, 24, 11]),
+    ...record(1300, [0xd4, 0, 0, 0, 8, 13, ...field(2, [...f32(201), ...f32(101), ...f32(301), ...Array(25).fill(0)]), 24, 1]),
     ...record(7200, [0xd6, 0, 0, 1, 1, 1, 42, 4, ...f32(350)]),
     ...record(35000, [0xd4, 0, 0, 0, 8, 21, 24, 2]), // 清理时刻比阵亡晚 30 秒
   ]);
@@ -125,6 +126,7 @@ test("Node 直接解码一次，换地图、目录和改装后，投影、坠机
   assert.deepEqual([a.capEvents[0].capIdx, b.capEvents.length], [0, 0]); // 空中单位不参与映射
   for (const [r, h] of [[a, 1000], [b, 2000]]) {
     const frame = sampleReplayFrame(r, 1200);
+    assert.deepEqual(r.missiles[0].terminal, { x: 201, y: h - 301, elev: 101, reason: 1 });
     assert.deepEqual([frame.units[0].y, frame.supplies[0].supply.y, frame.missiles[0].y], [h - 200, h - 210, h - 220]);
     assert.deepEqual([frame.shots[0].shot.pitchDeg, frame.shots[0].shot.yawDeg], [358.75, 47.5]);
     assert.deepEqual([frame.shots[0].shot.gy, frame.shots[0].by, frame.shots[1].by], [0, h - 300, h - 420]);

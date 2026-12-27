@@ -1,8 +1,8 @@
 import { assetUrl } from "../assets.ts";
-import { AIRY, ENGRAVED, normalizeHex, renderEnamelMaster } from "./enamel.ts";
+import { normalizeHex, renderEnamelMaster, type EnamelFinish } from "./enamel.ts";
 
 export type IconPalette = "tabletop" | "original";
-export type EnamelFinish = "engraved" | "airy";
+export type { EnamelFinish } from "./enamel.ts";
 
 export async function readEnamelIndex() {
   try {
@@ -43,7 +43,8 @@ function surface() {
   const canvas = document.createElement("canvas");
   canvas.width = 208;
   canvas.height = 108;
-  const ctx = canvas.getContext("2d");
+  // 两条路径都会立刻读回像素。大批量切换时逐张从 GPU 读回会阻塞回放。
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
   if (!ctx) throw new Error("无法加载珐琅剪影");
   return ctx;
 }
@@ -52,7 +53,10 @@ function surface() {
 export class EnamelIcons {
   private masters = new Map<string, Promise<ImageData>>();
   private paints = new Map<string, Promise<string>>();
-  private entries = new Map<string, () => Promise<string>>();
+  private entries = new Map<string, {
+    load: () => Promise<string>;
+    variant: (finish: EnamelFinish) => string;
+  }>();
   private observer: IntersectionObserver;
   private active = true;
   readonly keys: Set<string>;
@@ -73,11 +77,21 @@ export class EnamelIcons {
   }
 
   private paint(el: HTMLElement) {
-    const load = this.entries.get(el.dataset.paint!);
-    if (!load) return;
-    void load().then(url => {
-      if (this.active) el.style.backgroundImage = 'url("' + url + '")';
+    const id = el.dataset.paint!;
+    const entry = this.entries.get(id);
+    if (!entry) return;
+    void entry.load().then(url => {
+      // 快速切换时，先发起的解码可能最后才完成。
+      if (this.active && el.dataset.paint === id) el.style.backgroundImage = 'url("' + url + '")';
     });
+  }
+
+  refinish(el: HTMLElement, finish: EnamelFinish) {
+    const id = this.entries.get(el.dataset.paint!)?.variant(finish);
+    if (!id || id === el.dataset.paint) return;
+    el.dataset.paint = id;
+    // 等新图就绪再换，隐藏的标牌仍在进入视口时着色。
+    this.watch(el);
   }
 
   watch(el: HTMLElement) {
@@ -96,28 +110,38 @@ export class EnamelIcons {
     if (live === this) live = undefined;
   }
 
-  icon(key: string, color: string, width: number, height: number, palette: IconPalette, finish: EnamelFinish,
-    fallback: () => string) {
-    const hex = normalizeHex(color);
+  private entry(key: string, hex: string, palette: IconPalette, finish: EnamelFinish, fallback: () => string): string {
     const id = [this.revision, key, hex, palette, finish].join(":");
     if (!this.entries.has(id)) {
       const url = assetUrl("game/enamel/" + this.revision + "/" + encodeURIComponent(key) + ".png");
-      this.entries.set(id, () => cached(this.paints, id, 384, async () => {
-        const image = await cached(this.masters, key, 64, () => decode(url));
-        const cfg = finish === "airy" ? AIRY : ENGRAVED;
-        const pixels = renderEnamelMaster(image.data, image.width, image.height, hex, cfg, palette === "tabletop");
+      const load = () => cached(this.paints, id, 384, async () => {
+        // 十人同屏会超过 64 种剪影。128 份 208×108 的像素缓存上限约 11 MiB。
+        const image = await cached(this.masters, key, 128, () => decode(url));
+        const pixels = renderEnamelMaster(image.data, image.width, image.height, hex, finish, palette === "tabletop");
         const ctx = surface();
         const dst = ctx.createImageData(image.width, image.height);
         dst.data.set(pixels);
         ctx.putImageData(dst, 0, 0);
         return ctx.canvas.toDataURL();
-      }).catch(() => "data:image/svg+xml," + encodeURIComponent(fallback())));
+      }).catch(() => "data:image/svg+xml," + encodeURIComponent(fallback()));
+      this.entries.set(id, { load, variant: f => this.entry(key, hex, palette, f, fallback) });
     }
+    return id;
+  }
+
+  icon(key: string, color: string, width: number, height: number, palette: IconPalette, finish: EnamelFinish,
+    fallback: () => string) {
+    const id = this.entry(key, normalizeHex(color), palette, finish, fallback);
     return `<ba-enamel class="gl enamel" data-paint="${id}" style="width:${width}px;height:${height}px"></ba-enamel>`;
   }
 }
 
 let live: EnamelIcons | undefined;
+
+export function refinishEnamel(root: Element, finish: EnamelFinish) {
+  for (const el of root.querySelectorAll<HTMLElement>("ba-enamel")) live?.refinish(el, finish);
+}
+
 function register() {
   if (customElements.get("ba-enamel")) return;
   customElements.define("ba-enamel", class extends HTMLElement {
