@@ -84,15 +84,29 @@ try {
   assert.deepEqual(await counts(), start);
   assert.deepEqual(await page.evaluate(() => [sb.replay.playing, sb.replay.tMs]), [false, 150240]);
   const skull = page.locator("#replayLabels .kill-skull:visible");
+  const tint = () => skull.evaluate(el => ({
+    player: getComputedStyle(el).color,
+    head: getComputedStyle(el.querySelector("path[stroke-linejoin]")).fill,
+    halo: getComputedStyle(el).filter,
+  }));
   await page.evaluate(() => {
     sb.view.flyTo({ mode: "3d", t: [4600, 3010], o: [0, 124, 177] }, true);
     document.querySelector('#rpPovBar [data-pov="0"]').click();
   });
   await skull.waitFor();
   assert.deepEqual(await counts(), [0, 0, 0]); // 视野外只有公开的击毁标记
+  const enemy = await tint();
+  assert.equal(enemy.player, "rgb(229, 44, 35)");
+  // 切换迷雾视角不改玩家配色，切换「我方」才重染同一枚标记。
   await page.evaluate(() => document.querySelector('#rpPovBar [data-pov="1"]').click());
   assert.deepEqual(await counts(), start);
   assert.equal(await skull.count(), 1);
+  assert.deepEqual(await tint(), enemy);
+  await page.evaluate(() => document.querySelector('#rpColors [data-own="1"]').click());
+  const own = await tint();
+  assert.equal(own.player, "rgb(0, 35, 218)");
+  assert.notEqual(own.head, enemy.head);
+  assert.notEqual(own.halo, enemy.halo);
   await page.evaluate(() => sb.replay.seek(153000, true));
   await skull.waitFor({ state: "hidden" });
   await page.evaluate(() => sb.replay.seek(149000, true));
@@ -100,6 +114,7 @@ try {
   await page.evaluate(() => sb.replay.seek(150240, true));
   assert.deepEqual(await counts(), start);
   await skull.waitFor();
+  assert.deepEqual(await tint(), own);
   await page.evaluate(() => sb.replay.exit());
   assert.equal(await page.locator(".kill-skull").count(), 0);
   await page.waitForFunction(() => !document.querySelector("[data-fx-play]").disabled);
