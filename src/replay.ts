@@ -35,7 +35,14 @@ export interface ReplayPlayer extends Omit<RawPlayer, "specIds"> {
 
 const boundDefinitions = Symbol("replayUnitDefinitions");
 
+type Radar = readonly [low: number, high: number, warmupMs: number];
+interface ReplaySensors {
+  missileBand(ammoId: number): "low" | "high" | undefined;
+  radars: ReadonlyMap<number, Radar>;
+}
+
 export interface ReplayUnitTrack extends ReplayUnitData {
+  radar?: Radar;
   /** 缺失单位也记录已绑定，禁止在另一版本的默认目录里重新查找。 */
   readonly [boundDefinitions]?: { base?: UnitDef; resolved?: UnitDef };
   /** 已映射成沙盘 units.json 的改装覆盖表（modId -> optionId），供 resolveUnit 还原真实改型名/武器/观瞄/装甲 */
@@ -48,6 +55,8 @@ export interface ReplayUnitTrack extends ReplayUnitData {
 }
 
 export interface ReplayMissileTrack extends Omit<RawMissile, "z"> {
+  /** 只有可作为独立视野目标的弹体才有高度档。 */
+  band?: "low" | "high";
   y: Float32Array;
 }
 
@@ -91,6 +100,8 @@ export interface ReplayKill {
   killerTeam: 0 | 1 | null;
   victimTeam: 0 | 1;
   victimCost: number;
+  /** 空中击毁可能早于坠地。战报保留落点，事件按击毁位置显示。 */
+  airborneLoss?: { x: number; y: number; elev: number };
   x: number;
   y: number;
 }
@@ -328,7 +339,8 @@ export function checkReplayProfile(header: ReplayHeader) {
 }
 
 /** 用所选目录和地图绑定同一份解码数据。只共享只读关键帧，投影、玩家统计和单位查询各自独立。 */
-export function bindReplay(raw: RawReplay, catalog: ReplayCatalog, mapH: number, caps: readonly Cap[] = []): ParsedReplay {
+export function bindReplay(raw: RawReplay, catalog: ReplayCatalog, mapH: number,
+  caps: readonly Cap[] = [], sensors?: ReplaySensors): ParsedReplay {
   checkReplayProfile(raw.header);
   const { matchStartSec, records, transformFrames, caps: rawCaps, buildingDestroys: rawBldDestroys } = raw;
   const finalDuration = raw.header.durationMs;
@@ -387,6 +399,7 @@ export function bindReplay(raw: RawReplay, catalog: ReplayCatalog, mapH: number,
     const track: ReplayUnitTrack = {
       ...u,
       ...definitions,
+      radar: sensors?.radars.get(u.unitId),
       mods,
       cost: u.cost || def?.cost || 0,
       maxHp: u.maxHp || def?.arm?.[0] || u.hpV?.[0] || 0,
@@ -403,6 +416,7 @@ export function bindReplay(raw: RawReplay, catalog: ReplayCatalog, mapH: number,
   }
 
   for (const pk of pendingKills) {
+    const down = pk.track.despawnMs > pk.killMs ? sampleUnitAt(pk.track, pk.killMs) : null;
     const posAt = sampleUnitAt(pk.track, pk.track.despawnMs) ?? {
       x: pk.track.x[pk.track.x.length - 1] ?? 0,
       y: pk.track.y[pk.track.y.length - 1] ?? 0,
@@ -420,6 +434,7 @@ export function bindReplay(raw: RawReplay, catalog: ReplayCatalog, mapH: number,
       killerTeam,
       victimTeam: pk.track.team,
       victimCost,
+      airborneLoss: down ? { x: down.x, y: down.y, elev: down.elev } : undefined,
       x: posAt.x,
       y: posAt.y,
     });
@@ -488,7 +503,9 @@ export function bindReplay(raw: RawReplay, catalog: ReplayCatalog, mapH: number,
     capEvents.sort((a, b) => a.t - b.t);
   }
 
-  const missiles = raw.missiles.map(({ z, ...m }) => ({ ...m, y: projectY(z, mapH) }));
+  const missiles = raw.missiles.map(({ z, ...m }) => ({
+    ...m, y: projectY(z, mapH), band: m.ammoId ? sensors?.missileBand(m.ammoId) : undefined,
+  }));
   const supplies = raw.supplies.map(({ z, ...s }) => ({ ...s, y: mapH - z }));
   const { shots, smokes, artySmokes } = bindShots(raw, catalog, mapH, unitByNetId);
 
@@ -996,18 +1013,42 @@ export interface ReplayGarrisons {
   } | null;
 }
 
+function activeRadar(track: ReplayUnitTrack, tMs: number) {
+  const { radar, radarOrders } = track;
+  if (!radar || !radarOrders) return;
+  for (let i = radarOrders.length - 1; i >= 0; i--) {
+    const order = radarOrders[i];
+    if (order.t <= tMs) return order.on && tMs - order.t >= radar[2] ? radar : undefined;
+  }
+}
+
+// 从弹头向上一帧沿线段回溯，只保留当前观测球内连续可见的一段。
+function visibleTail(m: SampledMissile, x: number, y: number, z: number, radius: number) {
+  const dx = m.x - x, dy = m.y - y, dz = m.elev - z;
+  const margin = radius * radius - dx * dx - dy * dy - dz * dz;
+  if (margin < 0) return 0;
+  const vx = m.px - m.x, vy = m.py - m.y, vz = m.pe - m.elev;
+  const a = vx * vx + vy * vy + vz * vz;
+  const b = dx * vx + dy * vy + dz * vz;
+  if (a + 2 * b <= margin) return 1;
+  return (Math.sqrt(b * b + a * margin) - b) / a;
+}
+
 export interface TeamSpottingResult {
+  /** 敌方弹体 netId → 可绘制的尾迹比例，不能由此点亮射手。 */
+  spottedMissiles: Map<number, number>;
   spottedUnits: Set<number>;
   spottedSupplies: Set<number>;
 }
 
-/** 计算 team（0=Alpha / 1=Bravo）在当前帧基于真实 3D 地形/建筑/林地/烟幕与改装观瞄发现的敌方单位与补给堆 */
+/** 计算 team（0=Alpha / 1=Bravo）在当前帧基于真实 3D 地形/建筑/林地/烟幕与改装观瞄发现的敌方单位、弹体与补给堆 */
 export function computeTeamSpotted(
   frame: ReplayFrame,
   team: 0 | 1,
   hf: HeightField,
   scenery: ReplayGarrisons,
 ): TeamSpottingResult {
+  const spottedMissiles = new Map<number, number>();
   const spottedUnits = new Set<number>();
   const spottedSupplies = new Set<number>();
 
@@ -1015,6 +1056,7 @@ export function computeTeamSpotted(
     x: number;
     y: number;
     eye: number;
+    eyeElevation: number;
     inBuilding: boolean;
     footprints?: readonly RubbleFootprint[];
     vGround: number;
@@ -1033,7 +1075,8 @@ export function computeTeamSpotted(
     if (vg <= 0 && vl <= 0 && vh <= 0) continue;
     let eye = Math.max(1.8, def.h || 2);
     let footprints: readonly RubbleFootprint[] | undefined;
-    const alt = Math.max(0, u.elev - hf.ground(u.x, u.y));
+    const ground = hf.ground(u.x, u.y);
+    const alt = Math.max(0, u.elev - ground);
     if (def.type === "Helicopter") {
       eye = helicopterEye(alt, def.h);
     } else if (def.type === "Plane") {
@@ -1047,9 +1090,24 @@ export function computeTeamSpotted(
         eye = Math.max(eye, alt);
       }
     }
-    observers.push({ x: u.x, y: u.y, eye, inBuilding: u.inBuilding, footprints, vGround: vg, vLow: vl, vHigh: vh });
+    const radar = activeRadar(u.track, frame.tMs);
+    observers.push({ x: u.x, y: u.y, eye, eyeElevation: ground + eye, inBuilding: u.inBuilding, footprints, vGround: vg,
+      vLow: vl * (radar?.[0] ?? 1), vHigh: vh * (radar?.[1] ?? 1) });
   }
-  if (observers.length === 0) return { spottedUnits, spottedSupplies };
+  if (observers.length === 0) return { spottedUnits, spottedSupplies, spottedMissiles };
+
+  // 弹体使用固定高/低空档与 1 倍可见系数，忽略地表、林地和烟幕成本。
+  for (const m of frame.missiles ?? []) {
+    if (m.track.team === team || !m.track.band || !hf.inside(m.x, m.y)) continue;
+    let tail = 0;
+    for (const f of observers) {
+      const optics = m.track.band === "high" ? f.vHigh : f.vLow;
+      if (optics <= 0) continue;
+      tail = Math.max(tail, visibleTail(m, f.x, f.y, f.eyeElevation, optics));
+      if (tail === 1) break;
+    }
+    if (tail > 0) spottedMissiles.set(m.track.netId, tail);
+  }
 
   for (const e of frame.units) {
     if (e.track.team === team || e.inTransport) continue;
@@ -1111,5 +1169,5 @@ export function computeTeamSpotted(
     }
   }
 
-  return { spottedUnits, spottedSupplies };
+  return { spottedUnits, spottedSupplies, spottedMissiles };
 }

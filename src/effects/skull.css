@@ -1,0 +1,13 @@
+.kill-skull {
+  position: absolute;
+  left: -32px;
+  top: -34px;
+  width: 64px;
+  height: 68px;
+  z-index: 4;
+  color: #ed6246;
+  filter: drop-shadow(0 3px 2px #1e1914a8);
+  pointer-events: none;
+  user-select: none;
+}
+.kill-skull.ally { color: #5daaf0; }

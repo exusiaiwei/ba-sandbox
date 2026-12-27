@@ -126,3 +126,16 @@ test("同版站点能识别实录中的机组，不占规划目录，不覆盖�
   assert.equal(bindReplayScene(raw, { ...local, catalog }, map, true).missingUnits, 5);
   assert.equal(bindReplayScene(raw, site, map, true).missingUnits, 6);
 });
+
+test("可独立点亮的弹种与雷达只绑定站点目录，不借给同号本机表", () => {
+  const catalog = createUnitCatalog(JSON.parse(readFileSync(new URL("../public/units.json", import.meta.url))));
+  const raw = structuredClone(recording);
+  raw.units[0].unitId = 251;
+  raw.missiles = [315, 34, 263].map(ammoId => ({ ammoId, z: Float32Array.of(1) }));
+  const siteBinding = bindReplayScene(raw, { ...site, catalog }, map, true);
+  assert.deepEqual(siteBinding.parsed.missiles.map(m => m.band), ["low", "high", undefined]);
+  assert.deepEqual(siteBinding.parsed.units[0].radar, [1, 2, 5000]);
+  const privateBinding = rebindReplayUnits(siteBinding, { ...local, catalog });
+  assert.equal(privateBinding.parsed.units[0].radar, undefined);
+  assert.ok(privateBinding.parsed.missiles.every(m => !m.band));
+});

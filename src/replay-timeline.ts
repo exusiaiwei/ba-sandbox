@@ -1,11 +1,13 @@
 // 一次绑定对应一条时间轴。浏览器和无头查询都先还原该时刻的物理状态，再判断点亮。
-import type { HeightField, RubbleFootprint, SmokePuff } from "./heightfield.ts";
+import { BuildingIndex } from "./buildings.ts";
+import { HeightField, type RubbleFootprint, type SmokePuff } from "./heightfield.ts";
 import {
-  computeTeamSpotted, sampleReplayFrame, type ParsedReplay, type ReplayFrame,
+  computeTeamSpotted, sampleReplayFrame, type ParsedReplay, type ReplayFrame, type ReplayKill,
   type ReplayGarrisons, type TeamSpottingResult,
 } from "./replay.ts";
 
 export interface ReplayBuildings extends ReplayGarrisons {
+  readonly buildingData?: BuildingIndex["data"];
   findBuilding(x: number, y: number, radius: number, options: {
     includeNonEnterable: boolean;
     includeDestroyed: boolean;
@@ -33,6 +35,8 @@ export interface ReplayTimelineFrame extends BattleFrame {
 
 export interface ReplayTimeline {
   sample(tMs: number): ReplayTimelineFrame;
+  /** 爆炸沿用阵亡当刻的视野，不依赖当前帧还剩哪些单位。 */
+  lossVisible(kill: ReplayKill, team: 0 | 1): boolean;
   spotted(tMs: number, team: 0 | 1): TeamSpottingResult;
   /** frame 保留完整的录像数据，点亮集合单独描述给定阵营能看到的敌方实体。 */
   query(tMs: number, team: 0 | 1): { frame: BattleFrame } & TeamSpottingResult;
@@ -60,6 +64,35 @@ function resolveBuildings(replay: ParsedReplay, buildings: ReplayBuildings) {
  */
 export function createReplayTimeline(replay: ParsedReplay, hf: HeightField, buildings: ReplayBuildings): ReplayTimeline {
   const events = resolveBuildings(replay, buildings);
+  const current = createSampler(replay, hf, buildings, events);
+  const losses = new WeakMap<ReplayKill, boolean>();
+  let history: ReturnType<typeof createSampler> | undefined;
+  return {
+    ...current,
+    lossVisible(kill, team) {
+      if (kill.victimTeam === team) return true;
+      // 只有另一方需要判断点亮。历史采样器按需创建，共用静态栅格和已匹配的倒楼事件。
+      const known = losses.get(kill);
+      if (known !== undefined) return known;
+      if (!history) {
+        const terrain = new HeightField(hf.data, hf.rules);
+        const data = buildings instanceof BuildingIndex ? buildings.data : buildings.buildingData;
+        const index = data ? new BuildingIndex(data, terrain) : {
+          garrisonAt: () => null,
+          setDestroyed: () => ({ sig: "", footprints: [], changed: false }),
+        };
+        history = createSampler(replay, terrain, index, events, true);
+      }
+      const seen = history.spotted(kill.t, team).spottedUnits.has(kill.victimNetId);
+      losses.set(kill, seen);
+      return seen;
+    },
+  };
+}
+
+function createSampler(replay: ParsedReplay, hf: HeightField,
+  buildings: Pick<ReplayBuildings, "garrisonAt" | "setDestroyed">, events: Collapse[],
+  lossesOnly = false): Omit<ReplayTimeline, "lossVisible"> {
   let frame: BattleFrame | undefined;
   let puffs: SmokePuff[] | undefined;
   let rubbleSig: string | undefined;
@@ -112,9 +145,21 @@ export function createReplayTimeline(replay: ParsedReplay, hf: HeightField, buil
   }
 
   function visibility(at: BattleFrame, team: 0 | 1): TeamSpottingResult {
-    const result = byTeam[team] ??= computeTeamSpotted(at, team, hf, buildings);
+    let result = byTeam[team];
+    if (!result) {
+      // 历史帧只需保留本方观察者、同刻损失的目标和已还原的地形，不必重算整场点亮。
+      const targets = lossesOnly ? {
+        ...at, missiles: [], supplies: [],
+        units: at.units.filter(u => u.track.team === team ||
+          at.recentKills.some(k => k.t === at.tMs && k.victimNetId === u.track.netId)),
+      } : at;
+      result = byTeam[team] = computeTeamSpotted(targets, team, hf, buildings);
+    }
     // 播放器可能在切回全局视角时清空自己的集合，不能因此破坏同帧缓存。
-    return { spottedUnits: new Set(result.spottedUnits), spottedSupplies: new Set(result.spottedSupplies) };
+    return {
+      spottedUnits: new Set(result.spottedUnits), spottedSupplies: new Set(result.spottedSupplies),
+      spottedMissiles: new Map(result.spottedMissiles),
+    };
   }
 
   return {

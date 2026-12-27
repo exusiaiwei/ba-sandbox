@@ -130,7 +130,7 @@ test("回放绘制按图层和点亮结果更新实例，退出清空烟幕、�
   };
   const layers = {
     colors: new ReplayColors([], 0), matchesCat: () => true, filterPlayerId: null,
-    visible: () => true, team: "all", showTracers: false, siteVersion: "1.5.0.1",
+    visible: () => true, visibleLoss: () => true, spottedMissiles: new Map(), team: "all", showTracers: false, siteVersion: "1.5.0.1",
     showSmokes: true, showSupplies: true, hideUnit: () => false, hideSupply: () => false,
   };
   meshes.group.visible = true;
@@ -149,7 +149,7 @@ test("回放绘制按图层和点亮结果更新实例，退出清空烟幕、�
     ...frame, recentKills: [],
     shots: [{ shot: { t: 1980, weaponSlot: 19, shooterNetId: 7, targetNetId: 8 },
       ax: 10, ay: 10, ae: 2, bx: 90, by: 90, be: 3, team: 0, ageMs: 20 }],
-    missiles: [{ track: { team: 1, clientId: 3 }, x: 10, y: 10, elev: 20, px: 20, py: 20, pe: 21 }],
+    missiles: [{ track: { netId: 99, team: 1, clientId: 3 }, x: 10, y: 10, elev: 20, px: 20, py: 20, pe: 21 }],
   };
   const replay = { unitByNetId: new Map([[7, track], [8, { netId: 8, team: 1 }]]) };
   const active = { ...layers, showTracers: true };
@@ -159,7 +159,12 @@ test("回放绘制按图层和点亮结果更新实例，退出清空烟幕、�
   meshes.draw(hf, crossfire, replay, { ...active, team: 0, visible: id => id === 7 });
   assert.ok(fire.every(m => m.count === 0)); // 隐藏的瞄准目标和敌方导弹
   assert.equal(lines.geometry.drawRange.count, 2); // 只剩本机垂线
-  meshes.draw(hf, frame, replay, { ...active, visible: () => false });
+  meshes.draw(hf, crossfire, replay, { ...active, team: 0, visible: () => false,
+    spottedMissiles: new Map([[99, .5]]) });
+  assert.ok(fire.some(m => m.count > 0)); // 来袭导弹独立点亮，射手仍然不可见
+  meshes.draw(hf, frame, replay, { ...active, visible: () => false, visibleLoss: () => true });
+  assert.ok(pools.slice(-3).some(m => m.count > 0));
+  meshes.draw(hf, frame, replay, { ...active, visibleLoss: () => false });
   assert.ok(pools.slice(-3).every(m => m.count === 0));
   meshes.draw(hf, frame, {}, layers);
   meshes.clear();

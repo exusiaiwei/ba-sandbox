@@ -1,4 +1,5 @@
 // 绑定只解释一份录像。单位表切换不重读 ZIP，也不能改变地图几何或控制房间。
+import { missileBand, radars, sensorVersion } from "./replay-sensors.ts";
 import { crew } from "./replay-crew.ts";
 import { sameVisionRules } from "./vision-rules.ts";
 import type { Environment } from "./environment.ts";
@@ -44,7 +45,9 @@ export function bindReplayScene(raw: RawReplay, environment: Environment, map: M
     resolve: (id: number, mods?: Record<number, number>) =>
       catalog.unitDef(id) ? catalog.resolve(id, mods) : crew.unitDef(id),
   } : catalog;
-  const parsed = bindReplay(raw, replayCatalog, map.size[1], map.caps);
+  const sensors = environment.source === "site" && catalog.gameVersion === sensorVersion && !raw.header.modName
+    ? { missileBand, radars } : undefined;
+  const parsed = bindReplay(raw, replayCatalog, map.size[1], map.caps, sensors);
   const missing = new Set<number>();
   let unmatchedLoadouts = 0;
   for (const track of parsed.units) {

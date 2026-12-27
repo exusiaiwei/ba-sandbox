@@ -30,6 +30,7 @@ try {
   await page.goto(vite.resolvedUrls.local[0] + "design?fx=burst#black-coast/3d", { waitUntil: "domcontentloaded" });
   await page.waitForFunction(() => window.sb?.view.scene.getObjectByName("destruction:burst"));
   assert.equal(await page.textContent("[data-fx-time]"), "0.24 s");
+  await page.waitForSelector("#stage > .kill-skull:visible");
   const baseline = await page.evaluate(() => [sb.view.getCam(), sb.editor.planning.observe().marks]);
   const toggle = async variant => {
     await page.click("[data-part=effects]");
@@ -61,6 +62,7 @@ try {
     await page.waitForFunction(() => sb.view.scene.getObjectByName("replay-fire")?.children.some(m => m.count > 0));
     assert.equal(await page.evaluate(() => !!sb.view.scene.getObjectByName("destruction:burst")), false);
   }
+  assert.equal(await page.locator("#stage > .kill-skull").count(), 0);
   await page.setInputFiles("#replayFile", fileURLToPath(new URL("./fixtures/black-coast.synthetic.replay.zip", import.meta.url)));
   await page.waitForFunction(() => sb.replay.isPrivate && !sb.replay.pending && document.querySelector("[data-fx-play]").disabled);
   assert.equal(await page.evaluate(() => !!sb.view.scene.getObjectByName("destruction:burst")), false);
@@ -81,11 +83,25 @@ try {
   await toggle("burst");
   assert.deepEqual(await counts(), start);
   assert.deepEqual(await page.evaluate(() => [sb.replay.playing, sb.replay.tMs]), [false, 150240]);
+  const skull = page.locator("#replayLabels .kill-skull:visible");
+  await page.evaluate(() => {
+    sb.view.flyTo({ mode: "3d", t: [4600, 3010], o: [0, 124, 177] }, true);
+    document.querySelector('#rpPovBar [data-pov="0"]').click();
+  });
+  await skull.waitFor();
+  assert.deepEqual(await counts(), [0, 0, 0]); // 视野外只有公开的击毁标记
+  await page.evaluate(() => document.querySelector('#rpPovBar [data-pov="1"]').click());
+  assert.deepEqual(await counts(), start);
+  assert.equal(await skull.count(), 1);
+  await page.evaluate(() => sb.replay.seek(153000, true));
+  await skull.waitFor({ state: "hidden" });
   await page.evaluate(() => sb.replay.seek(149000, true));
   assert.deepEqual(await counts(), [0, 0, 0]);
   await page.evaluate(() => sb.replay.seek(150240, true));
   assert.deepEqual(await counts(), start);
+  await skull.waitFor();
   await page.evaluate(() => sb.replay.exit());
+  assert.equal(await page.locator(".kill-skull").count(), 0);
   await page.waitForFunction(() => !document.querySelector("[data-fx-play]").disabled);
   assert.ok(await page.evaluate(() => !sb.view.scene.getObjectByName("destruction:burst")));
   assert.equal(await page.evaluate(() => !!sb.view.scene.getObjectByName("replay-fire")), false);
