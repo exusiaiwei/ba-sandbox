@@ -51,16 +51,25 @@ def label_key(name: str) -> str:
     return n if n.endswith("-label") else n + "-label"
 
 
+def is_label_texture(obj) -> bool:
+    if obj.type.name != "Texture2D":
+        return False
+    if (obj.peek_name() or "").lower().endswith("-label"):
+        return True
+    # DLC2_SPARTAN 缺少 -Label 后缀。只从标牌的轮廓目录补取，
+    # 避免同名实心图覆盖轮廓，也排除卡片和模型纹理。
+    return "/images/labels/icons/outline/" in (obj.container or "").lower()
+
+
 def main():
     ga.check_game()
-    # 本体标牌在 unitlabels 包；DLC 单位的在各自 DLC 包里（名字以 -Label 结尾）
     bundles = [next(ga.AA.glob("unitlabels_assets_all_*.bundle")), *sorted(ga.AA.glob("dlc_*_assets_assets_all_*.bundle"))]
     OUT.mkdir(parents=True, exist_ok=True)
     names, solid = [], 0
     for b in bundles:
       env = UnityPy.load(str(b))
       for o in env.objects:
-        if o.type.name != "Texture2D" or not o.peek_name().lower().endswith("-label"):
+        if not is_label_texture(o):
             continue
         t = o.read()
         im = t.image.convert("RGBA")
