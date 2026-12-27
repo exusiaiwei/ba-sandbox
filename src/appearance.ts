@@ -1,13 +1,13 @@
 /** 只描述本机呈现。单位、录像和地图环境都不持有此对象。 */
 export type Appearance = Readonly<{
-  board: Readonly<{ renderer: "classic" | "side"; maxWidth: number; gap: number; accent: string }>;
+  board: Readonly<{ renderer: "classic" | "side"; finish: "engraved" | "airy"; maxWidth: number; gap: number; accent: string }>;
   shell: Readonly<{ surface: "classic" | "ivory"; accent: string; radius: number }>;
   effects: Readonly<{ destruction: "classic" | "burst"; scale: number; fragments: number }>;
   vegetation: Readonly<{ crown: "classic" | "round"; tint: string; roughness: number }>;
 }>;
 
 export const miniature: Appearance = Object.freeze({
-  board: Object.freeze({ renderer: "classic", maxWidth: 96, gap: 6, accent: "#f0c786" }),
+  board: Object.freeze({ renderer: "classic", finish: "engraved", maxWidth: 96, gap: 6, accent: "#f0c786" }),
   shell: Object.freeze({ surface: "classic", accent: "#f0c786", radius: 10 }),
   effects: Object.freeze({ destruction: "classic", scale: 1, fragments: 9 }),
   vegetation: Object.freeze({ crown: "classic", tint: "#ffffff", roughness: .97 }),
@@ -46,6 +46,7 @@ export function resolveAppearance(packs: readonly unknown[]): Appearance {
         case "board": {
           const b = { ...miniature.board, ...fields };
           if ((b.renderer !== "classic" && b.renderer !== "side") || !Number.isInteger(b.maxWidth) ||
+              (b.finish !== "engraved" && b.finish !== "airy") ||
               !range(b.maxWidth, 80, 200) || !range(b.gap, 2, 24) || !color(b.accent)) throw new Error("棋子参数无效");
           values.board = Object.freeze(b);
           break;

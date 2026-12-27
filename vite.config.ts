@@ -62,7 +62,7 @@ function siteData() {
     mapSetRevision: revision(JSON.stringify([versions["maps/index.json"], Object.entries(mapRevisions).sort()])),
     mapArtRevision: revision(JSON.stringify(resources("maps/").filter(([file]) => isMapArt(file)))),
     modelsRevision: revision(JSON.stringify(resources("models/"))),
-    iconsRevision: revision(JSON.stringify([implementation("icons.ts", "milsym.ts", "label-mask.ts"), resources("game/labels/")])),
+    iconsRevision: revision(JSON.stringify([implementation("icons.ts", "milsym.ts", "label-mask.ts", "board/enamel.ts", "board/enamel-icons.ts"), resources("game/labels/")])),
     rules: DEFAULT_VISION_RULES,
     rulesRevision: revision(JSON.stringify(implementation(
       "vision-rules.ts", "detection.ts", "heightfield.ts", "helicopter.ts", "fog-scan.ts", "units.ts", "buildings.ts", "scene-inputs.ts", "planning-session.ts",

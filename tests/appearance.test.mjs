@@ -23,7 +23,7 @@ test("外观只覆盖所选部位，顺序无关，缺省继承且冻结", () =>
 
 test("拒绝跨域字段、未知实现、脚本样式、无效数字、歧义组合和不兼容版本", () => {
   for (const bad of [null, [], {}, { ...board, schema: 2 }, { ...shell, extends: "chain" },
-    { ...shell, rules: {} }, { ...pack, board: { renderer: "missing" } },
+    { ...shell, rules: {} }, { ...pack, board: { renderer: "missing" } }, { ...pack, board: { finish: "missing" } },
     { ...pack, board: { maxWidth: Infinity } }, { ...pack, board: { maxWidth: 48 } },
     { ...pack, shell: { accent: "url(x)" } }, { ...pack, vegetation: { roughness: null } },
     { ...effects, effects: { fragments: 13 } }, { ...effects, effects: { fragments: 1.5 } },

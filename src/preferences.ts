@@ -1,5 +1,5 @@
 import type { MarkColor } from "./scene-contract";
-import type { IconMode } from "./icons";
+import type { IconMode, IconPalette } from "./icons";
 import type { Layers, ViewMode } from "./view";
 
 // ---------- 偏好（只是本机的便利设置，读写失败也能正常用） ----------
@@ -13,6 +13,7 @@ interface Prefs {
   ringR?: number;
   miniScale?: number;
   icons?: IconMode;
+  iconPalette?: IconPalette;
   peer?: { name: string; color: string };
 }
 function loadPrefs(): Prefs {

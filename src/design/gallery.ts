@@ -87,7 +87,7 @@ export function setupGallery(control: DesignController, catalog: UnitCatalog, ho
     update();
   }
   draw();
-  document.getElementById("iconSel")?.addEventListener("change", draw);
+  for (const id of ["iconSel", "iconPalette"]) document.getElementById(id)?.addEventListener("change", draw);
   button("fold").onclick = () => {
     section.hidden = !section.hidden;
     button("fold").setAttribute("aria-expanded", String(!section.hidden));

@@ -1,5 +1,6 @@
-// 单位图标：自己部署的版本用游戏标牌（public/game/labels，本机游戏提取、不进 git），
-// 公开版本没有这些文件，自动改用北约军标（milsymbol 生成）。
+// public/game 下的珐琅母版与经典标牌都可选。无挂载时使用内置北约军标。
+import { getAppearance } from "./appearance.ts";
+import { EnamelIcons, readEnamelIndex, type IconPalette } from "./board/enamel-icons.ts";
 import { renderAsset } from "./render-assets";
 import { outlineMask, softenMask } from "./label-mask";
 import { darkLabel } from "./replay-colors";
@@ -8,7 +9,19 @@ import { COLORS } from "./mark-colors.ts";
 import type { MarkColor } from "./scene-contract.ts";
 import type { UnitDef } from "./units";
 
-export type IconMode = "game" | "nato";
+export type IconMode = "game" | "enamel" | "nato";
+export type { IconPalette };
+
+let enamel: EnamelIcons | undefined;
+export let iconPalette: IconPalette = "tabletop";
+
+export function setIconPalette(palette: IconPalette) {
+  iconPalette = palette === "original" ? palette : "tabletop";
+}
+
+export function supportsIcons(mode: IconMode) {
+  return mode === "nato" || (mode === "game" && !!labels?.size) || (mode === "enamel" && !!enamel);
+}
 
 let labels: Set<string> | null = null;
 export let iconMode: IconMode = "nato";
@@ -21,29 +34,35 @@ export function labelKey(name: string | undefined): string {
   return n.endsWith("-label") ? n : `${n}-label`;
 }
 
-/** 检测有没有游戏标牌；有就默认用标牌 */
-export async function initIcons(root?: string): Promise<boolean> {
-  const request = ++loadSequence;
-  let next: Set<string> | null = null;
+async function readLabels(root?: string) {
   try {
     const r = await fetch(renderAsset("game/labels", "index.json", root));
-    if (r.ok) next = new Set(await r.json());
+    if (r.ok) {
+      const keys = await r.json();
+      if (Array.isArray(keys) && keys.length) return new Set<string>(keys);
+    }
   } catch {
-    // 没有标牌包时使用北约军标。
+    // 未挂载旧标牌。
   }
-  if (request !== loadSequence) return false;
-  if (root !== labelRoot || !next?.size) {
-    // 换的是图标目录才回收遮罩。普通换肤继续共享同一份原图。
-    disposeMasks();
-  }
-  labelRoot = root;
-  labels = next;
-  iconMode = labels?.size ? "game" : "nato";
-  return !!labels?.size;
+  return null;
 }
 
-export function setIconMode(m: IconMode) {
-  iconMode = m === "game" && labels?.size ? "game" : "nato";
+/** 自定义旧目录独立使用，不能混入本站的同名图标。 */
+export async function initIcons(root?: string): Promise<boolean> {
+  const request = ++loadSequence;
+  const [next, index] = await Promise.all([readLabels(root), root === undefined ? readEnamelIndex() : undefined]);
+  if (request !== loadSequence) return false;
+  if (root !== labelRoot || !next) disposeMasks();
+  enamel?.dispose();
+  enamel = index ? new EnamelIcons(index) : undefined;
+  labelRoot = root;
+  labels = next;
+  iconMode = enamel ? "enamel" : labels ? "game" : "nato";
+  return iconMode !== "nato";
+}
+
+export function setIconMode(mode: IconMode) {
+  if (supportsIcons(mode)) iconMode = mode;
 }
 
 // 每种标牌只处理一次，线稿和底衬分别从原图生成，所有尺寸和玩家色共用。
@@ -97,16 +116,17 @@ function maskClass(key: string) {
   return cls;
 }
 
-/** 单位图标 HTML：游戏标牌（白色剪影按阵营/玩家色染色）或军标 SVG；没有对应标牌的单位退回军标 */
+/** 明确选择军标时不加载剪影。缺少单个母版时先查原标牌，再使用军标。 */
 export function unitIcon(u: UnitDef, color: MarkColor, size = 22, customHex?: string): string {
-  if (iconMode === "game" && labels) {
-    const k = labelKey(u.label);
-    if (labels.has(k)) {
-      const w = Math.round(size * 2.4), h = Math.round(size * 1.25);
-      const hex = customHex ?? COLORS[color]?.hex ?? "#fff";
-      return `<span class="gl ${maskClass(k)}${darkLabel(hex) ? " dark" : ""}" style="--gc:${hex};width:${w}px;height:${h}px"></span>`;
-    }
+  if (iconMode === "nato") return symbolSVG(u, color, size, customHex);
+  const k = labelKey(u.label);
+  const w = Math.round(size * 2.4), h = Math.round(size * 1.25);
+  const hex = customHex ?? COLORS[color]?.hex ?? "#fff";
+  if (iconMode === "enamel" && enamel?.keys.has(k)) {
+    return enamel.icon(k, hex, w, h, iconPalette, getAppearance().board.finish, () => symbolSVG(u, color, size, hex, true));
   }
-  if (iconMode === "game") return symbolSVG(u, color, size, customHex ?? COLORS[color].hex, true);
-  return symbolSVG(u, color, size, customHex);
+  if (labels?.has(k)) {
+    return `<span class="gl ${maskClass(k)}${darkLabel(hex) ? " dark" : ""}" style="--gc:${hex};width:${w}px;height:${h}px"></span>`;
+  }
+  return symbolSVG(u, color, size, hex, true);
 }
