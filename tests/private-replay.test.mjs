@@ -13,15 +13,16 @@ const { Room } = await vite.ssrLoadModule("/src/room.ts");
 
 function player() {
   const calls = [];
-  const store = { room: {}, provider: { synced: true }, watchingLecture: false, readOnly: false };
+  const store = { room: null, provider: { synced: true }, watchingLecture: false, readOnly: false };
   const replay = Object.assign(Object.create(ReplayPlayer.prototype), {
     replay: null, pending: null, store, playback: new ReplayController(store),
     host: { setLoading() {} },
     cancelLoad() { this.pending?.controller.abort(); this.pending = null; },
     async uploadToRoom() { calls.push("upload"); return "shared"; },
-    async loadArrayBuffer(_, __, id) {
-      calls.push(id);
-      this.playback.open({ durationMs: 120000, scope: id ? { fileId: id } : undefined });
+    async loadArrayBuffer(_, __, signal, table) {
+      calls.push("open", table);
+      assert.equal(signal.aborted, false);
+      this.playback.open({ durationMs: 120000 });
       this.replay = {};
     },
   });
@@ -29,25 +30,15 @@ function player() {
   return { calls, replay, file };
 }
 
-test("房间私看默认不上传，不读写共享进度，讲解不能接管本机时间轴", async () => {
+test("房间外只在本机打开，不读写共享进度", async () => {
   const { calls, replay, file } = player();
-  replay.store.watchingLecture = true;
-  await replay.loadFile(file, "room");
-  assert.deepEqual(calls, []);
   await replay.loadFile(file);
-  assert.deepEqual(calls, ["read", ""]);
+  assert.deepEqual(calls, ["read", "open", undefined]);
   assert.equal(replay.isPrivate, true);
   assert.equal(replay.locked, false);
   assert.equal(replay.sharedSecond, null);
-  // 假 Store 故意不提供 replayState 和 doc，访问即应失败。
-  await replay.applyRoomState();
-  replay.publishRoomState(true, true);
-  replay.store.watchingLecture = false;
-  await replay.applyRoomState(true);
-  replay.publishRoomState(true, true);
-  await replay.loadFile(file, "room");
-  assert.deepEqual(calls, ["read", "", "read", "upload", "shared"]);
-  assert.equal(replay.isPrivate, false);
+  replay.applyRoomState();
+  replay.playback.publish(true);
 });
 
 test("隐藏烟幕时仍保留实录烟幕用于通视", () => {
@@ -68,7 +59,7 @@ test("私看取消排队的镜头与光标，屏蔽草稿、地图、跟随与�
     getStates: () => new Map([[2, { user: { name: "B" }, view: { map: "elsewhere" } }]]),
   };
   const room = Object.assign(Object.create(Room.prototype), {
-    store: { provider: { awareness }, lecturer: null }, following: null,
+    store: { roomProvider: { awareness }, lecturer: null }, following: null,
     privateReplay: false, summonSeen: new Map(), slug: () => "plan",
     onFollow: p => views.push(p), renderMembers() {}, renderFollow() {}, hideToast() {},
     camTimer: setTimeout(() => writes.push("stale"), 500),
@@ -92,19 +83,22 @@ test("私看取消排队的镜头与光标，屏蔽草稿、地图、跟随与�
   assert.deepEqual(writes, []);
   room.setPrivate(false);
   room.mapChanged();
-  assert.deepEqual(writes, [["map", "plan"], ["cursor", null]]);
+  assert.deepEqual(writes, [["scene", null], ["map", "plan"], ["cursor", null]]);
 });
 
-test("房间内携带本机表的录像只允许私看，拒绝共享发生在读文件之前", async () => {
+test("房间中不允许自备表或听众换片，私下可同时选择本机表", async () => {
   const { replay, file, calls } = player();
   const table = new File(["{}"], "units.json");
-  await assert.rejects(replay.loadFile(file, "room", table), /仅限本机/);
+  replay.store.room = {};
+  replay.store.table = { ready: true, activity: { revision: 1 } };
+  await replay.loadFile(file, table);
+  replay.store.watchingLecture = true;
+  await replay.loadFile(file);
   assert.deepEqual(calls, []);
-  replay.loadArrayBuffer = async (_, name, id, remote, signal, source) => {
-    calls.push(name, id, remote, signal.aborted, source);
-  };
-  await replay.loadFile(file, "private", table);
-  assert.deepEqual(calls, ["read", file.name, "", false, false, table]);
+  replay.store.room = null;
+  replay.store.watchingLecture = false;
+  await replay.loadFile(file, table);
+  assert.deepEqual(calls, ["read", "open", table]);
 });
 
 test("取消读取本机表后，迟到的文件不再解析或覆盖目录", async () => {

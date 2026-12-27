@@ -1,71 +1,35 @@
 import type { Store } from "./store";
-import type { EditorSession } from "./editor-session";
 import type { ReplayPlayer } from "./replay-view";
 import { closePopovers, element as $ } from "./shell-ui";
 
-export function setupReplayFiles(store: Store, editor: EditorSession, replay: ReplayPlayer) {
-  function inviteChanged() {
-    const invite = store.invitation;
-    const available = !!invite && invite.replayId !== store.shared?.replayId;
-    $("roomReplay").hidden = !available;
-    $("roomBtn").classList.toggle("invited", available);
-    $("roomContext").textContent = store.shared ? "复盘成员 · 批注和进度同步" : "规划成员 · 共享标绘";
-    if (invite) {
-      $("roomReplayName").textContent = invite.fileName;
-      $("roomReplayJoin").textContent = invite.unitsRevision ? "选表加入" : "加入复盘";
-      $("roomReplayHint").hidden = !invite.unitsRevision;
-      $("roomReplayHint").textContent = invite.unitsRevision ? "需本机单位表 " + invite.unitsRevision.slice(0, 8) : "";
-    }
+export function setupReplayFiles(store: Store, replay: ReplayPlayer) {
+  const picker = $<HTMLInputElement>("replayFile");
+  function describe() {
+    const shared = !!store.room;
+    const replacing = !!store.table?.activity?.replay;
+    const action = replacing ? "为全房更换录像" : shared ? "全房一起看录像" : "在本机打开录像";
+    picker.accept = shared ? ".zip,.replay.zip" : ".zip,.replay.zip,.json";
+    picker.multiple = !shared;
+    $("replayBtn").querySelector("span")!.textContent = replacing ? "换录像" : shared ? "全房复盘" : "回放";
+    $("replayBtn").title = action + "（.replay.zip）";
+    $("roomContext").textContent = replacing ? "一起复盘" : "一起规划";
+    $("dropTitle").textContent = "松开即可" + action;
+    $("dropHint").textContent = shared ? (replacing ? "新录像会替换当前复盘" : "成员会自动进入复盘") : "录像仅在本机读取";
   }
-  store.onInvitation(inviteChanged);
-  $("roomReplayJoin").onclick = () => {
-    const invite = store.invitation;
-    if (!invite) return;
-    if (editor.privateReplay && !confirm("加入共享复盘将清除本机临时批注。继续？")) return;
-    closePopovers();
-    if (!invite.unitsRevision) return void replay.joinShared();
-    const picker = $<HTMLInputElement>("joinUnitFile");
-    const owner = store.room;
-    picker.value = "";
-    picker.onchange = () => {
-      const file = picker.files?.[0];
-      picker.value = "";
-      if (file && store.room === owner && store.invitation?.replayId === invite.replayId) void replay.joinShared(file);
-    };
-    picker.click();
-  };
-  // ---------- 回放加载与拖拽投放 ----------
-  const replayScope = $<HTMLDialogElement>("replayScope");
+  describe();
+  store.onActivity(describe);
   function chooseReplay(files: FileList) {
-    if (!files.length || replayScope.open) return;
+    if (!files.length) return;
     const list = Array.from(files);
     const archives = list.filter(f => /\.zip$/i.test(f.name));
     const tables = list.filter(f => /\.json$/i.test(f.name));
-    if (archives.length !== 1 || tables.length > 1 || list.length !== 1 + tables.length) {
-      alert("请选择一份 .replay.zip 录像，可同时选择一份 units.json 供本机复盘使用。");
-      return;
+    if (archives.length !== 1 || tables.length > (store.room ? 0 : 1) || list.length !== 1 + tables.length) {
+      return replay.roomError("请选择一份 .replay.zip 录像");
     }
-    const [file] = archives;
-    if (tables.length) return void replay.loadFile(file, "private", tables[0]);
-    const room = store.room;
-    if (!room) return void replay.loadFile(file);
-    const unitPicker = $<HTMLInputElement>("shareUnitFile");
-    unitPicker.value = "";
-    $("shareWithTable").onclick = () => unitPicker.click();
-    unitPicker.onchange = () => {
-      if (unitPicker.files?.length && replayScope.open) replayScope.close("reference");
-    };
-    replayScope.returnValue = "";
-    replayScope.onclose = () => {
-      replayScope.onclose = null;
-      if (store.room !== room) return;
-      const scope = replayScope.returnValue;
-      const table = unitPicker.files?.[0];
-      unitPicker.value = "";
-      if (scope === "reference" && table) void replay.loadFile(file, scope, table);
-      if (scope === "private" || scope === "room") void replay.loadFile(file, scope);
-    };
-    replayScope.showModal();
+    if (store.room && replay.locked) {
+      return replay.roomError(store.watchingLecture ? "讲解师正在控制沙盘" : "暂时无法更换录像");
+    }
+    void replay.loadFile(archives[0], tables[0]);
   }
   $("replayBtn").onclick = () => {
     closePopovers();

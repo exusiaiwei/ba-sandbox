@@ -3,7 +3,7 @@ import { ReplayMeshes } from "./replay-meshes";
 import { FOREST, type RubbleFootprint, type SmokePuff } from "./heightfield";
 import { helicopterEye } from "./helicopter";
 import { activityBins } from "./replay-activity";
-import { downloadReplay, observeReplayProgress, writeReplayProgress } from "./replay-sync";
+import { downloadReplay, observeReplayProgress } from "./replay-sync";
 import { ReplayController } from "./replay-controller";
 import { ReplayColors, teamColor, type Team } from "./replay-colors";
 import { unitIcon } from "./icons";
@@ -40,7 +40,8 @@ import {
 } from "./replay";
 import type { BuildingHit, Scenery } from "./scenery";
 import type { Store } from "./store";
-import type { ReplayInvitation, RoomSession } from "./room-session";
+import type { RoomRecording } from "./room-table";
+import type { RoomSession } from "./room-session";
 import { UI_ICONS } from "./ui-icons";
 import { statIconSvg } from "./game-icons";
 import { CAT_ORDER, CAT_ZH, unitModSummary, type UnitDef } from "./units";
@@ -86,7 +87,6 @@ const SUPPLY_ICON_SVG = `<svg class="ico" width="11" height="11" viewBox="0 0 24
 export interface ReplayHost {
   siteEnvironment(): Environment;
   currentSlug(): string;
-  author(): string;
   onLocalCamera(): void;
   prepareMap(slug: string, env: Environment, signal: AbortSignal): Promise<{
     info: MapInfo;
@@ -164,7 +164,8 @@ export class ReplayPlayer {
 
   // 房间共享回放状态
   private pending: { controller: AbortController; fileId: string | null; privateOnly: boolean } | null = null;
-  private uploadError = "";
+  transfer?: { step: "upload" | "download" | "decode" | "error"; percent?: number };
+  private loadingRecording?: string;
   private detachRoomSync?: () => void;
 
   constructor(
@@ -174,9 +175,11 @@ export class ReplayPlayer {
     private store: Store,
     private host: ReplayHost,
   ) {
-    this.playback = new ReplayController(store);
+    this.playback = new ReplayController(store, {
+      frame: () => performance.now(), wall: () => Date.now() + (store.table?.offset ?? 0),
+    });
     this.playback.onPublish = progress => {
-      writeReplayProgress(store, progress, host.author());
+      void store.table?.change({ action: "progress", ...progress }).catch(() => this.applyRoomState());
       this.updateSyncTag();
     };
     this.meshes = new ReplayMeshes(view);
@@ -195,6 +198,7 @@ export class ReplayPlayer {
       this.detachRoomSync = observeReplayProgress(store, () => this.applyRoomState(), () => this.updateSyncTag());
     });
     store.onLecture(() => this.updatePermissions());
+    store.onActivity(() => this.updatePermissions());
     view.onFrame(() => this.placeLabels());
   }
 
@@ -203,7 +207,10 @@ export class ReplayPlayer {
   }
 
   get isPrivate() { return this.playback.isPrivate; }
-  get locked() { return this.playback.locked; }
+  get locked() {
+    return this.playback.locked || (!!this.store.room && (!this.store.table?.ready || this.store.readOnly ||
+      this.store.switchingReplay));
+  }
   get sharedSecond() { return this.playback.sharedSecond; }
   get playing() { return this.playback.playing; }
   get tMs() { return this.playback.tMs; }
@@ -392,13 +399,16 @@ export class ReplayPlayer {
 
   private updatePermissions() {
     const locked = this.locked;
-    for (const el of document.querySelectorAll<HTMLButtonElement | HTMLInputElement>("#rpPlay, #rpScrub, #rpSpeed button")) {
+    for (const el of document.querySelectorAll<HTMLButtonElement | HTMLInputElement>("#rpPlay, #rpScrub, #rpSpeed button, #rpExitBtn")) {
       el.disabled = locked;
     }
+    const end = $("rpExitBtn");
+    end.title = this.store.room ? "结束复盘，全房返回规划" : "退出回放，返回战术沙盘";
+    end.setAttribute("aria-label", end.title);
     $("rpScrub").title = locked ? this.store.readOnly ? "房间只读" : "讲解式下只有讲解师可以调整进度" : "";
     if (locked) {
       // 处理讲解开始时仍在拖动进度条、上传或解码本机文件的情况。
-      if (this.pending?.fileId === null && !this.pending.privateOnly) this.cancelLoad();
+      if (this.pending?.fileId === null && !this.pending.privateOnly && this.store.watchingLecture) this.cancelLoad();
       this.clearScrubFrame();
       this.playback.cancelScrub();
       this.stopFollow();
@@ -413,6 +423,7 @@ export class ReplayPlayer {
     this.pending?.controller.abort();
     if (this.pending) this.host.setLoading(null);
     this.pending = null;
+    this.transfer = this.loadingRecording = undefined;
     $("rpSyncError").hidden = true;
   }
 
@@ -423,27 +434,43 @@ export class ReplayPlayer {
     return controller.signal;
   }
 
-  /** 收到邀请不影响规划。只有明确加入才打开复盘的连接与文档。 */
-  async joinShared(table?: File) {
+  // 桌面变更以房间快照为准。重试仅重新下载本机副本，不重新发布或重置进度。
+  async followRoom(retry = false) {
     const room = this.store.room;
-    const invite = this.store.invitation;
-    if (!room || !invite || this.pending || this.store.shared?.replayId === invite.replayId) return;
+    const table = this.store.table;
+    if (!room || !table?.ready) return;
+    const invite = table.activity?.replay;
+    if (!invite) {
+      this.cancelLoad();
+      if (this.store.shared) this.exit();
+      return;
+    }
+    if (!retry && (this.loadingRecording === invite.replayId || this.store.shared?.replayId === invite.replayId)) {
+      this.applyRoomState();
+      return;
+    }
     const signal = this.beginLoad(invite.fileId);
-    this.host.setLoading("核对共享复盘与地图版本…");
+    this.loadingRecording = invite.replayId;
+    this.transfer = { step: "download" };
+    this.host.setLoading("正在连接复盘…");
     let session: RoomSession | undefined;
     try {
-      const site = this.host.siteEnvironment();
-      const env = table ? await readUnitTable(table, site, signal) : site;
+      const env = this.host.siteEnvironment();
       session = await this.store.prepareShared(invite, false, signal, env);
       signal.throwIfAborted();
       const ab = await downloadReplay(this.replayApiUrl(room.id + "/" + invite.fileId), room.key, signal,
-        () => this.host.setLoading("下载中断，正在重试…"));
+        () => this.host.setLoading("下载中断，正在重试…"), retry, percent => {
+          if (signal.aborted) return;
+          this.transfer = { step: "download", percent };
+          this.host.setLoading(percent === undefined ? "正在下载录像…" : "下载录像 " + percent + "%");
+        });
       signal.throwIfAborted();
-      await this.loadArrayBuffer(ab, invite.fileName, invite.fileId, true, signal, env, { invite, session });
+      this.transfer = { step: "decode" };
+      await this.loadArrayBuffer(ab, invite.fileName, signal, undefined, { invite, session });
     } catch (error) {
       if (!signal.aborted) {
-        $("rpSyncError").querySelector("span")!.textContent = "无法加入复盘 · " + (error as Error).message;
-        $("rpSyncError").hidden = false;
+        this.transfer = { step: "error" };
+        this.roomError("复盘未同步 · " + (error as Error).message, true);
       }
     } finally {
       if (session && session.provider !== this.store.provider) session.close();
@@ -472,8 +499,18 @@ export class ReplayPlayer {
     return j.fileId;
   }
 
-  private publishRoomState(force = false) {
-    this.playback.publish(force);
+  roomError(text: string, retry = false) {
+    $("rpSyncError").querySelector("span")!.textContent = text;
+    $("rpRetry").hidden = !retry;
+    $("rpSyncError").hidden = false;
+  }
+
+  async endRoomReplay() {
+    const table = this.store.table;
+    const replayId = table?.activity?.replay?.replayId;
+    if (!table || !replayId || this.store.watchingLecture || this.store.readOnly) return;
+    try { await table.change({ action: "end", replayId }); }
+    catch (e) { this.roomError((e as Error).message); }
   }
 
   private applyRoomState() {
@@ -493,7 +530,7 @@ export class ReplayPlayer {
     if (this.isPrivate) {
       el.hidden = false;
       el.classList.remove("ok");
-      el.textContent = this.uploadError ? `仅本机（${this.uploadError}）` : "本机复盘 · 退出清除批注";
+      el.textContent = "本机复盘 · 退出清除批注";
       return;
     }
     if (!this.store.room || !this.replay) {
@@ -519,33 +556,18 @@ export class ReplayPlayer {
 
   // ---------- 加载回放 ----------
 
-  async loadFile(file: File, scope: "private" | "room" | "reference" = "private", unitFile?: File) {
-    // 双文件拖入始终私看。指定表讲解必须由独立的分享按钮发起，单位表不会上传。
-    if (unitFile && scope === "room") throw new Error("普通双文件导入仅限本机复盘");
-    if (scope === "reference" && (!unitFile || !this.store.room)) throw new Error("请在房间选择复盘单位表");
-    const privateOnly = scope === "private" || !this.store.room;
-    if (!privateOnly && (this.store.watchingLecture || this.store.readOnly)) return;
-    const signal = this.beginLoad(null, privateOnly);
-    this.host.setLoading(`解析回放 ${file.name}…`);
+  async loadFile(file: File, unitFile?: File) {
+    if (this.store.room && (this.locked || unitFile)) return;
+    const signal = this.beginLoad(null, !this.store.room);
+    if (this.store.room) this.transfer = { step: "decode" };
+    const revision = this.store.table?.activity?.revision;
+    this.host.setLoading("正在读取录像…");
     try {
       const ab = await file.arrayBuffer();
       signal.throwIfAborted();
-      const source = scope === "reference" ? await readUnitTable(unitFile!, this.host.siteEnvironment(), signal) : unitFile;
-      let fileId = "";
-      this.uploadError = "";
-      if (!privateOnly && this.store.room) {
-        this.host.setLoading(`上传并同步回放到房间（${(ab.byteLength / 1048576).toFixed(1)} MB）…`);
-        try {
-          fileId = await this.uploadToRoom(ab, signal);
-        } catch (err) {
-          signal.throwIfAborted();
-          this.uploadError = err instanceof TypeError ? "上传中断" : (err as Error).message;
-        }
-      }
-      signal.throwIfAborted();
-      await this.loadArrayBuffer(ab, file.name, fileId, false, signal, source);
+      await this.loadArrayBuffer(ab, file.name, signal, unitFile, undefined, revision);
     } catch (err) {
-      if (!signal.aborted) alert(`回放加载失败：${(err as Error).message}`);
+      if (!signal.aborted) this.roomError("未打开录像 · " + (err as Error).message);
     } finally {
       this.finishLoad(signal);
     }
@@ -554,13 +576,16 @@ export class ReplayPlayer {
   private finishLoad(signal: AbortSignal) {
     if (signal.aborted || this.pending?.controller.signal !== signal) return;
     this.pending = null;
+    this.loadingRecording = undefined;
+    if (this.transfer?.step !== "error") this.transfer = undefined;
     this.host.setLoading(null);
     // 读取文件时暂停接收进度。加载失败时原共享复盘仍在，需补读这段时间的远端跳转。
     this.applyRoomState();
   }
 
-  private async loadArrayBuffer(ab: ArrayBuffer, fileName: string, fileId: string, fromRemote: boolean, signal: AbortSignal,
-    source?: File | Environment, joining?: { invite: ReplayInvitation; session: RoomSession }) {
+  private async loadArrayBuffer(ab: ArrayBuffer, fileName: string, signal: AbortSignal, source?: File,
+    joining?: { invite: RoomRecording; session: RoomSession }, revision?: number) {
+    let fileId = joining?.invite.fileId;
     if (fileId) {
       const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", ab));
       const actual = Array.from(digest.subarray(0, 16), n => n.toString(16).padStart(2, "0")).join("");
@@ -569,7 +594,7 @@ export class ReplayPlayer {
     const { zip, header } = await peekReplayZip(ab);
     signal.throwIfAborted();
     const site = this.host.siteEnvironment();
-    const env = source instanceof File ? await readUnitTable(source, site, signal) : source ?? site;
+    const env = source ? await readUnitTable(source, site, signal) : site;
     const matched = replayMap(header, env);
     this.host.setLoading(`解码战局时间轴（${Math.round(header.durationMs / 60000)} 分钟）…`);
     const raw = await decodeReplayRaw(zip, header);
@@ -579,21 +604,32 @@ export class ReplayPlayer {
     let session = joining?.session;
     try {
       signal.throwIfAborted();
+      const table = this.store.table;
+      if (!joining && this.store.room) {
+        if (!table?.ready || revision === undefined || !table.activity?.map) throw new Error("请等待房间连接");
+        this.transfer = { step: "upload" };
+        this.host.setLoading("正在向房间上传录像…");
+        fileId = await this.uploadToRoom(ab, signal);
+        signal.throwIfAborted();
+      }
       const invite = joining?.invite ?? (fileId ? {
         replayId: crypto.randomUUID(), fileId, fileName, envId: env.replayEnvId,
         mapSlug: matched.slug, mapRevision: env.mapRevisions[matched.slug],
-        ...(env.source === "local" ? { unitsRevision: env.unitsRevision } : {}),
       } : undefined);
       if (invite && !session) session = await this.store.prepareShared(invite, true, signal, env);
       signal.throwIfAborted();
-      if (session && (!session.provider.synced || (joining && this.store.invitation?.replayId !== invite?.replayId))) {
-        throw new Error("复盘邀请已变更或连接已中断");
+      if (session && (!session.provider.synced || (joining && table?.activity?.replay?.replayId !== invite?.replayId))) {
+        throw new Error("房间录像已变更或连接已中断");
       }
       const binding = bindReplayScene(raw, env, stage.info, !fileId, session?.binding.replay);
+      if (!joining && invite && table) {
+        this.loadingRecording = invite.replayId;
+        await table.change({ action: "start", replayId: invite.replayId, fileName, fightId: header.fightId }, revision);
+        signal.throwIfAborted();
+      }
       stage.activate(!fileId);
       try {
-        this.enterReplay(binding, fromRemote, session);
-        if (!joining && invite) this.store.announce(invite);
+        this.enterReplay(binding, session);
       } catch (error) {
         this.exit();
         throw error;
@@ -635,16 +671,18 @@ export class ReplayPlayer {
     this.view.requestRender();
   }
 
-  private enterReplay(binding: ReplayBinding, fromRemote: boolean, session?: RoomSession) {
+  private enterReplay(binding: ReplayBinding, session?: RoomSession) {
     this.exit(true);
     const { parsed } = binding;
     this.binding = binding;
     this.replay = parsed;
     this.initColors(parsed);
     const { durationMs, fightId } = parsed.header;
-    this.playback.open({ durationMs, fightId, scope: session?.binding.replay }, fromRemote);
-    this.store.leaveShared();
-    if (session) this.store.enterShared(session);
+    this.playback.open({ durationMs, fightId, scope: session?.binding.replay }, !!session);
+    if (session) {
+      this.playback.seek(0, { fromRemote: true });
+      this.store.enterShared(session);
+    } else this.store.leaveShared();
     this.host.enterReplay();
     this.updatePermissions();
     this.filterPlayerId = null;
@@ -694,8 +732,7 @@ export class ReplayPlayer {
     this.syncPlayBtn();
     this.renderDrawer();
     this.seek(this.tMs, true, true);
-    if (!fromRemote && session) this.publishRoomState(true);
-    else this.updateSyncTag();
+    this.updateSyncTag();
     if (this.playing) this.syncLoop();
   }
 
@@ -2076,15 +2113,9 @@ export class ReplayPlayer {
     $("rpDrawerBtn").onclick = () => {
       this.setDrawerOpen(!this.drawerOpen);
     };
-    $("rpRetry").onclick = () => {
-      if (!this.store.provider?.synced) {
-        $("rpSyncError").querySelector("span")!.textContent = "正在重连房间，连接恢复后会自动重试";
-        return;
-      }
-      $("roomReplayJoin").click();
-    };
+    $("rpRetry").onclick = () => void this.followRoom(true);
     $("rpDismiss").onclick = () => { $("rpSyncError").hidden = true; };
-    $("rpExitBtn").onclick = () => this.exit();
+    $("rpExitBtn").onclick = () => this.store.room ? void this.endRoomReplay() : this.exit();
     $("rpColors").addEventListener("click", e => {
       const side = (e.target as HTMLElement).closest<HTMLButtonElement>("[data-own]")?.dataset.own;
       if (side && side !== String(this.colors.own)) this.applyColors(side === "1" ? 1 : 0);

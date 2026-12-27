@@ -78,7 +78,8 @@ export class ReplayCatalogUI {
     if (local && !Object.keys(env.catalog.replaySmokeAmmo(recorded)).length) notes.push("此表缺少炮击烟幕数据，无法按弹种推算烟幕。");
     if (missingUnits) notes.push(`${missingUnits} 种单位在表中缺失。`);
     if (unmatchedLoadouts) notes.push(`${unmatchedLoadouts} 个单位的部分挂载无法核对。`);
-    if (!raw) notes.push(local ? "已核对共享复盘所用的本机表。" : "共享回放使用站点单位表。");
+    el("rpEnvironment").hidden = !raw && !notes.length;
+    el("rpRevisions").hidden = !raw;
     el("rpTableNote").textContent = notes.join("");
     el("rpTableControls").hidden = !raw;
     el("rpUseSite").hidden = !this.local;
