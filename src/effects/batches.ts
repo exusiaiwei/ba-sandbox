@@ -25,11 +25,11 @@ export class EffectBatches {
   }
 
   /** 逐实例渐隐，沿用同一批次。只使用专用几何和材质。 */
-  fading(geometry: THREE.BufferGeometry, capacity: number, order: number) {
+  fading(geometry: THREE.BufferGeometry, capacity: number, order: number, depthWrite = false) {
     const alpha = new THREE.InstancedBufferAttribute(new Float32Array(capacity), 1);
     geometry.setAttribute("fxAlpha", alpha.setUsage(THREE.DynamicDrawUsage));
     const material = new THREE.MeshBasicMaterial({
-      vertexColors: true, transparent: true, depthWrite: false, toneMapped: false,
+      vertexColors: true, transparent: true, depthWrite, toneMapped: false,
     });
     material.onBeforeCompile = shader => {
       shader.vertexShader = "attribute float fxAlpha; varying float vFxAlpha;\n" +

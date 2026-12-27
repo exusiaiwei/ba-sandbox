@@ -17,6 +17,8 @@ export interface PieceContent {
 
 /** 每次只传变化的字段，允许已选、框选、开火、淡出等状态同时出现。 */
 export interface PieceState {
+  /** 仅影响剪影和软影，不参与测量、投影、驻楼布局和点击。 */
+  lift?: number;
   selected?: boolean;
   inBox?: boolean;
   preview?: boolean;
@@ -69,6 +71,7 @@ function bindStatus(el: HTMLElement, name: string, full: PieceGeometry, compact:
   };
   const flagsSet: PieceState = {};
   let hp = 100, stress = 0, crit = 0;
+  let lift = 0;
   let flank: TacticalFlankState | undefined;
   let disposed = false;
   return {
@@ -80,6 +83,12 @@ function bindStatus(el: HTMLElement, name: string, full: PieceGeometry, compact:
     },
     update(state) {
       if (disposed) return;
+      if (state.lift !== undefined && state.lift !== lift) {
+        lift = state.lift;
+        if (lift) el.style.setProperty("--piece-rise", lift.toFixed(4));
+        else el.style.removeProperty("--piece-rise");
+        el.classList.toggle("piece-moving", !!lift);
+      }
       if (state.inRow !== undefined) setRow(state.inRow);
       for (const key of flags) {
         const value = state[key];
@@ -98,6 +107,8 @@ function bindStatus(el: HTMLElement, name: string, full: PieceGeometry, compact:
       if (disposed) return;
       disposed = true;
       setRow(false);
+      el.classList.remove("piece-moving");
+      el.style.removeProperty("--piece-rise");
       el.replaceChildren();
       el.classList.remove(...Object.values(classes), "piece-side", "has-hp", "has-parts", "pressured", "critical-stress");
       for (const prop of ["--life", "--health", "--pressure", "--piece-name-width", "--piece-metal", "--piece-scale", "--piece-w", "--piece-hit-height"]) {

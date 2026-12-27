@@ -46,7 +46,7 @@ export function setupEditorControls({ store, editor, tools, unitUI, overlay, rou
   // ---------- 工具栏 ----------
   function blockedTool(t: Tool) {
     return ((store.readOnly || store.switchingReplay) && !editor.privateReplay && t !== "pan" && t !== "measure") ||
-      (replay.active && (t === "demolish" || t === "unit" || t === "route"));
+      (replay.active && (t === "demolish" || (t === "unit" && !editor.unitToolsEnabled) || t === "route"));
   }
 
   function updateEditingControls() {
@@ -66,11 +66,18 @@ export function setupEditorControls({ store, editor, tools, unitUI, overlay, rou
   store.onStatus(refreshPermissions);
   store.onActivity(refreshPermissions);
   store.onDocChange(() => { setTool("pan"); unitUI.select(null); tools.clearMeasure(); });
+  let restoreDrawer = false;
   function setTool(t: Tool) {
     if (blockedTool(t)) return;
     closePopovers();
     if (t !== "unit") unitUI.clearPending();
-    else if (replay.active) replay.setDrawerOpen(false);
+    if (replay.active && t === "unit" && tools.tool !== "unit") {
+      restoreDrawer = !$("replayDrawer").hidden;
+      replay.setDrawerOpen(false);
+    } else if (t !== "unit" && tools.tool === "unit") {
+      if (restoreDrawer && replay.active) replay.setDrawerOpen(true);
+      restoreDrawer = false;
+    }
     if (tools.tool === "route") {
       if (t === "route") return;
       route.close();
@@ -91,7 +98,8 @@ export function setupEditorControls({ store, editor, tools, unitUI, overlay, rou
     $("toolBanner").hidden = !showBanner;
     if (showBanner && def) {
       $("toolBannerName").textContent = `${def.name}（${def.key}）`;
-      $("toolBannerHint").textContent = replay.active && t === "smoke"
+      $("toolBannerHint").textContent = replay.active && t === "unit"
+        ? "手摆单位仅在本次复盘中保留" : replay.active && t === "smoke"
         ? "烟幕仅作批注，不改变录像中的视野判定" : def.hint;
     }
   }
@@ -100,16 +108,11 @@ export function setupEditorControls({ store, editor, tools, unitUI, overlay, rou
   /** 统一取消：先关弹层 → 待放单位 → 退出当前绘图工具回到平移 → 取消单位选中 */
   function cancelAction() {
     if (hasPopover()) return closePopovers();
-    if (replay.active) {
-      if (tools.tool !== "pan") return setTool("pan");
-      if (replay.clearInspect()) return;
-      tools.clearMeasure();
-      return;
-    }
     if (unitUI.cancelGesture()) return;
     if (unitUI.pendingUnit() !== null) return unitUI.clearPending();
     if (tools.tool !== "pan") return setTool("pan");
     if (overlay.selectedIds.length) return unitUI.select(null);
+    if (replay.active && replay.clearInspect()) return;
     tools.clearMeasure();
   }
 

@@ -50,6 +50,24 @@ try {
   await page.goto(vite.resolvedUrls.local[0] + "#" + slug, { waitUntil: "domcontentloaded" });
   await page.waitForFunction(() => window.sb?.view.hf && document.getElementById("loading").hidden);
   assert.deepEqual(errors, []);
+  // 连续投影不能穿插同步 DOM 测量。窗口变化仍应按新的 CSS 像素投影。
+  await page.setViewportSize({ width: 1230, height: 810 });
+  await page.waitForFunction(() => sb.view.viewportWidth === 1230 && sb.view.viewportHeight === 810);
+  await page.evaluate(() => {
+    const { view } = sb;
+    const canvas = view.canvas;
+    const fail = () => { throw new Error("投影过程中重复测量画布"); };
+    for (const key of ["clientWidth", "clientHeight"]) Object.defineProperty(canvas, key, { configurable: true, get: fail });
+    try {
+      const { x, y } = view.project(...view.getCam().t);
+      if (!Number.isFinite(x + y + view.metersPerPixel()) || !view.pick(615, 405)) throw new Error("相机投影失效");
+    } finally {
+      delete canvas.clientWidth;
+      delete canvas.clientHeight;
+    }
+  });
+  await page.setViewportSize({ width: 1370, height: 900 });
+  await page.waitForFunction(() => sb.view.viewportWidth === 1370 && sb.view.viewportHeight === 900);
   // 在可交互的地图中心选择一栋可驻守、可摧毁的建筑，避开单位面板。
   const candidates = Array.from({ length: info.buildings.count }, (_, i) => buildings.building(i))
     .filter(b => b?.canEnterNow && b.gameDestructible && buildings.garrisonAt(b.x, b.y)?.idx === b.idx)
@@ -69,9 +87,15 @@ try {
   assert.ok(hit, "找不到可直接点击的建筑");
   await page.locator('#toolBtns [data-t="unit"]').click();
   await page.locator('#unitList [data-id="57"]').click();
+  await page.evaluate(() => {
+    const motion = sb.overlay.motion, land = motion.land.bind(motion);
+    window.landings = [];
+    motion.land = marks => { land(marks); window.landings.push(...marks.map(m => [m.id, motion.lift(m.id)])); };
+  });
   await page.mouse.click(hit.cx, hit.cy);
   const infantry = await page.evaluate(() => sb.editor.planning.observe().marks[0]);
   assert.equal(infantry.unitId, 57);
+  assert.deepEqual(await page.evaluate(() => window.landings), [[infantry.id, 1]]);
   const snap = local.query({ type: "snap", unitId: 57, point: [hit.x, hit.y] });
   assert.equal(infantry.roof, snap.roof);
   assert.deepEqual(infantry.pts, [point(...snap.p)]);
@@ -123,6 +147,7 @@ try {
   await page.locator("#undoBtn").click();
   local.execute({ type: "undo" });
   await check(false);
+  assert.deepEqual(await page.evaluate(() => window.landings), [[infantry.id, 1]]);
   console.log("浏览器与 Node 驻楼、改装、拆楼和撤销已验证，准备刷新");
   await page.reload({ waitUntil: "domcontentloaded" });
   await page.waitForFunction(() => window.sb?.view.hf && document.getElementById("loading").hidden);

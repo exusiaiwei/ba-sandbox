@@ -43,11 +43,11 @@ interface SelectionHost {
   idle(): boolean;
   select(ids: string[], dragging?: boolean): void;
   preview(marks: Mark[], delta: Point): void;
-  move(marks: Mark[], delta: Point, dragId: string): void;
+  move(marks: Mark[], delta: Point, dragId: string): boolean;
 }
 
 export function bindUnitSelection(host: SelectionHost) {
-  const { view, overlay, tools, editor, catalog } = host;
+  const { view, overlay, tools, editor } = host;
   const canvas = view.canvas;
   const labels = document.getElementById("labels")!;
   const box = document.getElementById("unitBox")!;
@@ -57,15 +57,20 @@ export function bindUnitSelection(host: SelectionHost) {
   let drag: { id: string; key: string; pointer: number; x: number; y: number; collapse: boolean;
     moved: boolean; origins: Mark[]; delta?: Point } | undefined;
 
-  let frame = 0;
+  let previewPending = false;
+  view.onFrameStart(() => {
+    if (!previewPending) return;
+    previewPending = false;
+    if (drag?.delta) host.preview(drag.origins, drag.delta);
+  });
+
   function endPreview() {
-    cancelAnimationFrame(frame);
-    frame = 0;
+    previewPending = false;
     overlay.previewDrag([]);
   }
 
   function valid(origins: Mark[]) {
-    return editor.writable && !editor.inReplay && origins.every(m => {
+    return editor.writable && editor.unitToolsEnabled && origins.every(m => {
       const current = editor.get(m.id);
       return current?.type === "unit" && m.unitId === current.unitId && current.map === m.map &&
         current.pts[0][0] === m.pts[0][0] && current.pts[0][1] === m.pts[0][1];
@@ -90,14 +95,21 @@ export function bindUnitSelection(host: SelectionHost) {
       overlay.board.highlight(new Set());
     }
     const moved = drag?.moved;
-    if (moved) endPreview();
+    if (drag?.moved) {
+      overlay.motion.cancel(drag.origins);
+      endPreview();
+    }
     start = drag = down = last = undefined;
-    if (moved && !editor.inReplay) host.select(overlay.selectedIds);
+    if (moved && editor.unitToolsEnabled) host.select(overlay.selectedIds);
     return active;
   }
 
+  editor.onChange(() => {
+    if (drag && !valid(drag.origins)) cancel();
+  });
+
   labels.addEventListener("pointerdown", e => {
-    if (!e.isPrimary || e.button !== 0 || editor.inReplay) return;
+    if (!e.isPrimary || e.button !== 0 || !editor.unitToolsEnabled) return;
     const id = overlay.board.target(e);
     if (id === undefined) return;
     if (tools.tool === "eraser") return void editor.remove([id]);
@@ -115,7 +127,7 @@ export function bindUnitSelection(host: SelectionHost) {
       last = undefined;
       return host.select([...visible()].filter(k => {
         const other = editor.get(k);
-        return other && sameLoadout(mark, other, catalog);
+        return other && sameLoadout(mark, other, host.catalog);
       }));
     }
     last = { id, time: e.timeStamp };
@@ -128,7 +140,7 @@ export function bindUnitSelection(host: SelectionHost) {
   // 在相机控件之前只截获空闲状态的 Shift 左键，绘图和回放仍走原来的输入规则。
   canvas.addEventListener("pointerdown", e => {
     last = down = undefined;
-    if (!e.isPrimary || e.button !== 0 || editor.inReplay || !host.idle()) return;
+    if (!e.isPrimary || e.button !== 0 || !editor.unitToolsEnabled || !host.idle()) return;
     if (!e.shiftKey) {
       down = [e.clientX, e.clientY];
       return;
@@ -163,14 +175,12 @@ export function bindUnitSelection(host: SelectionHost) {
       last = undefined;
       d.moved = true;
       host.select(overlay.selectedIds, true);
+      overlay.motion.pick(d.origins);
     }
     const anchor = d.origins.find(m => m.id === d.id)!.pts[0];
     d.delta = [p[0] - anchor[0], p[1] - anchor[1]];
     // 拖动只在本帧预览最新位置。松手再一次性写入文档、同步和撤销历史。
-    if (!frame) frame = requestAnimationFrame(() => {
-      frame = 0;
-      if (drag === d && d.delta) host.preview(d.origins, d.delta);
-    });
+    previewPending = true;
   });
 
   addEventListener("pointerup", e => {
@@ -182,18 +192,21 @@ export function bindUnitSelection(host: SelectionHost) {
       if (Math.hypot(right - left, bottom - top) >= 4) {
         const hit = visible(left, top, right, bottom);
         if (append) for (const id of overlay.selectedIds) hit.add(id);
-        host.select([...hit]);
+        if (hit.size || overlay.selectedIds.length) host.select([...hit]);
       }
     } else if (drag?.pointer === e.pointerId) {
       const d = drag;
       drag = undefined;
       if (d.moved) {
         endPreview();
-        if (d.delta && valid(d.origins)) host.move(d.origins, d.delta, d.key);
-        if (!editor.inReplay) host.select(overlay.selectedIds);
+        if (d.delta && valid(d.origins) && host.move(d.origins, d.delta, d.key)) {
+          const moved = d.origins.map(m => editor.get(m.id)).filter((m): m is Mark => !!m);
+          overlay.motion.land(moved);
+        } else overlay.motion.cancel(d.origins);
+        if (editor.unitToolsEnabled) host.select(overlay.selectedIds);
       } else if (d.collapse && editor.get(d.id)?.type === "unit") host.select([d.id]);
     } else if (down && Math.hypot(e.clientX - down[0], e.clientY - down[1]) < 4) {
-      host.select([]);
+      if (overlay.selectedIds.length) host.select([]);
     }
     down = undefined;
   });

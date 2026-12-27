@@ -1,9 +1,10 @@
 import { appearanceController, getAppearance, type Appearance } from "../appearance.ts";
+import type { FieldPalette } from "../board/field-palette.ts";
 
 type Part = keyof Appearance;
 export type Selection = readonly Part[];
 interface Host {
-  refreshBoard(finishChanged: boolean): void;
+  refreshBoard(finishChanged: boolean, paletteChanged: boolean): void;
   refreshEffects(): void;
   refreshVegetation(): void;
 }
@@ -32,6 +33,7 @@ async function readPack(part: Part, signal: AbortSignal) {
 /** 开发期入口。外观只属于当前页面，重绘时始终使用最新地图、录像和选区。 */
 export function bindAppearance(host: Host) {
   const events = new AbortController();
+  const fieldListeners = new Set<() => void>();
   const controller = appearanceController((next, previous) => {
     if (!equal(next.shell, previous.shell)) {
       const root = document.documentElement;
@@ -39,7 +41,11 @@ export function bindAppearance(host: Host) {
       root.style.setProperty("--shell-accent", next.shell.accent);
       root.style.setProperty("--shell-radius", next.shell.radius + "px");
     }
-    if (!equal(next.board, previous.board)) host.refreshBoard(next.board.finish !== previous.board.finish);
+    if (!equal(next.board, previous.board)) {
+      const paletteChanged = next.board.fieldPalette !== previous.board.fieldPalette;
+      host.refreshBoard(next.board.finish !== previous.board.finish, paletteChanged);
+      if (paletteChanged) fieldListeners.forEach(fn => fn());
+    }
     if (!equal(next.effects, previous.effects)) host.refreshEffects();
     if (!equal(next.vegetation, previous.vegetation)) host.refreshVegetation();
   });
@@ -52,7 +58,27 @@ export function bindAppearance(host: Host) {
   if (import.meta.hot) import.meta.hot.dispose(() => events.abort());
   return {
     current: getAppearance,
-    use: (parts: Selection) => controller.switchTo(signal => Promise.all(parts.map(part => readPack(part, signal)))),
+    onFieldChange(fn: () => void) {
+      fieldListeners.add(fn);
+      return () => fieldListeners.delete(fn);
+    },
+    setFieldPalette(fieldPalette: FieldPalette) {
+      const current = getAppearance();
+      return controller.switchTo(async () => [{
+        schema: 1, id: "local", revision: "field", ...current, board: { ...current.board, fieldPalette },
+      }]);
+    },
+    use: (parts: Selection) => controller.switchTo(async signal => {
+      const packs = await Promise.all(parts.map(part => readPack(part, signal)));
+      // 单独试验树木或面板时保留比较中的配色。棋子包可以显式指定自己的配色。
+      const fieldPalette = getAppearance().board.fieldPalette;
+      const board = packs.find(pack => pack.board);
+      if (!board) packs.push({ schema: 1, id: "local", revision: "field", board: { fieldPalette } });
+      else if (typeof board.board === "object" && !Array.isArray(board.board) && Object.keys(board.board).length) {
+        board.board = { fieldPalette, ...board.board };
+      }
+      return packs;
+    }),
   };
 }
 

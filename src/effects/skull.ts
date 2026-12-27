@@ -31,15 +31,15 @@ export class SkullLayer {
   draw<T extends Loss>(view: View, losses: readonly T[], time: number, colorOf: (loss: T) => string) {
     if (!losses.length && !this.pool.length) return;
     let count = 0;
-    const { clientWidth, clientHeight } = view.canvas;
+    const { viewportWidth, viewportHeight } = view;
     const size = Math.max(18, 25 - view.metersPerPixel() * 1.8) * getAppearance().effects.scale;
     for (const k of losses) {
       const age = time - k.t;
       const { x, y } = k;
       if (age < 0 || age >= LIFE_MS || !view.hf?.inside(x, y)) continue;
       const p = view.project(x, y);
-      if (!p.visible || p.x < -size || p.x > clientWidth + size ||
-          p.y < -size || p.y > clientHeight + size * 3 + 24) continue;
+      if (!p.visible || p.x < -size || p.x > viewportWidth + size ||
+          p.y < -size || p.y > viewportHeight + size * 3 + 24) continue;
       let el = this.pool[count++];
       if (!el) {
         el = document.createElement("span");
@@ -51,12 +51,14 @@ export class SkullLayer {
       // 与兵牌错开，等大上浮。暂停、回拖只依赖录像时钟。
       const rise = 1 - (1 - Math.min(1, age / 620)) ** 3;
       const lift = 22 + size * (.55 + .99 * rise + .62 * age / LIFE_MS);
-      el.hidden = false;
+      if (el.hidden) el.hidden = false;
       el.style.color = colorOf(k);
       el.style.opacity = String(Math.min(1, (age + 40) / 140, (LIFE_MS - age) / 650));
       el.style.transform = `translate(${p.x}px,${p.y - lift}px) scale(${size / 48})`;
     }
-    for (let i = count; i < this.pool.length; i++) this.pool[i].hidden = true;
+    for (let i = count; i < this.pool.length; i++) {
+      if (!this.pool[i].hidden) this.pool[i].hidden = true;
+    }
   }
 
   clear() {

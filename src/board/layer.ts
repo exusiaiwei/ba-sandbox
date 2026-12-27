@@ -137,10 +137,10 @@ export class BoardLayer<Id extends string | number> {
       piece.update({ inRow: false });
       el.classList.remove("roof-member", "roof-lead", "roof-stacked", "roof-named", "roof-shared");
       el.style.removeProperty("--roof-name-span");
+      el.style.removeProperty("--stack-idx");
+      delete el.dataset.roofKey;
     }
     el.classList.toggle("roof-solo", solo);
-    delete el.dataset.roofKey;
-    el.style.removeProperty("--stack-idx");
     const point = piece.measure(compact, solo).selectionPoint;
     this.projected.set(el, { item, x: x + point.x, y: y + point.y, stacked: false });
   }
@@ -170,11 +170,11 @@ export class BoardLayer<Id extends string | number> {
         item, x: (folded ? x : px) + selection.x, y: (folded ? y + layout.slots[0].y : py) + selection.y,
         stacked: slot.stack > 0,
       });
-      el.classList.remove("roof-solo");
-      el.classList.add("roof-member");
+      el.classList.toggle("roof-solo", false);
+      el.classList.toggle("roof-member", true);
       el.classList.toggle("roof-lead", slot.index === 0);
       el.classList.toggle("roof-stacked", slot.stack > 0);
-      el.dataset.roofKey = key;
+      if (el.dataset.roofKey !== key) el.dataset.roofKey = key;
       const span = names?.get(slot.index);
       el.classList.toggle("roof-named", span !== undefined);
       el.classList.toggle("roof-shared", !!span);

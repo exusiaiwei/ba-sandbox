@@ -38,8 +38,8 @@ try {
     const board = new BoardLayer(root, repaint);
     const overlay = { board, selectedIds: [] };
     bindUnitSelection({
-      overlay, view: { canvas: document.querySelector("canvas") }, tools: {}, idle: () => true,
-      editor: { get: id => ({ id, type: "unit", color: "own", unitId: id === "1" ? 1 : 0 }) },
+      overlay, view: { canvas: document.querySelector("canvas"), onFrameStart() {} }, tools: {}, idle: () => true,
+      editor: { unitToolsEnabled: true, onChange() {}, get: id => ({ id, type: "unit", color: "own", unitId: id === "1" ? 1 : 0 }) },
       catalog: { unitDef: () => ({}) }, select: ids => { overlay.selectedIds = ids; },
     });
     window.selection = () => overlay.selectedIds;

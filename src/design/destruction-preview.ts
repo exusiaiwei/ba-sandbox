@@ -1,9 +1,10 @@
 import type { View } from "../view.ts";
 import { iconTint } from "../icons.ts";
-import { LABEL_COLORS } from "../replay-colors.ts";
+import { getFieldPalette } from "../appearance.ts";
 import { SkullLayer } from "../effects/skull.ts";
 import { MotionLayer } from "../effects/motion.ts";
 import { SmokeLayer } from "../effects/smoke.ts";
+import { NuclearLayer, NUCLEAR_MS } from "../effects/nuclear.ts";
 import { FireLayer } from "../effects/fire.ts";
 import { DESTRUCTION_MS, EffectsLayer } from "../effects/layer.ts";
 
@@ -22,19 +23,21 @@ export function setupDestructionPreview(host: PreviewHost, root: HTMLElement) {
   let fire: FireLayer | undefined;
   let motion: MotionLayer | undefined;
   let smoke: SmokeLayer | undefined;
+  let nuclear: NuclearLayer | undefined;
   const play = root.querySelector<HTMLButtonElement>("[data-fx-play]")!;
   const restart = root.querySelector<HTMLButtonElement>("[data-fx-restart]")!;
   const slider = root.querySelector<HTMLInputElement>("[data-fx-seek]")!;
   const time = root.querySelector<HTMLElement>("[data-fx-time]")!;
   const rate = root.querySelector<HTMLButtonElement>("[data-fx-rate]")!;
-  slider.max = String(DESTRUCTION_MS);
+  const duration = () => kind.value === "nuclear" ? NUCLEAR_MS : DESTRUCTION_MS;
   let sample: { hf: NonNullable<View["hf"]>; x: number; z: number } | undefined;
   let playing = false, age = 0, speed = 1, last = 0;
 
   function sync() {
+    slider.max = String(duration());
     slider.value = String(age);
     time.textContent = (age / 1000).toFixed(2) + " s";
-    play.textContent = !sample || age === DESTRUCTION_MS ? "试放" : playing ? "暂停" : "继续";
+    play.textContent = !sample || age === duration() ? "试放" : playing ? "暂停" : "继续";
     restart.disabled = !sample;
   }
 
@@ -50,6 +53,8 @@ export function setupDestructionPreview(host: PreviewHost, root: HTMLElement) {
     motion = undefined;
     smoke?.dispose();
     smoke = undefined;
+    nuclear?.dispose();
+    nuclear = undefined;
     sync();
     view.requestRender();
   }
@@ -64,7 +69,9 @@ export function setupDestructionPreview(host: PreviewHost, root: HTMLElement) {
       sample = { hf, x, z };
       // 微缩林缘近景，适当右移演示中心，避开左侧设计面板。
       const offset = view.canvas.clientWidth > 830 ? 34 : 0;
-      view.flyTo({ mode: "3d", t: [x - offset, z - 22], o: [0, 124, 177] }, true);
+      view.flyTo(kind.value === "nuclear"
+        ? { mode: "3d", t: [x - offset * 10, z - 300], o: [0, 930, 1740] }
+        : { mode: "3d", t: [x - offset, z - 22], o: [0, 124, 177] }, true);
     }
     age = ms;
     playing = run;
@@ -83,24 +90,32 @@ export function setupDestructionPreview(host: PreviewHost, root: HTMLElement) {
     if (!available || view.hf !== sample.hf) return stop();
     if (playing) {
       const now = performance.now();
-      if (last) age = Math.min(DESTRUCTION_MS, age + (now - last) * speed);
+      if (last) age = Math.min(duration(), age + (now - last) * speed);
       last = now;
-      if (age === DESTRUCTION_MS) playing = false;
+      if (age === duration()) playing = false;
       sync();
       if (playing) view.requestRender();
     }
     const { x, z, hf } = sample;
     const ground = hf.meshHeight(x, z) * view.exag;
+    if (kind.value === "nuclear") {
+      nuclear ??= new NuclearLayer(view.scene);
+      nuclear.begin();
+      nuclear.draw(x, ground, z, age, 208, view.mode);
+      nuclear.end();
+      return;
+    }
+    const colors = getFieldPalette().labels;
     if (kind.value === "skull") {
       skulls.draw(view, [
-        { x: x - 20, y: z, t: 0, color: LABEL_COLORS.player },
-        { x, y: z, t: 0, color: LABEL_COLORS.allies[0] },
-        { x: x + 20, y: z, t: 0, color: LABEL_COLORS.enemies[0] },
+        { x: x - 20, y: z, t: 0, color: colors.player },
+        { x, y: z, t: 0, color: colors.allies[0] },
+        { x: x + 20, y: z, t: 0, color: colors.enemies[0] },
       ], age, k => iconTint(k.color));
       return;
     }
     if (kind.value === "burst") {
-      skulls.draw(view, [{ x, y: z, t: 0 }], age, () => iconTint(LABEL_COLORS.enemies[0]));
+      skulls.draw(view, [{ x, y: z, t: 0 }], age, () => iconTint(colors.enemies[0]));
       layer.draw([{ kind: "destruction", seed: 208, x, z, ground, atMs: 0 }], age, view.mode);
       return;
     }
@@ -149,7 +164,7 @@ export function setupDestructionPreview(host: PreviewHost, root: HTMLElement) {
   });
 
   kind.onchange = () => { stop(); seek(0, true, true); };
-  play.onclick = () => seek(age === DESTRUCTION_MS ? 0 : age, !playing, age === DESTRUCTION_MS);
+  play.onclick = () => seek(age === duration() ? 0 : age, !playing, age === duration());
   restart.onclick = () => seek(0, true, true);
   rate.onclick = () => {
     speed = speed === 1 ? .5 : 1;
@@ -164,10 +179,10 @@ export function setupDestructionPreview(host: PreviewHost, root: HTMLElement) {
     example(id: string) {
       if (!Array.from(kind.options).some(option => option.value === id)) return;
       kind.value = id;
-      seek(id === "burst" ? 240 : id === "fire" ? 55 : ["vehicle", "wake", "rotor", "smoke"].includes(id) ? 2310 : 920, false);
+      seek(id === "nuclear" ? 2820 : id === "burst" ? 240 : id === "fire" ? 55 : ["vehicle", "wake", "rotor", "smoke"].includes(id) ? 2310 : 920, false);
     },
     preview(paused = false) {
-      if (!sample || age === DESTRUCTION_MS) seek(paused ? 240 : 0, !paused);
+      if (!sample || age === duration()) seek(paused ? 240 : 0, !paused);
     },
   };
 }

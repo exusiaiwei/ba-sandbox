@@ -5,8 +5,8 @@
 /* 断箭战术沙盘 — 全幅悬浮指挥台布局（Operate 模式，4px 间距基数） */
 :root {
   --bg: #111210;
-  --team-0: #0023da;
-  --team-1: #e52c23;
+  --team-0: var(--planning-blue, #0023da);
+  --team-1: var(--planning-red, #e52c23);
   --surface: rgb(22 27 27 / 94%);
   --surface-solid: #171c1c;
   --surface-2: #202627;
@@ -455,14 +455,14 @@ button:disabled { opacity: 0.36; cursor: default; }
 }
 .lbl.waypoint, .lbl.ringCenter {
   translate: -50% -50%; border-radius: 50%; width: 18px; height: 18px;
-  display: grid; place-items: center; background: #101413; color: white; font-size: 11px;
-  box-shadow: 0 0 0 1px #1119; border: 2px solid var(--c);
+  display: grid; place-items: center; background: #101815; color: var(--text); font-size: 11px;
+  box-shadow: 0 0 0 1px #0e1a18aa, inset 0 1px 2px #fff3; border: 2px solid var(--c);
 }
 .lbl.waypoint.start, .lbl.ringCenter { width: 10px; height: 10px; }
 .lbl.routeEta {
-  padding: 4px 8px; border-left: 3px solid var(--c);
-  border-radius: 4px; background: #101413ed; font-size: 12px; font-weight: 650;
-  box-shadow: var(--shadow-hud); font-variant-numeric: tabular-nums;
+  padding: 4px 8px; border: 1px solid var(--line); border-left: 2px solid var(--c);
+  border-radius: var(--r-sm); background: var(--panel-bg); font-size: 12px; font-weight: 650;
+  box-shadow: var(--shadow-hud); font-variant-numeric: tabular-nums; line-height: 1.4; color: var(--text);
 }
 .lbl.routeEta small { display: block; color: #d3d8d6; font-size: 11px; font-weight: 500; }
 
@@ -1145,6 +1145,21 @@ button:disabled { opacity: 0.36; cursor: default; }
   background: var(--team);
   border-color: color-mix(in srgb, var(--team), white 64%);
   color: #fff;
+}
+.lbl.cap.medallion, .lbl.spawn.enamel {
+  --face: color-mix(in srgb, var(--c) 72%, #101417);
+  --lip: color-mix(in srgb, var(--c) 72%, #fff1d2);
+  background: linear-gradient(165deg, #fff5dc29, transparent 46%, #07120f25), var(--face);
+  border: 1.5px solid var(--lip);
+  color: #fff9e9;
+  text-shadow: 0 1px 1.5px #111914b3;
+  box-shadow: inset 0 1px 0 #fff7dc4a, inset 0 -1px 1px #0e171c52, 0 0 0 1px #121a19c7,
+    0 1.5px 0 1px #151c1bc2, 0 2px 3px #0c120f66;
+}
+.lbl.cap.medallion:not(.c0):not(.c1) {
+  --face: #322e24;
+  --lip: var(--c);
+  color: color-mix(in srgb, var(--c) 72%, #fff1dd);
 }
 .lbl.spawn {
   width: 20px; height: 20px; margin: -10px 0 0 -10px; border-radius: 4px; font-size: 11px; font-weight: 700;
@@ -1886,7 +1901,7 @@ body.replay-mode #hintBtn { bottom: 19px; }
   border-radius: 50%;
 }
 .rp-cap-strip .cd.c0 { background: var(--team-0); }
-.rp-cap-strip .cd.cn { background: #ffe08a; }
+.rp-cap-strip .cd.cn { background: var(--neutral-cap, #ffe08a); }
 .rp-cap-strip .cd.c1 { background: var(--team-1); }
 
 .rp-clear-filter {
@@ -2194,7 +2209,7 @@ body.brief {
 #rpActivity b {
   position: absolute; top: 0; left: 50%; width: 5px; height: 5px;
   transform: translateX(-50%) rotate(45deg);
-  background: color-mix(in srgb, var(--team, #ffd074), white 26%);
+  background: color-mix(in srgb, var(--team, var(--neutral-cap, #ffd074)), white 26%);
   box-shadow: 0 0 0 1px var(--bg);
 }
 .rp-scrub-wrap:has(#rpScrub:disabled) #rpActivity { cursor: help; }

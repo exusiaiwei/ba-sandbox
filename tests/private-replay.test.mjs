@@ -153,7 +153,7 @@ test("切换阵营时复用补给点徽标，并刷新已显示的颜色", t => 
   Object.assign(replay, {
     replay: { players: new Map() }, frame: { displayUnits: [], supplies: [{ supply, points: 90 }] },
     showSupplies: true, teamView: "all", filterPlayerId: null, skulls: { draw() {} },
-    view: { hf: {}, canvas: { clientWidth: 200, clientHeight: 200 }, metersPerPixel: () => 1,
+    view: { hf: {}, viewportWidth: 200, viewportHeight: 200, metersPerPixel: () => 1,
       project: () => ({ x: 70, y: 50, visible: true }) },
     board: { beginFrame() {}, endFrame() {} }, labelPool: new Map(), supplyPool: new Map(),
     labelRoot: { appendChild() {} },
@@ -238,7 +238,7 @@ test("回放绘制按图层和点亮结果更新实例，退出清空烟幕、�
       ax: 10, ay: 10, ae: 2, bx: 90, by: 90, be: 3, team: 0, ageMs: 20 }],
     missiles: [{ track: { netId: 99, team: 1, clientId: 3 }, x: 10, y: 10, elev: 20, px: 20, py: 20, pe: 21 }],
   };
-  const replay = { unitByNetId: new Map([[7, track], [8, { netId: 8, team: 1 }]]) };
+  const replay = { header: {}, shots: [], missiles: [], unitByNetId: new Map([[7, track], [8, { netId: 8, team: 1 }]]) };
   const active = { ...layers, showTracers: true };
   meshes.draw(hf, crossfire, replay, active);
   const fire = meshes.group.getObjectByName("replay-fire").children;
@@ -257,7 +257,7 @@ test("回放绘制按图层和点亮结果更新实例，退出清空烟幕、�
   const bound = { ...track, ...trackDefinitions({ unitDef: tank, resolve: tank }, 1),
     spawnMs: 0, despawnMs: 8000, t: [0], x: [10], y: [10], yaw: [0], elev: [0], garrison: [] };
   const ap = { ...crossfire.shots[0].shot, weaponSlot: 11 };
-  const duel = { unitByNetId: new Map([[7, bound], [8, { ...bound, netId: 8, team: 1, x: [535] }]]), shots: [ap] };
+  const duel = { ...replay, unitByNetId: new Map([[7, bound], [8, { ...bound, netId: 8, team: 1, x: [535] }]]), shots: [ap] };
   const cannon = { ...crossfire, displayUnits: [], missiles: [], shots: [{ ...crossfire.shots[0], shot: ap }] };
   meshes.draw(hf, cannon, duel, active);
   assert.equal(fire[0].count, 3); // 炮口亮芯、火焰和一条曳光，去掉原有的通用炮线
@@ -274,7 +274,7 @@ test("回放绘制按图层和点亮结果更新实例，退出清空烟幕、�
   const launcher = { ...track, ...trackDefinitions({ unitDef: gun, resolve: gun }, 1),
     spawnMs: 0, despawnMs: 8000, t: [0], x: [10], y: [10], yaw: [0], elev: [0], garrison: [] };
   const shot = { t: 1500, shooterNetId: 7, targetNetId: 0, weaponSlot: 931, gx: 1800, gy: 110 };
-  const battery = { unitByNetId: new Map([[7, launcher]]), shots: [shot] };
+  const battery = { ...replay, unitByNetId: new Map([[7, launcher]]), shots: [shot] };
   const launch = { ...crossfire, displayUnits: [], missiles: [],
     shots: [{ ...crossfire.shots[0], shot, ageMs: 500 }] };
   meshes.draw(hf, launch, battery, active);
@@ -290,8 +290,20 @@ test("回放绘制按图层和点亮结果更新实例，退出清空烟幕、�
   }
   meshes.draw(hf, flight, battery, active);
   assert.ok(artillery.some(m => m.count > 0));
+  const cruise = { ...replay, missiles: [{ ammoId: 453, clientId: 2, netId: 91, spawnMs: 1200, despawnMs: 4000,
+    terminal: { x: 15, y: 29, elev: 0, reason: 1 } }] };
+  meshes.draw(hf, { ...flight, tMs: 3999 }, cruise, active);
+  assert.equal(meshes.group.getObjectByName("replay-nuclear"), undefined);
+  meshes.draw(hf, flight, cruise, { ...active, team: 1, visible: () => false });
+  const cloud = meshes.group.getObjectByName("replay-nuclear").children;
+  assert.ok(cloud.some(m => m.count));
+  for (const opts of [{ showTracers: false }, { filterPlayerId: 9 }, { siteVersion: undefined }]) {
+    meshes.draw(hf, flight, cruise, { ...active, ...opts });
+    assert.ok(cloud.every(m => !m.count));
+  }
   meshes.draw(hf, frame, {}, layers);
   meshes.clear();
+  assert.equal(meshes.group.getObjectByName("replay-nuclear"), undefined);
   assert.equal(meshes.group.getObjectByName("replay-artillery"), undefined);
   assert.equal(meshes.group.getObjectByName("replay-fire"), undefined);
   assert.equal(meshes.group.visible, false);

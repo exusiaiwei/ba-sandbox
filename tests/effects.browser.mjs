@@ -36,7 +36,10 @@ try {
   assert.ok(early.width < 26);
   const baseline = await page.evaluate(() => [sb.view.getCam(), sb.editor.planning.observe().marks]);
   const toggle = async variant => {
-    await page.click("[data-part=effects]");
+    // 回放战报占用展示间的位置，热切换仍走同一个外观控制器。
+    if (await page.evaluate(() => sb.replay.active)) {
+      await page.evaluate(v => sbAppearance.use(v === "classic" ? ["effects"] : []), variant);
+    } else await page.click("[data-part=effects]");
     await page.waitForFunction(v => !!sb.view.scene.getObjectByName("destruction:" + v), variant);
   };
   await toggle("classic");
@@ -78,8 +81,16 @@ try {
       ?.children[k === "wake" ? 1 : 0].count > 0, kind);
   }
   assert.equal(await page.locator("#stage > .kill-skull").count(), 0);
+  await page.selectOption("[data-fx-kind]", "nuclear");
+  await page.locator("[data-fx-seek]").evaluate(slider => {
+    slider.value = "7240";
+    slider.dispatchEvent(new Event("input"));
+  });
+  assert.equal(await page.textContent("[data-fx-time]"), "7.24 s");
+  await page.waitForFunction(() => sb.view.scene.getObjectByName("replay-nuclear")?.children.some(m => m.count > 0));
   await page.setInputFiles("#replayFile", fileURLToPath(new URL("./fixtures/black-coast.synthetic.replay.zip", import.meta.url)));
   await page.waitForFunction(() => sb.replay.isPrivate && !sb.replay.pending && document.querySelector("[data-fx-play]").disabled);
+  assert.equal(await page.evaluate(() => !!sb.view.scene.getObjectByName("replay-nuclear")), false);
   assert.equal(await page.evaluate(() => !!sb.view.scene.getObjectByName("destruction:burst")), false);
   assert.equal(await page.locator("#rpPickTable, #rpUnitFile, #rpRevisions, #rpEnvironment").count(), 0);
   assert.equal(await page.evaluate(() => sb.replay.binding.raw), null);
@@ -112,6 +123,8 @@ try {
   await skull.waitFor();
   assert.deepEqual(await counts(), [0, 0]); // 视野外只有公开的击毁标记
   const enamel = await page.inputValue("#iconSel") === "enamel";
+  assert.equal((await tint()).player, "rgb(244, 78, 64)"); // 开发版的初始亮釉
+  await page.evaluate(() => sbAppearance.setFieldPalette("classic"));
   const enemy = await tint();
   assert.equal(enemy.player, enamel ? "rgb(223, 79, 66)" : "rgb(229, 44, 35)");
   if (enamel) {

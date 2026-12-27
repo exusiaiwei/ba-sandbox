@@ -1,0 +1,23 @@
+/* 进入真实录像后，样本面板让位给战报。 */
+body.replay-mode #designGallery { display: none; }
+body:has(#unitPanel:not([hidden])) :is(#designGallery, .dg-enamel-map) { display: none; }
+body.replay-mode #labels:has(.manual) { z-index: 4; }
+.rp-colors.dg-unit-finish { grid-template-columns: auto 1fr; padding: 0; border: 0; }
+.rp-colors.dg-replay-enamel[hidden], .rp-colors.dg-unit-finish[hidden] { display: none; }
+.rp-colors.dg-replay-enamel {
+  grid-template-columns: auto 24px minmax(0, 1fr) 24px 78px;
+  gap: 5px;
+  padding-block: 6px;
+}
+.dg-replay-enamel button {
+  height: 26px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  color: var(--text);
+  background: var(--surface-2);
+  font-size: 17px;
+  line-height: 1;
+}
+.dg-replay-enamel button:last-child { color: var(--accent); font-size: 11px; }
+.dg-replay-enamel button:hover { border-color: var(--line-brass); background: var(--brass-btn-bg); }

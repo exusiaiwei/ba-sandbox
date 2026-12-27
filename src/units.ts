@@ -1,6 +1,7 @@
 // 单位库、改装解析与射程。数据见 scripts/build_units.py；距离都是引擎单位（和地图坐标一致），显示时乘 UI_SCALE。
 import type { AirLaunch } from "./cruise.ts";
 import type { FlightAmmo } from "./flight.ts";
+import type { Mark } from "./scene-contract.ts";
 import type { HeightField } from "./heightfield.ts";
 import { HELICOPTER_ALTITUDE, helicopterEye } from "./helicopter.ts";
 
@@ -415,6 +416,18 @@ export function unitRings(u: UnitDef): Ring[] {
   return rings.sort((a, b) => a.r - b.r);
 }
 
+/** 手摆高度（引擎米）。兵模、详情和通视共用，实录飞行高度由轨迹给出。 */
+export const ALTITUDE = { heli: HELICOPTER_ALTITUDE, plane: { low: 80, high: 120 } };
+
+export function altitudeOf(u: UnitDef, m: Mark, hf: HeightField | null): number {
+  if (u.type === "Helicopter") {
+    const mode = m.alt ?? "low";
+    return hf?.helicopterAltitude(...m.pts[0], mode) ?? ALTITUDE.heli[mode];
+  }
+  if (u.type === "Plane") return ALTITUDE.plane[m.alt ?? "high"];
+  return 0;
+}
+
 /**
  * 观察者离地高度：
  * - 驻楼步兵直接使用游戏实测的 BuildingSegmentComponent.ShootPosition（高层楼配显式高层观察点，中低楼及残骸退回碰撞盒中点）
@@ -427,20 +440,19 @@ export function observer(
   garrison = true,
   alt?: number,
   garrisonEye?: number,
-): { eye: number; inBuilding: boolean } | null {
+): { eye: number; inBuilding: boolean } {
   const base = u.type === "Helicopter"
     ? helicopterEye(alt ?? hf.helicopterAltitude(...p, "low"), u.h)
     : alt ?? eyeHeight(u);
-  if (base === null) return null;
   if (u.type === "Infantry" && garrison && garrisonEye !== undefined && garrisonEye > 0) {
     return { eye: Math.max(base, garrisonEye), inBuilding: true };
   }
   return { eye: base, inBuilding: false };
 }
 
-/** 视野计算用的眼高（米）：直升机按悬停高度算，飞机不算 */
-export function eyeHeight(u: UnitDef): number | null {
-  if (u.type === "Plane") return null;
+/** 视野计算用的眼高（米），未指定飞行档位时取默认高度 */
+export function eyeHeight(u: UnitDef): number {
+  if (u.type === "Plane") return ALTITUDE.plane.high;
   if (u.type === "Helicopter") return helicopterEye(HELICOPTER_ALTITUDE.low, u.h);
   return Math.max(1.6, u.h || 2);
 }

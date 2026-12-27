@@ -1,0 +1,34 @@
+#rpFieldPalette {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  padding: 5px 8px;
+  gap: 3px;
+  border-bottom: 1px solid var(--line);
+}
+#rpFieldPalette button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0;
+  font-size: 11px;
+  color: var(--muted);
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: transparent;
+}
+#rpFieldPalette button:hover { color: var(--text); background: var(--surface-2); }
+#rpFieldPalette button[aria-pressed=true] {
+  color: var(--accent);
+  border-color: var(--line-brass);
+  background: var(--brass-btn-bg);
+}
+#rpFieldPalette i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  margin-right: 7px;
+  background: var(--blue);
+  box-shadow: 0 0 0 1px #101412, 7px 0 var(--red);
+}

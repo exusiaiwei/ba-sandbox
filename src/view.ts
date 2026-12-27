@@ -233,6 +233,7 @@ export class View {
   private uniforms: Record<string, THREE.IUniform> | null = null;
   private dirty = true;
   private atFit = false;
+  private frameStartHooks: ((time: number) => void)[] = [];
   private frameHooks: (() => void)[] = [];
   private beforeHooks: (() => void)[] = [];
   readonly sun = new THREE.DirectionalLight(0xfff1dc, 2.4);
@@ -271,8 +272,9 @@ export class View {
     new ResizeObserver(() => this.resize()).observe(el);
     this.resize();
     let lastT = performance.now();
-    const loop = () => {
+    const loop = (time = performance.now()) => {
       requestAnimationFrame(loop);
+      for (const f of this.frameStartHooks) f(time);
       const now = performance.now(), dt = Math.min(now - lastT, 1000);
       lastT = now;
       if (this.panKeys.size && this.hf) this.stepWasdPan(dt);
@@ -305,6 +307,11 @@ export class View {
 
   requestRender() {
     this.dirty = true;
+  }
+
+  /** 读取本帧最新输入与回放时钟，在判断是否重绘前提交，避免独立 RAF 排在绘制后面。 */
+  onFrameStart(f: (time: number) => void) {
+    this.frameStartHooks.push(f);
   }
 
   onFrame(f: () => void) {
@@ -366,9 +373,18 @@ export class View {
     };
   }
 
+  // 与相机、渲染器同步的 CSS 像素。棋子投影时读 DOM 会迫使浏览器
+  // 在每次写入名牌样式后立即重算样式，尤其是平移整场回放时。
+  private cssWidth = 1;
+  private cssHeight = 1;
+  get viewportWidth() { return this.cssWidth; }
+  get viewportHeight() { return this.cssHeight; }
+
   private resize() {
     const w = this.el.clientWidth, h = this.el.clientHeight;
     if (!w || !h) return;
+    this.cssWidth = w;
+    this.cssHeight = h;
     this.renderer.setSize(w, h);
     this.persp.aspect = w / h;
     this.persp.updateProjectionMatrix();
@@ -379,7 +395,7 @@ export class View {
   }
 
   private setOrthoFrustum() {
-    const w = this.el.clientWidth || 1, h = this.el.clientHeight || 1;
+    const w = this.cssWidth, h = this.cssHeight;
     const span = this.hf ? Math.max(this.hf.H, this.hf.W * (h / w)) * 0.55 : 5000;
     this.ortho.top = span;
     this.ortho.bottom = -span;
@@ -724,7 +740,7 @@ export class View {
   /** 屏幕坐标（相对画布）→ 地图坐标 */
   pick(sx: number, sy: number): [number, number] | null {
     if (!this.hf) return null;
-    const w = this.canvas.clientWidth, h = this.canvas.clientHeight;
+    const w = this.cssWidth, h = this.cssHeight;
     const ndc = new THREE.Vector2((sx / w) * 2 - 1, -(sy / h) * 2 + 1);
     const ray = new THREE.Raycaster();
     ray.setFromCamera(ndc, this.camera);
@@ -737,13 +753,13 @@ export class View {
   project(x: number, y: number, lift = 0): { x: number; y: number; visible: boolean } {
     const h = this.hf ? this.hf.meshHeight(x, y) : 0;
     const v = new THREE.Vector3(x, (h + lift) * this.exag, y).project(this.camera);
-    const w = this.canvas.clientWidth, hh = this.canvas.clientHeight;
+    const w = this.cssWidth, hh = this.cssHeight;
     return { x: (v.x + 1) * 0.5 * w, y: (1 - v.y) * 0.5 * hh, visible: v.z > -1 && v.z < 1 };
   }
 
   /** 视野中心附近每个屏幕像素约多少米 */
   metersPerPixel(): number {
-    const h = this.canvas.clientHeight || 1;
+    const h = this.cssHeight;
     if (this.mode === "2d") return (this.ortho.top - this.ortho.bottom) / this.ortho.zoom / h;
     const d = this.persp.position.distanceTo(this.controls.target);
     return (2 * d * Math.tan(THREE.MathUtils.degToRad(this.persp.fov / 2))) / h;

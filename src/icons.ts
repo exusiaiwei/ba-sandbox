@@ -1,5 +1,6 @@
 // public/game 下的珐琅母版与经典标牌都可选。无挂载时使用内置北约军标。
-import { getAppearance } from "./appearance.ts";
+import { getAppearance, getFieldPalette } from "./appearance.ts";
+import { ORIGINAL_MARKS } from "./board/field-palette.ts";
 import { mapTabletopColor } from "./board/enamel.ts";
 import { EnamelIcons, readEnamelIndex, type IconPalette } from "./board/enamel-icons.ts";
 import { renderAsset } from "./render-assets";
@@ -29,9 +30,10 @@ export let iconMode: IconMode = "nato";
 let labelRoot: string | undefined;
 let loadSequence = 0;
 
-/** 依附于剪影的图形沿用同一玩家色板，经典剪影和军标保留游戏色。 */
+/** 依附于剪影的图形沿用同一玩家色板。 */
 export function iconTint(hex: string): string {
-  return iconMode === "enamel" && iconPalette === "tabletop" ? mapTabletopColor(hex) : hex;
+  if (iconMode !== "enamel") return hex;
+  return iconPalette === "tabletop" ? mapTabletopColor(hex) : getFieldPalette().original(hex);
 }
 
 /** 标牌名统一规则，和 scripts/extract_labels.py 的 label_key 一致 */
@@ -123,13 +125,15 @@ function maskClass(key: string) {
 }
 
 /** 明确选择军标时不加载剪影。缺少单个母版时先查原标牌，再使用军标。 */
-export function unitIcon(u: UnitDef, color: MarkColor, size = 22, customHex?: string): string {
-  if (iconMode === "nato") return symbolSVG(u, color, size, customHex);
+export function unitIcon(u: UnitDef, color: MarkColor, size = 22, customHex?: string,
+  finish = getAppearance().board.finish): string {
+  if (iconMode === "nato") return symbolSVG(u, color, size, customHex ?? (getFieldPalette().classic ? undefined : COLORS[color]?.hex));
   const k = labelKey(u.label);
   const w = Math.round(size * 2.4), h = Math.round(size * 1.25);
   const hex = customHex ?? COLORS[color]?.hex ?? "#fff";
   if (iconMode === "enamel" && enamel?.keys.has(k)) {
-    return enamel.icon(k, hex, w, h, iconPalette, getAppearance().board.finish, () => symbolSVG(u, color, size, hex, true));
+    const tint = iconPalette === "original" ? (customHex ? getFieldPalette().original(customHex) : ORIGINAL_MARKS[color]) : hex;
+    return enamel.icon(k, tint, w, h, iconPalette, finish, () => symbolSVG(u, color, size, tint, true));
   }
   if (labels?.has(k)) {
     return `<span class="gl ${maskClass(k)}${darkLabel(hex) ? " dark" : ""}" style="--gc:${hex};width:${w}px;height:${h}px"></span>`;

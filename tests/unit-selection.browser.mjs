@@ -82,18 +82,33 @@ export async function checkUnitSelection(page) {
     await pointer.move(x, y);
     await pointer.down();
     const element = await page.locator('#labels [data-id="a"]').elementHandle();
+    await pointer.move(x + 2, y + 1);
+    assert.equal(await page.evaluate(() => sb.overlay.motion.active), false);
     await pointer.move(x + 85, y + 100, { steps: 4 });
     await page.waitForFunction(x => document.querySelector('#labels [data-id="a"]').getBoundingClientRect().right > x + 60, x);
+    await page.waitForFunction(() => sb.overlay.motion.lift("a") === 1);
+    assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll("#labels .piece-moving")].map(e => e.dataset.id).sort()), ["a", "b"]);
+    assert.ok(await element.evaluate(el => {
+      const box = el.querySelector(".ms").getBoundingClientRect();
+      const icon = el.querySelector(".ms > *").getBoundingClientRect();
+      const mini = sb.minis.minis.get("a");
+      return Math.abs(box.y + box.height / 2 - icon.y - icon.height / 2 - 5) < .15 &&
+        (sb.view.mode === "3d" ? mini.body.position.y > 0 : !mini.body.position.y);
+    }));
     assert.deepEqual(await marks(), original, "预览期间不应写入共享方案");
     assert.ok(await element.evaluate(el => el.isConnected), "不反复挂载剪影");
     await key.press("Escape");
     await pointer.up();
+    await page.waitForFunction(() => !document.querySelector("#labels .piece-moving"));
+    assert.equal(await page.evaluate(() => sb.overlay.motion.active), false);
     assert.deepEqual(await marks(), original);
     await pointer.move(x, y);
     await pointer.down();
     await pointer.move(x + 85, y + 100, { steps: 4 });
     await pointer.up();
     const moved = await marks();
+    await page.waitForFunction(() => !sb.overlay.motion.active);
+    assert.equal(await page.locator("#labels .piece-moving").count(), 0);
     assert.notDeepEqual(moved[0].pts, original[0].pts);
     assert.deepEqual(moved.slice(2), original.slice(2));
     for (const axis of [0, 1]) {
@@ -126,6 +141,27 @@ export async function checkUnitSelection(page) {
     assert.deepEqual(await selected(), ["a"]);
     assert.ok(await page.locator("#unitCard").isVisible());
     await key.press("Escape");
+    assert.deepEqual(await selected(), []);
+    const idleFrame = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await idleFrame();
+    await pointer.move(...await center("a"));
+    await pointer.down();
+    await pointer.move(x + 95, y + 120, { steps: 3 });
+    await idleFrame();
+    assert.ok(await page.evaluate(() => !!sb.overlay.dragMark("a") && !sb.overlay.motion.active));
+    await key.press("Escape");
+    await pointer.up();
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    await idleFrame();
+    await pointer.move(...await center("a"));
+    await pointer.down();
+    await pointer.move(x + 60, y + 100, { steps: 3 });
+    await page.waitForFunction(() => sb.overlay.motion.lift("a") === 1, undefined, { timeout: 5000 });
+    // 协作时另一端在拖动期间删掉该单位。无需等到下一次鼠标移动才清预览。
+    await page.evaluate(() => sb.editor.remove(["a"]));
+    assert.ok(await page.evaluate(() => !sb.overlay.dragMark("a") && !sb.overlay.motion.active));
+    await pointer.up();
     assert.deepEqual(await selected(), []);
     console.log(mode, "框选、追加、双击、编组拖动、转向、复制删除、撤销、只读与选区失效通过");
   }

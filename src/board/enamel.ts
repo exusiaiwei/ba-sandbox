@@ -1,5 +1,13 @@
 // 微缩珐琅标牌三通道母版（R=等宽抽壳骨线, G=连续空腔釉权, B=精细度自适应外墨边）前端实时染色参考实现。
 
+export const ENAMEL_FINISHES = [
+  "engraved", "airy", "bright-bone", "m1-soft", "ivory-token", "painted", "cloisonne", "white-bone",
+  "glaze-thin", "glaze-medium", "glaze-rich",
+  "ivory-wire", "porcelain-rim", "porcelain-wash",
+] as const;
+export type EnamelFinish = typeof ENAMEL_FINISHES[number];
+export const GLAZE_STRENGTH = { "glaze-thin": .15, "glaze-medium": .30, "glaze-rich": .55 } as const;
+
 export interface EnamelRenderConfig {
   /** 纯黑紧包边不透明度（0..1），定稿 0.97 */
   rimOpacity: number;
@@ -106,59 +114,190 @@ export function boostDarkPreservingChroma(c: RGB): RGB {
   return { r: Math.round(nr * 255), g: Math.round(ng * 255), b: Math.round(nb * 255) };
 }
 
-/**
- * 将 208×108 三通道标准母版（RGBA ImageData：R=bone, G=glaze, B=halo）合成为最终染好色的 RGBA ImageData。
- */
+const engravedFinishes = {
+  engraved: ENGRAVED, airy: AIRY,
+  "bright-bone": { rimOpacity: .98, rimTight: .24, glazeAlpha: .8, glazeTint: .42, boneLift: .2 },
+};
+
+interface Coat { color: RGB; alpha: number }
+interface Recipe {
+  rim: RGB;
+  opacity: (halo: number) => number;
+  // 透釉由空腔权重决定浓度，实心漆随高度变化。两者都保留母版原有的细孔。
+  glaze?: (weight: number) => Coat;
+  row(t: number): { line: RGB; fill?: Coat; wash?: Coat; innerRim?: RGB; openLine?: RGB };
+}
+
+function edge(start: number, span: number, opacity: number) {
+  return (halo: number) => {
+    const u = Math.max(0, Math.min(1, (halo - start) / span));
+    return u * u * (3 - 2 * u) * opacity;
+  };
+}
+
+function recipe(base: RGB, finish: EnamelFinish | EnamelRenderConfig): Recipe {
+  const lum = base.r * .299 + base.g * .587 + base.b * .114;
+  const pure = boostDarkPreservingChroma(base);
+  const light = (k: number) => mixRgb(pure, WARM_IVORY, k);
+  const dark = (k: number) => mixRgb(pure, DARK_INK, k);
+  switch (finish) {
+    case "glaze-thin":
+    case "glaze-medium":
+    case "glaze-rich": {
+      // 精雕的黑边和分级底釉不变。只在有釉的部位罩一层手涂漆，骨线少量跟随顶光。
+      const engraved = recipe(base, "engraved");
+      const painted = recipe(base, "painted");
+      const strength = GLAZE_STRENGTH[finish];
+      return {
+        ...engraved,
+        row(t) {
+          const brush = painted.row(t);
+          return {
+            line: mixRgb(engraved.row(t).line, brush.line, strength * .35),
+            wash: { color: brush.fill!.color, alpha: strength },
+          };
+        },
+      };
+    }
+    case "m1-soft": {
+      const vivid = mixRgb(base, WARM_IVORY, lum < 50 ? .44 : lum < 95 ? .24 : lum < 140 ? .1 : 0);
+      const top = mixRgb(vivid, WARM_IVORY, lum > 165 ? .12 : .3);
+      const bottom = mixRgb(vivid, WARM_IVORY, lum > 165 ? 0 : .14);
+      return {
+        rim: DARK_INK, opacity: h => h * .93,
+        glaze: w => ({
+          color: mixRgb(DARK_INK, vivid, Math.min(.55, w * .62) * (lum > 140 ? .72 : 1)),
+          alpha: Math.min(.92, .72 + w * .22),
+        }),
+        row: t => ({ line: mixRgb(top, bottom, t) }),
+      };
+    }
+    case "ivory-token": {
+      const top = light(.12), bottom = dark(.28), ink = dark(.52);
+      return {
+        rim: DARK_INK, opacity: edge(.06, .34, .88),
+        row(t) {
+          const ivory = mixRgb({ r: 253, g: 249, b: 237 }, { r: 214, g: 203, b: 180 }, t);
+          return { line: ink, openLine: ivory, fill: { color: ivory, alpha: .98 }, innerRim: mixRgb(top, bottom, t) };
+        },
+      };
+    }
+    case "ivory-wire":
+    case "porcelain-rim":
+    case "porcelain-wash": {
+      // 白瓷用队色勾出细节，细小开放线也要保留颜色。彩边款把队色移到外缘。
+      const rimmed = finish === "porcelain-rim", washed = finish === "porcelain-wash";
+      const top = rimmed ? { r: 242, g: 235, b: 217 } : WARM_IVORY;
+      const shade = rimmed ? { r: 195, g: 184, b: 164 } : { r: 222, g: 212, b: 193 };
+      const ridge = light(.10), foot = dark(washed ? .32 : .21);
+      return {
+        rim: DARK_INK, opacity: rimmed ? edge(.07, .35, .91) : edge(.22, .58, .96),
+        row(t) {
+          const ivory = mixRgb(top, shade, t);
+          const wire = mixRgb(ridge, foot, t);
+          const body = washed ? mixRgb(ivory, pure, .22 + .13 * t) : ivory;
+          return {
+            line: rimmed ? mixRgb(ivory, dark(.48), .66) : wire,
+            fill: { color: body, alpha: .98 },
+            innerRim: rimmed ? wire : washed ? dark(.25) : undefined,
+            openLine: rimmed ? mixRgb(ivory, WARM_IVORY, .24) : wire,
+          };
+        },
+      };
+    }
+    case "painted": {
+      const bronze = { r: 28, g: 24, b: 19 };
+      const top = light(.28), shade = mixRgb(pure, bronze, .38);
+      const brush = light(.54), wash = dark(.62);
+      return {
+        rim: bronze, opacity: edge(.16, .68, .98),
+        row(t) {
+          const body = t < .45 ? mixRgb(top, pure, t / .45) : mixRgb(pure, shade, (t - .45) / .55);
+          const line = t < .36 ? mixRgb(body, brush, .62) : mixRgb(body, wash, .48);
+          return { line, fill: { color: body, alpha: .98 } };
+        },
+      };
+    }
+    case "cloisonne": {
+      const top = light(.24), bottom = dark(.26), ridge = light(.56), foot = light(.34);
+      return {
+        rim: BLACK_RIM, opacity: edge(.22, .66, .96),
+        row: t => ({ line: mixRgb(ridge, foot, t), fill: { color: mixRgb(top, bottom, t ** 1.1), alpha: .96 } }),
+      };
+    }
+    case "white-bone": {
+      const top = dark(.12), bottom = dark(.44);
+      const silver = mixRgb(WARM_IVORY, pure, .2), foot = mixRgb(WARM_IVORY, pure, .32);
+      return {
+        rim: dark(.56), opacity: edge(.24, .62, .95),
+        row: t => ({ line: mixRgb(silver, foot, t), fill: { color: mixRgb(top, bottom, t), alpha: .94 } }),
+      };
+    }
+  }
+  const cfg = typeof finish === "string" ? engravedFinishes[finish] : finish;
+  const top = light(lum > 165 ? cfg.boneLift * .45 : cfg.boneLift);
+  const bottom = light(lum > 165 ? 0 : cfg.boneLift * .35);
+  return {
+    rim: BLACK_RIM, opacity: edge(cfg.rimTight, Math.max(.18, .88 - cfg.rimTight), cfg.rimOpacity),
+    glaze: w => ({
+      color: mixRgb(DARK_INK, pure, Math.min(.65, w * cfg.glazeTint * 1.45) * (lum > 145 ? .68 : 1)),
+      alpha: Math.min(.95, cfg.glazeAlpha * .78 + w * cfg.glazeAlpha * .28),
+    }),
+    row: t => ({ line: mixRgb(top, bottom, t) }),
+  };
+}
+
+/** 同一份 CV v2 母版只解码一次。所有工艺共用通道、阈值与合成顺序。 */
 export function renderEnamelMaster(
   srcData: Uint8ClampedArray,
   w: number,
   h: number,
   hex: string,
-  cfg: EnamelRenderConfig = ENGRAVED,
+  finish: EnamelFinish | EnamelRenderConfig = ENGRAVED,
   useTabletopPalette = true,
 ): Uint8ClampedArray {
   const dst = new Uint8ClampedArray(w * h * 4);
   const base = hexToRgb(useTabletopPalette ? mapTabletopColor(hex) : hex);
-  const lum = base.r * 0.299 + base.g * 0.587 + base.b * 0.114;
-  const pure = boostDarkPreservingChroma(base);
-
-  const topLift = lum > 165 ? cfg.boneLift * 0.45 : cfg.boneLift;
-  const botLift = lum > 165 ? 0 : cfg.boneLift * 0.35;
-  const lineTop = mixRgb(pure, WARM_IVORY, topLift);
-  const lineBot = mixRgb(pure, WARM_IVORY, botLift);
-  const brightScale = lum > 145 ? 0.68 : 1.0;
-  const spanRim = Math.max(0.18, 0.88 - cfg.rimTight);
+  const paint = recipe(base, finish);
+  const rim = Float64Array.from({ length: 256 }, (_, i) => paint.opacity(i / 255));
+  const glaze = paint.glaze;
+  const coats = glaze && Array.from({ length: 256 }, (_, i) => glaze(i / 255));
+  const inner = edge(.34, .44, .98);
 
   for (let y = 0; y < h; y++) {
     const t = y / Math.max(1, h - 1);
-    const lineC = mixRgb(lineTop, lineBot, t);
+    const { line, fill, wash, innerRim, openLine } = paint.row(t);
     const row = y * w;
     for (let x = 0; x < w; x++) {
       const o = (row + x) * 4;
       const bone = srcData[o] / 255;
-      const glaze = srcData[o + 1] / 255;
-      const halo = srcData[o + 2] / 255;
-
-      // 1. 锐利纯黑紧包边
-      const u = Math.max(0, Math.min(1, (halo - cfg.rimTight) / spanRim));
-      let a = u * u * (3 - 2 * u) * cfg.rimOpacity;
-      let r = BLACK_RIM.r * a;
-      let g = BLACK_RIM.g * a;
-      let b = BLACK_RIM.b * a;
-
-      // 2. 三级连续空腔釉面（小孔洞 glaze≈0 自动透暗空）
-      if (glaze > 0.04) {
-        const gs = Math.min(0.65, glaze * cfg.glazeTint * 1.45) * brightScale;
-        const gc = mixRgb(DARK_INK, pure, gs);
-        const ga = Math.min(0.95, cfg.glazeAlpha * 0.78 + glaze * cfg.glazeAlpha * 0.28);
+      const weight = srcData[o + 1], halo = srcData[o + 2];
+      const filled = weight / 255 > .04;
+      let a = rim[halo];
+      let r = paint.rim.r * a, g = paint.rim.g * a, b = paint.rim.b * a;
+      if (innerRim && (halo / 255 - .34) / .44 > .01) {
+        const ra = inner(halo / 255);
+        r = innerRim.r * ra + r * (1 - ra);
+        g = innerRim.g * ra + g * (1 - ra);
+        b = innerRim.b * ra + b * (1 - ra);
+        a = ra + a * (1 - ra);
+      }
+      if (filled) {
+        const { color: gc, alpha: ga } = fill ?? coats![weight];
         r = gc.r * ga + r * (1 - ga);
         g = gc.g * ga + g * (1 - ga);
         b = gc.b * ga + b * (1 - ga);
         a = ga + a * (1 - ga);
+        if (wash) {
+          r += (wash.color.r - r) * wash.alpha;
+          g += (wash.color.g - g) * wash.alpha;
+          b += (wash.color.b - b) * wash.alpha;
+          a += (1 - a) * wash.alpha;
+        }
       }
 
-      // 3. 顶层等宽纯正原色骨线
       if (bone > 0.01) {
+        const lineC = !filled && openLine ? openLine : line;
         const ba = Math.min(1, bone);
         r = lineC.r * ba + r * (1 - ba);
         g = lineC.g * ba + g * (1 - ba);

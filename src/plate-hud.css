@@ -39,7 +39,8 @@
   will-change: transform;
   transition: opacity 130ms ease;
 }
-.lbl.unit {
+.lbl.unit { cursor: grab; transform-origin: 0 0; --plate-lift: 0px; }
+.lbl.unit:not(.manual) {
   --pw: 54px;
   --ph: 28px;
   --clasp-w: 64px;
@@ -47,8 +48,6 @@
   --flank-l: -12px;
   --flank-r: 66px;
   --nm-size: 11px;
-  cursor: grab;
-  transform-origin: 0 0;
 }
 .lbl.unit.preview {
   opacity: 0.72;
@@ -108,6 +107,22 @@
 }
 :is(.rlbl, .lbl.unit):is(.sel, .in-box) .ms:has(.gl) {
   filter: drop-shadow(0 1px 0 #070a09) drop-shadow(0 3.5px 4px rgba(4, 7, 6, 0.86));
+}
+/* 只动 .ms 内的画面。点击区、黄铜角标、名称和驻楼占位留在投影点。 */
+@media (prefers-reduced-motion: no-preference) {
+  .lbl.unit.piece-moving { z-index: 7; }
+  .lbl.unit.piece-moving .ms > * {
+    pointer-events: none;
+    transform-origin: center;
+    transform: translateY(calc(-5px * var(--piece-rise)))
+      scale(calc(1 + .064 * var(--piece-rise)), calc(1 + .088 * var(--piece-rise)));
+  }
+  .lbl.unit.piece-moving .ms,
+  .lbl.unit.piece-moving .ms:has(.gl) {
+    transition: none;
+    filter: drop-shadow(0 1px 0 #070a09)
+      drop-shadow(0 calc(3.5px + 5.5px * var(--piece-rise)) calc(4px + 1.5px * var(--piece-rise)) rgba(4, 7, 6, .76));
+  }
 }
 .rlbl.fire:not(.critical-stress) .ms:has(.gl) {
   filter: drop-shadow(0 0.9px 0 #070a09) drop-shadow(0 0 2.5px rgba(253, 224, 71, 0.72)) drop-shadow(0 1.8px 2.2px rgba(4, 7, 6, 0.78));
@@ -212,7 +227,7 @@
   transition: width 160ms ease, background 160ms ease;
 }
 
-/* 标牌以下沿定位。部件损伤只画在血条上方，保持名称和缩略模式的高度不变。 */
+/* 基础位置供旧样式对照，实录棋子默认使用下方的四个固定槽位。 */
 :is(.rlbl, .lbl.unit) .mc-crits {
   position: absolute;
   inset: 0;
@@ -250,6 +265,47 @@
   color: #FF2E24;
   filter: drop-shadow(0 0 1.8px rgba(255, 42, 31, 0.58)) drop-shadow(0 1px 1.1px rgba(0, 0, 0, 0.85));
 }
+
+/* 沿用原有 5px 名称间距，再让出 9px。空槽也不改变名称、投影和选区。 */
+:root[data-crit-position="below"] .rlbl:not(.piece-side) .nm {
+  transform: translateY(9px);
+}
+/* 驻楼名称原本绝对定位在 16px 留白里。缩略牌悬停时沿用收名时的 5px 高度。 */
+:root[data-crit-position="below"] .rlbl:is(.roof-member,.roof-solo):not(.piece-side) .nm {
+  top: calc(100% - 2px);
+  bottom: auto;
+  transform: none;
+}
+:root[data-crit-position="below"] .rlbl.compact:not(.piece-side,.roof-member,.roof-solo):hover {
+  padding-bottom: 5px;
+}
+:root[data-crit-position="below"] .rlbl.compact:not(.piece-side,.roof-member,.roof-solo):hover .nm {
+  position: absolute;
+  top: 100%;
+  margin: 0;
+  width: max-content;
+}
+:root[data-crit-position="below"] .rlbl:not(.piece-side) .mc-crits {
+  inset: 100% auto auto 50%;
+  translate: -50% 1px;
+  display: grid;
+  grid-template-columns: repeat(4, 12.5px);
+}
+:root[data-crit-position="below"] .rlbl:not(.piece-side) .mc-crit {
+  position: static;
+  translate: none;
+  height: 12px;
+  grid-row: 1;
+}
+:root[data-crit-position="below"] .rlbl:not(.piece-side) .mc-crit svg {
+  width: 10.5px;
+  height: 10.5px;
+}
+/* 损坏数量改变时，幸存的图标保留原位。 */
+:root[data-crit-position="below"] .rlbl:not(.piece-side) .mc-aim  { grid-column: 1; }
+:root[data-crit-position="below"] .rlbl:not(.piece-side) .mc-load { grid-column: 2; }
+:root[data-crit-position="below"] .rlbl:not(.piece-side) .mc-opt  { grid-column: 3; }
+:root[data-crit-position="below"] .rlbl:not(.piece-side) .mc-mob  { grid-column: 4; }
 
 /* 左右两翼战术状态微图标：左翼林中隐蔽，右翼随车补给 / 热诱 / 弹药耗尽（立于黄铜选中扣外侧，零重叠） */
 :is(.rlbl, .lbl.unit) .mc-flank-l,

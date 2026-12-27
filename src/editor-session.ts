@@ -1,16 +1,18 @@
 // 工具事件转换为场景命令。编辑器不拥有标记、事务或撤销栈。
-import { createPlanningSession } from "./planning-session.ts";
+import { createPlanningSession, validateUnit } from "./planning-session.ts";
 import { createScenario } from "./scenario.ts";
 import type { HeightField } from "./heightfield.ts";
 import type { Environment } from "./environment.ts";
 import type { MapData } from "./maps.ts";
 import type { Mark, MarkPatch, MarkUpdate, PlanningSession, Scenario, ScenarioCommand } from "./scene-contract.ts";
 import type { Store } from "./store.ts";
+import type { UnitCatalog } from "./units.ts";
 
 type Documents = Pick<Store, "sceneId" | "sceneStorage" | "shared" | "onChange" | "onDocChange" | "setSceneFrozen">;
 
 export class EditorSession {
   private readonly documents: Documents;
+  private readonly replayCatalog?: () => UnitCatalog;
   private site?: { map: MapData; environment: Environment; buildingData?: ArrayBuffer; terrain?: HeightField };
   private plan?: PlanningSession;
   private privateNotes?: Scenario;
@@ -21,7 +23,8 @@ export class EditorSession {
   private byId = new Map<string, Mark>();
   private previous?: readonly Mark[];
 
-  constructor(documents: Documents) {
+  constructor(documents: Documents, replayCatalog?: () => UnitCatalog) {
+    this.replayCatalog = replayCatalog;
     this.documents = documents;
     documents.onDocChange(() => this.invalidate());
     documents.onChange(() => {
@@ -35,6 +38,7 @@ export class EditorSession {
   }
 
   get privateReplay() { return !!this.privateNotes; }
+  get unitToolsEnabled() { return !this.inReplay || (this.privateReplay && !!this.replayCatalog); }
   get writable() { return this.privateReplay || this.documents.sceneStorage.writable; }
   get inReplay() { return this.privateReplay || !!this.documents.shared; }
 
@@ -64,7 +68,20 @@ export class EditorSession {
   }
 
   enterReplay(map: string, id: string = crypto.randomUUID()) {
-    this.privateNotes = createScenario({ id, map, annotations: true });
+    // 仅本机试摆。手摆单位与画笔共用内存批注和撤销栈，不修改录像、规划或房间文档。
+    const catalog = this.replayCatalog;
+    this.privateNotes = createScenario({
+      id, map, annotations: !catalog,
+      validate: catalog ? (mark, placing) => {
+        if (mark.route || mark.type === "rubble") throw new Error("回放批注不能改变地形或规划机动路线");
+        if (mark.type !== "unit") return;
+        validateUnit(mark, catalog());
+        if (placing && this.site) {
+          const [w, h] = this.site.map.info.size;
+          if (mark.pts.some(([x, y]) => x < 0 || y < 0 || x > w || y > h)) throw new Error("标记坐标超出地图范围");
+        }
+      } : undefined,
+    });
     this.documents.setSceneFrozen(true);
     this.invalidate();
     this.changed();

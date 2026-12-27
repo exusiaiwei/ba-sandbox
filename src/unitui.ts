@@ -1,14 +1,14 @@
 // 单位库面板、单位卡片、单位图标的拖动与选择。
-import { formatDist, VIEWSHED_PRESETS, type Overlay, type ViewshedPreset } from "./overlay";
+import { formatDist, sightPresets, VIEWSHED_PRESETS, type Overlay, type ViewshedPreset } from "./overlay";
 import { COLORS } from "./mark-colors.ts";
 import type { Mark, MarkColor } from "./scene-contract.ts";
 import type { EditorSession } from "./editor-session";
 import type { Tools } from "./tools";
 import { bindUnitSelection, shiftedUnits } from "./unit-selection";
 import { unitIcon } from "./icons";
-import { CAT_ORDER, CAT_ZH, eyeHeight, hasCustomMods, NATION_ZH, specName, type UnitCatalog, type UnitDef } from "./units";
-import { altitudeOf } from "./minis";
-import type { BuildingHit } from "./scenery";
+import { altitudeOf, CAT_ORDER, CAT_ZH, hasCustomMods, NATION_ZH, specName, type UnitCatalog, type UnitDef } from "./units";
+import type { BuildingHit, Scenery } from "./scenery";
+import { snapInfantry } from "./planning-session";
 import { UI_ICONS } from "./ui-icons";
 import { statIconSvg } from "./game-icons";
 import type { View } from "./view";
@@ -21,9 +21,13 @@ function esc(s: string) {
 
 export class UnitUI {
   private catalog!: UnitCatalog;
+  get activeCatalog() { return this.catalog; }
+  onSelectUnit?: () => void;
   private pending: number | null = null;
   private continuous = false;
-  private opts: { rings: boolean; viewshed: boolean; preset: ViewshedPreset } = { rings: true, viewshed: true, preset: "dual" };
+  private planOpts = { rings: true, viewshed: true, preset: "dual" as ViewshedPreset };
+  private noteOpts = { ...this.planOpts };
+  private get opts() { return this.editor.inReplay ? this.noteOpts : this.planOpts; }
   cancelGesture = () => false;
   garrisonInfo: ((m: Mark) => BuildingHit | null) | null = null;
   /** 待放单位变化时通知主程序同步输入状态 */
@@ -32,12 +36,17 @@ export class UnitUI {
   onExit: (() => void) | null = null;
   onRoute?: () => void;
 
-  constructor(private view: View, private overlay: Overlay, private editor: EditorSession, private tools: Tools) {}
+  constructor(private view: View, private overlay: Overlay, private editor: EditorSession, private tools: Tools, private scenery: Scenery) {}
 
-  init(catalog: UnitCatalog) {
+  bindCatalog(catalog: UnitCatalog) {
+    if (this.catalog === catalog) return;
+    this.clearPending();
+    const category = $<HTMLSelectElement>("unitCat");
+    const value = category.value;
+    category.options.length = 1;
     this.catalog = catalog;
     $("unitVersion").textContent = catalog.gameVersion;
-    const haveCats = new Set(this.catalog.units.map((u) => u.cat));
+    const haveCats = new Set<string>(this.catalog.units.map((u) => u.cat));
     for (const c of CAT_ORDER) {
       if (!haveCats.has(c)) continue;
       const o = document.createElement("option");
@@ -45,7 +54,13 @@ export class UnitUI {
       o.textContent = CAT_ZH[c] ?? c;
       $("unitCat").appendChild(o);
     }
+    category.value = haveCats.has(value) ? value : "";
     this.fillSpecs();
+    this.renderList();
+  }
+
+  init(catalog: UnitCatalog) {
+    this.bindCatalog(catalog);
     $("unitNation").addEventListener("input", () => this.fillSpecs());
     for (const id of ["unitSearch", "unitNation", "unitCat", "unitSpec"]) $(id).addEventListener("input", () => this.renderList());
     $<HTMLInputElement>("unitCont").addEventListener("change", (e) => {
@@ -56,7 +71,6 @@ export class UnitUI {
       this.clearPending();
       this.onExit?.();
     });
-    this.renderList();
     $("unitList").addEventListener("click", (e) => {
       const el = (e.target as HTMLElement).closest<HTMLElement>(".uitem");
       if (!el) return;
@@ -64,8 +78,9 @@ export class UnitUI {
       this.setPending(this.pending === id ? null : id);
     });
 
+    const ui = this;
     this.cancelGesture = bindUnitSelection({
-      catalog, editor: this.editor, overlay: this.overlay, tools: this.tools, view: this.view,
+      get catalog() { return ui.catalog; }, editor: this.editor, overlay: this.overlay, tools: this.tools, view: this.view,
       idle: () => this.tools.tool === "pan" || (this.tools.tool === "unit" && this.pending === null),
       select: (ids, dragging) => this.select(ids, dragging),
       preview: (marks, delta) => {
@@ -75,6 +90,7 @@ export class UnitUI {
       move: (marks, delta, dragId) => this.editor.updateMany(this.shift(marks, delta, false), dragId),
     });
     this.editor.onTargetChange(() => {
+      this.overlay.motion.clear();
       if (this.overlay.selectedIds.length) this.overlay.select(null);
       this.cancelGesture();
       this.clearPending();
@@ -84,7 +100,7 @@ export class UnitUI {
   }
 
   private members() {
-    if (this.editor.inReplay || !this.editor.writable) return [];
+    if (!this.editor.unitToolsEnabled || !this.editor.writable) return [];
     return this.overlay.selectedIds.map(id => this.editor.get(id))
       .filter((m): m is Mark => m?.type === "unit" && !!this.catalog.unitDef(m.unitId));
   }
@@ -118,6 +134,7 @@ export class UnitUI {
     const copies = this.editor.addMany(entries);
     if (!copies.length) return false;
     this.select(copies.map(m => m.id));
+    this.overlay.motion.land(copies);
     return true;
   }
 
@@ -132,7 +149,7 @@ export class UnitUI {
   }
 
   setPending(id: number | null) {
-    if (this.pending === id || (id !== null && this.editor.inReplay)) return;
+    if (this.pending === id || (id !== null && !this.editor.unitToolsEnabled)) return;
     this.pending = id;
     this.renderList();
     this.updateHint();
@@ -155,11 +172,17 @@ export class UnitUI {
   }
 
   snapById(uid: number, p: [number, number]): { p: [number, number]; roof?: number } {
+    if (this.editor.inReplay) {
+      return this.view.hf && this.catalog.unitDef(uid)?.type === "Infantry"
+        ? snapInfantry(this.view.hf, this.scenery, p) : { p };
+    }
     return this.editor.planning.query({ type: "snap", unitId: uid, point: p });
   }
 
   placed(id: string, keepByKey: boolean) {
     this.select(id);
+    const placed = this.editor.get(id);
+    if (placed) this.overlay.motion.land([placed]);
     if (!this.continuous && !keepByKey) {
       this.clearPending();
       this.onExit?.();
@@ -171,6 +194,7 @@ export class UnitUI {
   }
 
   select(ids: string | readonly string[] | null, dragging = false) {
+    if (ids?.length && this.editor.inReplay) this.onSelectUnit?.();
     this.overlay.select(ids, { ...this.opts, dragging });
     this.renderCard();
   }
@@ -196,7 +220,7 @@ export class UnitUI {
       && (!q || u.name.toLowerCase().includes(q) || (u.baseName?.toLowerCase().includes(q) ?? false)));
     $("unitList").innerHTML = rows
       .map((u) => `<div class="uitem${u.id === this.pending ? " on" : ""}" data-id="${u.id}">
-        <span class="g">${unitIcon(u, "own", 18)}</span>
+        <span class="g">${unitIcon(u, "own", 18, undefined, this.overlay.unitFinish)}</span>
         <span>${esc(u.name)}<small>${NATION_ZH[u.nation] ?? ""} · ${CAT_ZH[u.cat] ?? u.cat} · ${esc(this.specLine(u))}</small></span>
         <span class="c">${u.cost}</span></div>`)
       .join("");
@@ -226,7 +250,8 @@ export class UnitUI {
     }
     const prevScroll = this.lastCardId === id ? card.scrollTop : 0;
     this.lastCardId = id;
-    const u = this.editor.planning.query({ type: "unit", id: m.id });
+    const u = this.editor.inReplay ? this.catalog.resolve(m.unitId!, m.mods) ?? base
+      : this.editor.planning.query({ type: "unit", id: m.id });
     const modded = hasCustomMods(base, m.mods);
     const km = (v: number) => (v > 0 ? formatDist(v) : "—");
     const weapons = u.weapons
@@ -239,20 +264,20 @@ export class UnitUI {
     const colors = (Object.keys(COLORS) as MarkColor[])
       .map((c) => `<button class="swatch${m.color === c ? " on" : ""}" data-color="${c}" title="${COLORS[c].name}"><i style="background:${COLORS[c].hex}"></i></button>`)
       .join("");
-    const canView = eyeHeight(u) !== null;
+    const presets = sightPresets(u);
+    const canView = presets.length > 0;
     const air = altitudeOf(u, m, this.view.hf);
     const heli = u.type === "Helicopter";
     const bld = u.type === "Infantry" ? (this.garrisonInfo?.(m) ?? null) : null;
     const gEye = bld ? (bld.canEnterNow ? bld.eye : 0) : (m.roof && m.roof > 2 ? m.roof : 0);
     const demolishedWreck = u.type === "Infantry" && !!bld && bld.destroyed && !bld.canEnterNow;
-    // 固定翼仅展示预设高度，不参与规划通视。
-    const obs = u.type === "Plane" ? { eye: air, inBuilding: false }
+    const obs = this.editor.inReplay ? this.overlay.sceneObserver(m, u)
       : this.editor.planning.query({ type: "observer", id: m.id });
     const inB = u.type === "Infantry" && gEye > 0;
     const curAlt = m.alt ?? (u.type === "Plane" ? "high" : "low");
-    const presetInfo = VIEWSHED_PRESETS.find((p) => p.id === this.opts.preset) ?? VIEWSHED_PRESETS[0];
-    const presetOpts = VIEWSHED_PRESETS
-      .map((p) => `<option value="${p.id}"${this.opts.preset === p.id ? " selected" : ""}>${esc(p.label)}</option>`)
+    const presetInfo = presets.find((p) => p.id === this.opts.preset) ?? presets[0] ?? VIEWSHED_PRESETS[0];
+    const presetOpts = presets
+      .map((p) => `<option value="${p.id}"${presetInfo.id === p.id ? " selected" : ""}>${esc(p.label)}</option>`)
       .join("");
     let eyeNote = "";
     if (obs?.inBuilding && bld) {
@@ -302,7 +327,7 @@ export class UnitUI {
 
     card.hidden = false;
     card.innerHTML = `<div class="uc-head">
-        <span class="ms">${unitIcon(u, m.color, 18)}</span>
+        <span class="ms">${unitIcon(u, m.color, 18, undefined, this.overlay.unitFinish)}</span>
         <div class="uc-title">
           <div class="uc-title-top"><h3>${esc(u.name)}</h3><span class="uc-cost-pill">${costTxt} 点</span></div>
           <div class="sub" title="${esc(specLine)}">${NATION_ZH[u.nation] ?? ""} · ${CAT_ZH[u.cat] ?? u.cat}${specLine ? ` · ${esc(specLine)}` : ""}</div>
@@ -322,7 +347,7 @@ export class UnitUI {
       <div class="uc-foot">
         <div class="opts">
           <label class="chk"><input type="checkbox" data-opt="rings" ${this.opts.rings ? "checked" : ""}/>射程圈</label>
-          <label class="chk"><input type="checkbox" data-opt="viewshed" ${this.opts.viewshed ? "checked" : ""} ${canView ? "" : "disabled"}/>视野</label>
+          <label class="chk"><input type="checkbox" data-opt="viewshed" ${canView && this.opts.viewshed ? "checked" : ""} ${canView ? "" : "disabled"}/>视野</label>
           ${inB ? `<label class="chk"><input type="checkbox" data-opt="garrison" ${m.garrison ?? true ? "checked" : ""}/>${bld?.destroyed ? "残骸" : "驻楼"}</label>` : ""}
           ${air ? `<span class="seg"><button type="button" data-alt="low" class="${curAlt === "low" ? "on" : ""}">${heli ? "降高" : "低空"}</button><button type="button" data-alt="high" class="${curAlt === "high" ? "on" : ""}">${heli ? "升高" : "高空"}</button></span>` : ""}
           <span class="seg uc-rot-seg"><button type="button" data-rot="1" aria-label="逆时针转向" title="逆时针转 15°（Z）">${UI_ICONS.rotateCcw}</button><button type="button" data-rot="-1" aria-label="顺时针转向" title="顺时针转 15°（X）">${UI_ICONS.rotateCw}</button></span>

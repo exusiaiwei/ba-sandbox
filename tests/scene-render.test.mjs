@@ -25,7 +25,7 @@ const mark = { id: "1", type: "unit", unitId: 1, color: "own", pts: [[1, 1]] };
 const hf = { rules: { rubbleHeight: 2.5 }, meshStep: 10, meshHeight: () => 0, ground: () => 0 };
 function view() {
   return {
-    scene: new Scene(), overlay: new Group(), canvas: { clientWidth: 200, clientHeight: 200 },
+    scene: new Scene(), overlay: new Group(), viewportWidth: 200, viewportHeight: 200,
     onBeforeRender() {}, onResize() {}, onFrame() {}, requestRender() {}, metersPerPixel: () => 1,
   };
 }
@@ -73,6 +73,48 @@ test("同图切换清理旧标牌、选区和临时图元，更新复盘注记�
   overlay.setMarks([mark]);
   assert.equal([...labels][0].title, "Other");
   assert.equal(items().length, 0);
+});
+
+test("移动选中单位复用网格、材质和标签，地形、虚线里程、视野与全新绘制一致", t => {
+  globalThis.document = { createElement: () => ({ style: { setProperty() {} }, remove() {} }) };
+  t.after(() => { delete globalThis.document; });
+  const terrain = { ...hf, meshHeight: (x, y) => 7 * Math.sin(x / 8) + y / 12,
+    viewshed: ([x], eye, optics, opts) => ({
+      rings: 6, ringStep: 8, vis: new Uint8Array(opts.rays * 7).fill(x > 40 ? 1 : 2),
+    }) };
+  function make() {
+    const overlay = new Overlay(view(), { addEventListener() {}, appendChild() {} }, catalog);
+    overlay.setMap(terrain, { caps: [], spawns: [] });
+    return overlay;
+  }
+  const draw = (o, p, fast = true) => o.showReplayUnit(plane, p, 2, false, "#fff",
+    { rings: true, viewshed: true, preset: "dual", fast });
+  const moving = make(), fresh = make();
+  draw(moving, [10, 20]);
+  const [surface, ring] = moving.groups.selection.children;
+  const old = surface.geometry, line = ring.geometry, tag = moving.labels.selection[0];
+  const disposed = t.mock.fn();
+  old.addEventListener("dispose", disposed);
+  draw(moving, [57, 35]);
+  draw(fresh, [57, 35]);
+  assert.equal(moving.groups.selection.children[0].geometry, old);
+  assert.equal(moving.groups.selection.children[1].geometry, line);
+  assert.equal(moving.labels.selection[0], tag);
+  assert.equal(tag.x, fresh.labels.selection[0].x);
+  assert.equal(disposed.mock.callCount(), 0);
+  for (const [i, mesh] of moving.groups.selection.children.entries()) {
+    const expected = fresh.groups.selection.children[i].geometry;
+    for (const [key, attr] of Object.entries(mesh.geometry.attributes)) {
+      assert.deepEqual(attr.array, expected.attributes[key].array, key);
+    }
+  }
+  draw(moving, [57, 35], false);
+  assert.equal(disposed.mock.callCount(), 1);
+  assert.equal(surface.geometry.attributes.position.count, 360 * 7);
+  assert.equal(moving.groups.selection.children[0], surface);
+  moving.clearSelection();
+  assert.equal(moving.groups.selection.children.length, 0);
+  assert.equal(moving.labels.selection.length, 0);
 });
 
 test("模型索引和模板按资源修订共享，晚到的模型不复活，切图时移除飞行垂线和阴影", async t => {
