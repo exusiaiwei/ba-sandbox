@@ -198,8 +198,29 @@ test("回放绘制按图层和点亮结果更新实例，退出清空烟幕、�
   assert.ok(pools.slice(-2).some(m => m.count > 0));
   meshes.draw(hf, frame, replay, { ...active, visibleLoss: () => false });
   assert.ok(pools.slice(-2).every(m => m.count === 0));
+  const gun = () => ({ flight: [{ id: 931, kind: 40, min: 750, max: 2750, velocity: 50, top: 280, accel: 70 }] });
+  const launcher = { ...track, ...trackDefinitions({ unitDef: gun, resolve: gun }, 1),
+    spawnMs: 0, despawnMs: 8000, t: [0], x: [10], y: [10], yaw: [0], elev: [0], garrison: [] };
+  const shot = { t: 1500, shooterNetId: 7, targetNetId: 0, weaponSlot: 931, gx: 1800, gy: 110 };
+  const battery = { unitByNetId: new Map([[7, launcher]]), shots: [shot] };
+  const launch = { ...crossfire, displayUnits: [], missiles: [],
+    shots: [{ ...crossfire.shots[0], shot, ageMs: 500 }] };
+  meshes.draw(hf, launch, battery, active);
+  const artillery = meshes.group.getObjectByName("replay-artillery").children;
+  assert.ok(artillery.every(m => m.count > 0));
+  assert.ok(fire.every(m => !m.count));
+  assert.equal(lines.geometry.drawRange.count, 0); // 不重复绘制旧直线
+  const flight = { ...launch, shots: [], tMs: 4400 };
+  for (const opts of [{ visible: () => false }, { filterPlayerId: 99 }, { matchesCat: () => false },
+    { showTracers: false }, { siteVersion: undefined }]) {
+    meshes.draw(hf, flight, battery, { ...active, ...opts });
+    assert.ok(artillery.every(m => !m.count));
+  }
+  meshes.draw(hf, flight, battery, active);
+  assert.ok(artillery.some(m => m.count > 0));
   meshes.draw(hf, frame, {}, layers);
   meshes.clear();
+  assert.equal(meshes.group.getObjectByName("replay-artillery"), undefined);
   assert.equal(meshes.group.getObjectByName("replay-fire"), undefined);
   assert.equal(meshes.group.visible, false);
   assert.ok(pools.every(m => m.count === 0));

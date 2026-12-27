@@ -756,10 +756,27 @@ def main():
             kinds["heavy"].append(aid)
         elif parts[0] == "Round" and len(parts) > 1 and parts[1].isdigit():
             kinds["heavy" if int(parts[1]) >= 75 else "cannon"].append(aid)
+    # 仅为站点已收录的间射弹生成外观。不能用 Airburst 判定集束弹（如 Copperhead）。
+    indirect = {f["id"] for unit in out for f in unit.get("flight", []) if f["kind"] in (20, 30, 40)}
+    kinds.update(screen=[], cluster=[], thermobaric=[], incendiary=[])
+    burn = []
+    for aid in sorted(indirect):
+        a = ammos[aid]
+        if a["TrajectoryType"] == 40:
+            burn.append([aid, a["BurnTime"]])
+        if a["GenerateSmoke"]:
+            kinds["screen"].append(aid)
+        elif "CLUSTER" in a["FXPreset"]:
+            kinds["cluster"].append(aid)
+        elif a["FXPreset"].endswith("_THERMOBARIC"):
+            kinds["thermobaric"].append(aid)
+        elif a["FXPreset"].endswith("_INCENDIARY"):
+            kinds["incendiary"].append(aid)
     (HERE / "src/effects/ammo.ts").write_text(
         '// 由 scripts/build_units.py 生成，仅用于本站回放的外观。\n'
         f'export const ammoVersion = "{version}";\n'
-        + "".join(f'export const {k} = new Set({json.dumps(v)});\n' for k, v in kinds.items()))
+        + "".join(f'export const {k} = new Set({json.dumps(v)});\n' for k, v in kinds.items())
+        + f'export const rocketBurn = new Map<number, number>({json.dumps(burn)});\n')
     OUT.write_text(json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")))
     print(f"客户端 {version} · {len(visible_ids)} 个可选单位 / {len(out)} 条记录 / {len(specs)} 个专精")
     print(f"{mod_unit_count} 个可改装单位 / {mod_slot_count} 槽位 / {mod_opt_count} 选项 → {OUT.relative_to(HERE)}")
