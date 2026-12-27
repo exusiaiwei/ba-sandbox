@@ -95,6 +95,10 @@
   filter: drop-shadow(0 0.9px 0 #070a09) drop-shadow(0 1.8px 2.2px rgba(4, 7, 6, 0.78));
 }
 
+:is(.rlbl, .lbl.unit) .ms:has(.gl.enamel) {
+  filter: drop-shadow(0 1px 1.4px rgba(4, 6, 5, .72));
+}
+
 /* 选中与开火反馈 */
 :is(.rlbl, .lbl.unit):is(.sel, .in-box) {
   z-index: 6;

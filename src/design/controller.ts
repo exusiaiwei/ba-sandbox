@@ -3,7 +3,7 @@ import { appearanceController, getAppearance, type Appearance } from "../appeara
 type Part = keyof Appearance;
 export type Selection = readonly Part[];
 interface Host {
-  refreshBoard(): void;
+  refreshBoard(finishChanged: boolean): void;
   refreshEffects(): void;
   refreshVegetation(): void;
 }
@@ -39,7 +39,7 @@ export function bindAppearance(host: Host) {
       root.style.setProperty("--shell-accent", next.shell.accent);
       root.style.setProperty("--shell-radius", next.shell.radius + "px");
     }
-    if (!equal(next.board, previous.board)) host.refreshBoard();
+    if (!equal(next.board, previous.board)) host.refreshBoard(next.board.finish !== previous.board.finish);
     if (!equal(next.effects, previous.effects)) host.refreshEffects();
     if (!equal(next.vegetation, previous.vegetation)) host.refreshVegetation();
   });

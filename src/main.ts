@@ -12,7 +12,7 @@ import { UnitUI } from "./unitui";
 import { Minis } from "./minis";
 import { parseRoomKey, Room } from "./room";
 import { RoomChat } from "./chat";
-import { iconMode, initIcons, setIconMode, type IconMode } from "./icons";
+import { iconMode, iconPalette, initIcons, setIconMode, setIconPalette, supportsIcons, type IconMode, type IconPalette } from "./icons";
 import { Overlay } from "./overlay";
 import { planningInputs } from "./scene-inputs";
 import { ReplayPlayer } from "./replay-view";
@@ -457,6 +457,8 @@ if (import.meta.env.DEV) Object.assign(window, { sb: { view, store, editor, mini
 async function start() {
   $("loading").hidden = false;
   const [initial, hasLabels] = await Promise.all([loadSiteEnvironment(), initIcons()]);
+  if (prefs.icons) setIconMode(prefs.icons);
+  if (prefs.iconPalette) setIconPalette(prefs.iconPalette);
   site = initial;
   maps = site.maps;
   unitUI.init(site.catalog);
@@ -470,14 +472,20 @@ async function start() {
   const iconSel = $<HTMLSelectElement>("iconSel");
   iconSel.hidden = !hasLabels;
   $("iconRow").hidden = !hasLabels;
-  if (hasLabels && prefs.icons) setIconMode(prefs.icons);
+  const palette = $<HTMLSelectElement>("iconPalette");
+  for (const opt of iconSel.options) opt.hidden = opt.disabled = !supportsIcons(opt.value as IconMode);
   iconSel.value = iconMode;
-  iconSel.onchange = () => {
+  palette.value = iconPalette;
+  $("paletteRow").hidden = iconMode !== "enamel";
+  iconSel.onchange = palette.onchange = () => {
     setIconMode(iconSel.value as IconMode);
-    savePrefs({ icons: iconMode });
+    setIconPalette(palette.value as IconPalette);
+    $("paletteRow").hidden = iconMode !== "enamel";
+    savePrefs({ icons: iconMode, iconPalette });
     unitUI.refresh();
     replay.refreshIcons();
-    redrawMarks();
+    overlay.refreshAppearance();
+    view.requestRender();
   };
   const sel = $<HTMLSelectElement>("mapSel");
   for (const m of maps) {
@@ -504,9 +512,12 @@ async function start() {
         replay.refreshEffects();
         view.requestRender();
       },
-      refreshBoard() {
+      refreshBoard(finishChanged) {
         overlay.refreshAppearance();
-        replay.refreshAppearance();
+        if (finishChanged) {
+          replay.refreshIcons();
+          unitUI.refresh();
+        } else replay.refreshAppearance();
         view.requestRender();
       },
       refreshVegetation() {

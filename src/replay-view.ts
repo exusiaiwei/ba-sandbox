@@ -379,9 +379,9 @@ export class ReplayPlayer {
   /** 刷新图标样式（如用户切换了游戏标牌 / 北约军标） */
   refreshIcons() {
     if (!this.replay) return;
-    this.clearLabels();
-    if (this.frame) this.placeLabels();
+    this.refreshAppearance();
     if (this.selectedNetId !== null) this.renderUnitCard();
+    if (this.activeTab === "sorties") this.renderDrawer();
   }
 
   /** 地形高差夸张或视角变更后刷新回放 3D 对象高度 */
