@@ -92,7 +92,7 @@ export class ReplayCatalogUI {
     if (missingUnits) issues.push(`${missingUnits} 种单位未识别`);
     if (unmatchedLoadouts) issues.push(`${unmatchedLoadouts} 个单位的配装不完整`);
     const caution = mismatch || !recorded || !env.gameVersion;
-    if (caution) issues.push("不同版本的视野和战报可能有偏差");
+    if (caution) issues.push(mismatch ? "录像版本不同，视野与战报仅供参考" : "录像版本未知，视野与战报仅供参考");
     notice.textContent = issues.join(" · ");
     notice.title = caution ? `录像 ${recorded || "版本未知"}，按游戏 ${version} 的数据估算` : "";
     notice.hidden = !issues.length;

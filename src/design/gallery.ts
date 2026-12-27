@@ -40,15 +40,18 @@ export function setupGallery(control: DesignController, catalog: UnitCatalog, ho
         <button data-part="board">侧排棋子</button>
         <button data-part="vegetation">圆树冠</button>
         <button data-part="shell">象牙面板</button>
-        <button data-part="effects" title="切换回放击毁样式，本机规划时可试放">爆燃</button>
+        <button data-part="effects" title="切换回放击毁样式，本机规划时可试放">经典击毁</button>
       </div>
       <div class="dg-stage"><div class="rlbl" style="--c:#73b2ff"></div><div class="rlbl" style="--c:#ff857c"></div></div>
       <div class="dg-actions"><button data-damage>修复</button><button data-camera>近看树林</button></div>
-      <div class="dg-fx" role="group" aria-label="击毁预览">
-        <div class="dg-fx-head"><b>击毁预览</b><span data-fx-time></span><button data-fx-rate aria-label="切换试放速度">1×</button></div>
+      <div class="dg-fx" role="group" aria-label="特效预览">
+        <div class="dg-fx-head"><select aria-label="试放特效" data-fx-kind>
+          <option value="burst">击毁爆燃</option><option value="fire">枪炮齐射</option>
+          <option value="missile">导弹尾焰</option><option value="flare">热诱弹</option>
+          <option value="dust">倒楼扬尘</option></select><span data-fx-time></span><button data-fx-rate aria-label="切换试放速度">1×</button></div>
         <div class="dg-fx-controls">
           <button data-fx-play>试放</button>
-          <input type="range" min="0" step="5" data-fx-seek aria-label="击毁动画进度" />
+          <input type="range" min="0" step="5" data-fx-seek aria-label="特效进度" />
           <button data-fx-restart>重播</button>
         </div>
         <span class="dg-fx-lock">仅在本机规划时试放</span>
@@ -115,7 +118,8 @@ export function setupGallery(control: DesignController, catalog: UnitCatalog, ho
       console.warn("外观试验", error);
     }
   }
-  if (new URLSearchParams(location.search).get("fx") === "burst") void change(["effects"], true);
+  const example = new URLSearchParams(location.search).get("fx");
+  if (example) preview.example(example);
   button("reset").onclick = () => { preview.stop(); void change([]); };
   for (const b of buttons) b.onclick = () => {
     const parts = buttons.filter(x => (x === b) !== (x.getAttribute("aria-pressed") === "true"));

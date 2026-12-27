@@ -1,0 +1,169 @@
+import * as THREE from "three";
+import { getAppearance } from "../appearance.ts";
+import { EffectBatches } from "./batches.ts";
+import { facets } from "./burst.ts";
+import { cannon, heavy, light } from "./ammo.ts";
+
+export type Gun = "light" | "cannon" | "heavy";
+export function gunForAmmo(id: number): Gun | undefined {
+  return light.has(id) ? "light" : cannon.has(id) ? "cannon" : heavy.has(id) ? "heavy" : undefined;
+}
+
+const forward = new THREE.Vector3(0, 0, 1);
+const TAU = Math.PI * 2;
+const warm = 0xffae44, white = 0xfff3c1;
+export const FLARE_MS = 1650;
+export const DUST_MS = 2300;
+
+// 光晕朝轮廓淡出，亮芯仍保留硬朗的棱面。复用同一组实例，无需后处理。
+function haloMaterial() {
+  const material = new THREE.MeshBasicMaterial({ blending: THREE.AdditiveBlending, opacity: .53,
+    depthWrite: false, transparent: true, toneMapped: false });
+  material.onBeforeCompile = shader => {
+    shader.vertexShader = "varying float vGlow;\n" + shader.vertexShader.replace("#include <project_vertex>", `
+      #include <project_vertex>
+      mat3 basis = mat3(normalize(instanceMatrix[0].xyz), normalize(instanceMatrix[1].xyz), normalize(instanceMatrix[2].xyz));
+      vec3 radial = mat3(modelViewMatrix) * basis * position;
+      vGlow = max(0., dot(normalize(radial), normalize(-mvPosition.xyz)));
+    `);
+    shader.fragmentShader = "varying float vGlow;\n" + shader.fragmentShader.replace("#include <opaque_fragment>", `
+      diffuseColor.a *= vGlow * vGlow * vGlow;
+      #include <opaque_fragment>
+    `);
+  };
+  return material;
+}
+
+/** 仅绘制宿主给出的可见事件。每帧共用三个批次，不积累发射器、粒子或计时器。 */
+export class FireLayer {
+  private pool = new EffectBatches();
+  private pose = this.pool.pose;
+  private axis = new THREE.Vector3();
+  private scale = 1;
+  private spark = this.pool.batch(new THREE.OctahedronGeometry(1),
+    new THREE.MeshBasicMaterial({ toneMapped: false }), 768, 11);
+  private glow = this.pool.batch(new THREE.IcosahedronGeometry(1, 1), haloMaterial(), 320, 12);
+  private puff = this.pool.batch(facets(new THREE.DodecahedronGeometry(1)),
+    new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true,
+      opacity: .68, depthWrite: false, toneMapped: false }), 896, 7);
+
+  constructor(parent: THREE.Object3D) {
+    this.pool.group.name = "replay-fire";
+    parent.add(this.pool.group);
+  }
+
+  begin() {
+    this.pool.reset();
+    this.scale = getAppearance().effects.scale;
+  }
+
+  end() { this.pool.flush(); }
+  dispose() { this.pool.dispose(); }
+
+  private ember(x: number, y: number, z: number, size: number) {
+    this.pose.position.set(x, y, z);
+    this.pose.scale.setScalar(size);
+    this.spark(white);
+    this.pose.scale.setScalar(size * 2.8);
+    this.glow(warm);
+  }
+
+  private cloud(x: number, y: number, z: number, size: number, phase: number, tint: number) {
+    this.pose.position.set(x, y, z);
+    this.pose.rotation.set(phase * .37, phase, 0);
+    this.pose.scale.set(size, size * .82, size * .91);
+    this.puff(tint);
+  }
+
+  /** 短划线只说明开火方向，时长为显示参数，终点不产生火花或爆炸。 */
+  gun(kind: Gun, age: number, seed: number, x: number, y: number, z: number, bx: number, by: number, bz: number) {
+    if (age < 0 || age > 1400) return;
+    const large = kind === "heavy", small = kind === "light";
+    const flash = large ? 175 : small ? 85 : 110;
+    const span = large ? 630 : small ? 300 : 380;
+    if (age > span && !large) return;
+    const axis = this.axis.set(bx - x, by - y, bz - z);
+    const len = axis.length();
+    if (len < 1) return;
+    axis.normalize();
+    const size = this.scale * (large ? 5 : small ? 1.65 : 2.7);
+    this.pose.quaternion.setFromUnitVectors(forward, axis);
+    if (age < flash) {
+      const r = size * (1 - age / flash) ** .65;
+      this.ember(x + axis.x * size, y + axis.y * size, z + axis.z * size, r);
+      this.pose.scale.set(r * .74, r * .74, r * 2.7);
+      this.spark(warm);
+    }
+    if (age < span) {
+      const u = age / span;
+      const half = Math.min(len * .075, size * 6);
+      const d = half + (len - 2 * half) * u;
+      const radius = Math.min(1.3, size * .34) * (1 - u ** 4);
+      this.pose.position.set(x + axis.x * d, y + axis.y * d, z + axis.z * d);
+      this.pose.scale.set(radius, radius, half);
+      this.spark(white);
+      this.pose.scale.set(radius * 1.9, radius * 1.9, half);
+      this.glow(warm);
+    }
+    if (!large) return;
+    const u = age / 1400;
+    for (let i = 0; i < 5; i++) {
+      const a = i * 2.4 + seed % 13, d = (3 + i * 2.7) * (1 + u);
+      const spread = 2 + u * 6;
+      this.cloud(x + axis.x * d + Math.cos(a) * spread, y + 1 + u * (10 + i),
+        z + axis.z * d + Math.sin(a) * spread, size * (.5 + 2.4 * u) * (1 - u), a + u, 0xcac1ac);
+    }
+  }
+
+  missile(x: number, y: number, z: number, px: number, py: number, pz: number) {
+    const back = this.axis.set(px - x, py - y, pz - z);
+    const len = back.length();
+    if (len < .2) return;
+    back.normalize();
+    this.pose.quaternion.setFromUnitVectors(forward, back);
+    const d = Math.min(5 * this.scale, len * .5);
+    this.pose.position.set(x + back.x * d, y + back.y * d, z + back.z * d);
+    this.pose.scale.set(1.95 * this.scale, 1.95 * this.scale, d);
+    this.spark(warm);
+    this.ember(x, y, z, 1.9 * this.scale);
+    // 仅在上一段真实轨迹内取样，不将直线外推到导弹转弯前。
+    for (let i = 1; i <= 8; i++) {
+      const t = i / 9, a = t * len;
+      const r = Math.min(len / 10, (1.25 + 2.7 * t) * (1 - t * t) * this.scale);
+      this.pose.position.set(x + a * back.x, y + a * back.y, z + a * back.z);
+      this.pose.scale.set(r, .91 * r, Math.min(7, len * .077));
+      this.pose.rotateZ(1.7);
+      this.puff(0xe7e3d9);
+    }
+  }
+
+  flare(age: number, seed: number, x: number, y: number, z: number, yaw: number, ground: number) {
+    if (age < 0 || age >= FLARE_MS) return;
+    const side = seed % 2 ? 1 : -1;
+    const vx = Math.cos(yaw) * side * 31 - Math.sin(yaw) * 21;
+    const vz = Math.sin(yaw) * side * 31 + Math.cos(yaw) * 21;
+    for (let i = 0; i <= 7; i++) {
+      const t = (age - 53 * i) / 1000;
+      if (t < 0) break;
+      const h = y - 6 * t - 4.9 * t * t;
+      if (h <= ground) continue;
+      const size = this.scale * (1 - age / FLARE_MS) ** .5;
+      if (i === 0) {
+        this.pose.rotation.set(0, 0, t * 5);
+        this.ember(x + vx * t, h, z + vz * t, 3.2 * size);
+      } else this.cloud(x + vx * t, h, z + vz * t, (2.6 - .22 * i) * size, i, 0xffddb4);
+    }
+  }
+
+  collapse(age: number, seed: number, x: number, ground: number, z: number) {
+    if (age < 0 || age >= DUST_MS) return;
+    const t = age / DUST_MS;
+    for (let i = 0; i < 14; i++) {
+      const a = seed % 23 + TAU * i / 14;
+      const d = (i % 3 === 0 ? 13 : 26) * Math.sqrt(t);
+      const r = (8 + i % 4) * (1 - t) * (.55 + 3.2 * Math.sqrt(t)) * this.scale;
+      this.cloud(x + d * Math.cos(a), ground + 2 + (9 + i % 6) * t, z + d * Math.sin(a),
+        r, a + t * 1.5, i % 2 ? 0xb9a68c : 0xd8c9af);
+    }
+  }
+}

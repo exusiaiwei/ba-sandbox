@@ -9,7 +9,7 @@ export type Appearance = Readonly<{
 export const miniature: Appearance = Object.freeze({
   board: Object.freeze({ renderer: "classic", finish: "engraved", maxWidth: 96, gap: 6, accent: "#f0c786" }),
   shell: Object.freeze({ surface: "classic", accent: "#f0c786", radius: 10 }),
-  effects: Object.freeze({ destruction: "classic", scale: 1, fragments: 9 }),
+  effects: Object.freeze({ destruction: "burst", scale: 1, fragments: 9 }),
   vegetation: Object.freeze({ crown: "classic", tint: "#ffffff", roughness: .97 }),
 });
 

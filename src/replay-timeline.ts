@@ -10,7 +10,7 @@ export interface ReplayBuildings extends ReplayGarrisons {
     includeNonEnterable: boolean;
     includeDestroyed: boolean;
     exclude: ReadonlySet<number>;
-  }): { idx: number } | null;
+  }): { idx: number; x?: number; y?: number } | null;
   setDestroyed(indices: Iterable<number>): {
     changed: boolean;
     footprints: RubbleFootprint[];
@@ -18,7 +18,10 @@ export interface ReplayBuildings extends ReplayGarrisons {
   };
 }
 
+interface Collapse { t: number; idx: number; x?: number; y?: number }
+
 interface BattleFrame extends ReplayFrame {
+  readonly collapses: readonly Collapse[];
   readonly destroyedBuildings: readonly number[];
 }
 
@@ -38,14 +41,14 @@ export interface ReplayTimeline {
 /** 沿用原有的建筑匹配顺序：优先可进人的楼，同栋建筑只匹配一次。 */
 function resolveBuildings(replay: ParsedReplay, buildings: ReplayBuildings) {
   const used = new Set<number>();
-  const resolved: { t: number; idx: number }[] = [];
+  const resolved: Collapse[] = [];
   for (const ev of replay.buildingDestroys) {
     const opts = { includeNonEnterable: false, includeDestroyed: true, exclude: used };
     const hit = buildings.findBuilding(ev.x, ev.y, 180, opts)
       ?? buildings.findBuilding(ev.x, ev.y, 180, { ...opts, includeNonEnterable: true });
     if (hit) {
       used.add(hit.idx);
-      resolved.push({ t: ev.t, idx: hit.idx });
+      resolved.push({ t: ev.t, idx: hit.idx, x: hit.x, y: hit.y });
     }
   }
   return resolved;
@@ -95,7 +98,10 @@ export function createReplayTimeline(replay: ParsedReplay, hf: HeightField, buil
       hf.setSmokes(puffs);
     }
 
-    frame = { ...next, destroyedBuildings: destroyed };
+    // 与同一帧的废墟共用匹配结果，不在推算的瞄准点另画一次倒塌。
+    const collapses = frame && frame.destroyedBuildings === destroyed
+      ? frame.collapses : Object.freeze(events.slice(0, lo));
+    frame = { ...next, destroyedBuildings: destroyed, collapses };
     byTeam.length = 0;
     return { frame, rubbleChanged, environmentChanged: rubbleChanged || smokeChanged };
   }

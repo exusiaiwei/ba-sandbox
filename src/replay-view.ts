@@ -11,7 +11,7 @@ import { unitIcon } from "./icons";
 import type { MapInfo } from "./maps";
 import type { Environment } from "./environment";
 import { bindReplayScene, rebindReplayUnits, replayMap, type ReplayBinding } from "./replay-binding";
-import { ReplayCatalogUI, readUnitTable } from "./replay-catalog-ui";
+import { catalogLab, ReplayCatalogUI, readUnitTable } from "./replay-catalog-ui";
 import { createReplayTimeline, type ReplayTimeline, type ReplayTimelineFrame } from "./replay-timeline";
 import { formatDist, VIEWSHED_PRESETS, type Overlay, type ViewshedPreset } from "./overlay";
 import { describeCrit } from "./plate-hud";
@@ -360,7 +360,7 @@ export class ReplayPlayer {
 
   refreshEffects() {
     if (!this.replay || !this.frame || !this.view.hf) return;
-    this.meshes.drawEffects(this.view.hf, this.frame);
+    this.sync3D();
     this.view.requestRender();
   }
 
@@ -628,7 +628,8 @@ export class ReplayPlayer {
       }
       stage.activate(!fileId);
       try {
-        this.enterReplay(binding, session);
+        // 普通复盘只保留已绑定的轨迹。仅开发工具的换表操作需要原始坐标。
+        this.enterReplay(catalogLab || !binding.raw ? binding : { ...binding, raw: null }, session);
       } catch (error) {
         this.exit();
         throw error;
@@ -1011,6 +1012,9 @@ export class ReplayPlayer {
     this.syncTeamVision(forceFog || f.environmentChanged);
     this.meshes.draw(hf, f, r, {
       colors: this.colors, selectedNetId: this.selectedNetId, filterPlayerId: this.filterPlayerId,
+      team: this.teamView,
+      siteVersion: this.binding?.environment.source === "site" ? this.binding.environment.catalog.gameVersion : undefined,
+      visible: (id, team) => this.enemyVis(id, team) === "show",
       showSmokes: this.showSmokes, showSupplies: this.showSupplies, showTracers: this.showTracers,
       brief: document.body.classList.contains("brief"),
       matchesCat: track => this.matchesCat(track),

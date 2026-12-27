@@ -60,6 +60,14 @@
   align-items: center;
 }
 #designGallery .dg-fx-head { margin-bottom: 6px; }
+#designGallery [data-fx-kind] {
+  font: inherit;
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  padding: 3px 5px;
+  background: var(--panel-bg);
+}
 #designGallery .dg-fx-head span { margin-left: auto; font-size: 11px; color: var(--muted); }
 #designGallery .dg-fx button {
   min-width: 39px;

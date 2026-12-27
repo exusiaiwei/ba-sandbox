@@ -720,6 +720,22 @@ def main():
         'import { createUnitCatalog } from "./units.ts";\n\n'
         f'export const crew = createUnitCatalog({{ gameVersion: "{version}", specs: [], units: [\n'
         + "".join(f'  {row},\n' for row in entries) + '] });\n')
+    # 回放中的 weaponSlot 是弹药编号。只导出外观分组，不能当作弹速、命中或威力。
+    kinds = {"light": [], "cannon": [], "heavy": []}
+    for aid, ammo in sorted(ammos.items()):
+        parts = ammo["Name"].split()
+        if not parts:
+            continue
+        if parts[0] in ("InfBullet", "Bullet"):
+            kinds["light"].append(aid)
+        elif parts[0] in ("Shell", "Obus"):
+            kinds["heavy"].append(aid)
+        elif parts[0] == "Round" and len(parts) > 1 and parts[1].isdigit():
+            kinds["heavy" if int(parts[1]) >= 75 else "cannon"].append(aid)
+    (HERE / "src/effects/ammo.ts").write_text(
+        '// 由 scripts/build_units.py 生成，仅用于本站回放的外观。\n'
+        f'export const ammoVersion = "{version}";\n'
+        + "".join(f'export const {k} = new Set({json.dumps(v)});\n' for k, v in kinds.items()))
     OUT.write_text(json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")))
     print(f"客户端 {version} · {len(visible_ids)} 个可选单位 / {len(out)} 条记录 / {len(specs)} 个专精")
     print(f"{mod_unit_count} 个可改装单位 / {mod_slot_count} 槽位 / {mod_opt_count} 选项 → {OUT.relative_to(HERE)}")

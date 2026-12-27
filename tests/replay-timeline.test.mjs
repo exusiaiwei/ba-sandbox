@@ -80,7 +80,7 @@ test("烟幕与废墟按事件时刻恢复，含同刻拆楼、烟幕结束边�
     findBuilding(x, y, radius, opts) {
       matches++;
       assert.deepEqual([x, y, radius, opts.includeDestroyed], [300, 6, 180, true]);
-      if (!opts.exclude.has(7)) return { idx: 7 };
+      if (!opts.exclude.has(7)) return { idx: 7, x: 305, y: 7 };
       return opts.includeNonEnterable ? { idx: 12 } : null;
     },
     setDestroyed(ids) {
@@ -101,6 +101,7 @@ test("烟幕与废墟按事件时刻恢复，含同刻拆楼、烟幕结束边�
   const down = timeline.sample(500);
   assert.deepEqual(down.destroyedBuildings, [7, 12]);
   assert.ok(down.rubbleChanged);
+  assert.deepEqual(down.collapses[0], { idx: 7, x: 305, y: 7, t: 500 });
   assert.deepEqual(visible(500), seen);
   assert.equal(timeline.sample(700).environmentChanged, false);
   assert.deepEqual(visible(1000), hidden);
@@ -108,6 +109,7 @@ test("烟幕与废墟按事件时刻恢复，含同刻拆楼、烟幕结束边�
   assert.deepEqual(visible(31000), hidden);
   assert.deepEqual(visible(31001), seen);
   assert.equal(installs, 2);
+  assert.deepEqual(timeline.sample(499).collapses, []);
   assert.deepEqual(visible(499), hidden);
   assert.equal(hf.rubbleSignature, "");
   assert.equal(hf.smokePuffs.length, 0);

@@ -12,7 +12,7 @@ function variation(seed: number, i: number) {
 }
 
 /** 固定明暗的棱面让火球与烟尘保持低模质感，无需给每次击毁添加光源。 */
-function facets(g: THREE.BufferGeometry) {
+export function facets(g: THREE.BufferGeometry) {
   const pos = g.getAttribute("position"), normal = g.getAttribute("normal");
   const values = new Float32Array(pos.count * 3);
   for (let i = 0; i < pos.count; i++) {

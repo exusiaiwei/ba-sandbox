@@ -13,7 +13,8 @@ test("外观只覆盖所选部位，顺序无关，缺省继承且冻结", () =>
   assert.equal(local.board.renderer, "side");
   assert.equal(local.shell, miniature.shell);
   assert.equal(local.effects, miniature.effects);
-  assert.equal(resolveAppearance([effects]).effects.destruction, "burst");
+  assert.equal(miniature.effects.destruction, "burst");
+  assert.equal(resolveAppearance([effects]).effects.destruction, "classic");
   assert.deepEqual(resolveAppearance([effects, board, shell, vegetation]), resolveAppearance([vegetation, shell, board, effects]));
   assert.equal(local.vegetation, miniature.vegetation);
   assert.deepEqual(resolveAppearance([shell, vegetation, board]), resolveAppearance([vegetation, board, shell]));

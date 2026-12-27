@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "id": "ember-burst",
+  "id": "classic-fire",
   "revision": "r1",
-  "effects": { "destruction": "burst", "scale": 1, "fragments": 9 }
+  "effects": { "destruction": "classic", "scale": 1, "fragments": 9 }
 }
