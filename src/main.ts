@@ -1,3 +1,4 @@
+import { setupReleaseNotes } from "./shell/release-notes";
 import { setupPlans } from "./plan-ui";
 import "./style.css";
 import { setupRoomMonitor } from "./room-monitor";
@@ -461,6 +462,7 @@ async function start() {
   if (prefs.iconPalette) setIconPalette(prefs.iconPalette);
   site = initial;
   maps = site.maps;
+  setupReleaseNotes(site.catalog);
   unitUI.init(site.catalog);
   route.init(site.catalog);
   setFlightCatalog = initFlight(overlay, () => tools.redrawMeasure(), site.catalog);

@@ -6,8 +6,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-if [ ! -f public/game/labels/index.json ]; then
-  echo "提示：没有游戏标牌（public/game/labels），这个包只带北约军标。" >&2
+if [ ! -f public/game/labels/index.json ] && [ ! -f public/game/enamel/index.json ]; then
+  echo "提示：未安装经典或珐琅剪影，这个包只带北约军标。" >&2
 fi
 
 source scripts/server-files.sh

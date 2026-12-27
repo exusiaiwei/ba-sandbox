@@ -543,12 +543,27 @@
       <span id="stSave">本地保存</span>
     </footer>
 
-    <button id="gridBtn" type="button" aria-controls="gridPanel" aria-expanded="false" title="查找地图坐标（/）" aria-label="查找地图坐标">
-      <svg width="15" height="15" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
-        <rect x="1.5" y="1.5" width="15" height="15" rx="2"/><path d="M6.5 2v14m5-14v14M2 6.5h14m-14 5h14"/>
-        <rect x="6.5" y="6.5" width="5" height="5" fill="currentColor"/>
-      </svg>坐标 <kbd>/</kbd>
-    </button>
+    <div id="mapShortcuts">
+      <button id="gridBtn" type="button" aria-controls="gridPanel" aria-expanded="false" title="查找地图坐标（/）" aria-label="查找地图坐标">
+        <svg width="15" height="15" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+          <rect x="1.5" y="1.5" width="15" height="15" rx="2"/><path d="M6.5 2v14m5-14v14M2 6.5h14m-14 5h14"/>
+          <rect x="6.5" y="6.5" width="5" height="5" fill="currentColor"/>
+        </svg>坐标 <kbd>/</kbd>
+      </button>
+      <button id="releaseBtn" type="button" aria-controls="releasePanel" aria-expanded="false" hidden>更新日志</button>
+    </div>
+    <section id="releasePanel" class="popover instrument shell-rim" hidden aria-label="沙盘更新日志">
+      <div class="pop-head">
+        <b>更新日志</b>
+        <button type="button" class="icon pop-close" aria-label="关闭更新日志">×</button>
+      </div>
+      <div class="instrument-inset">
+        <div><span id="releaseVersion"></span><strong id="releaseTitle"></strong></div>
+        <div id="releaseCover" aria-hidden="true"></div>
+      </div>
+      <div id="releaseChanges"></div>
+      <footer><a href="https://github.com/exusiaiwei/ba-sandbox/releases" target="_blank" rel="noopener noreferrer">GitHub 发布记录 ↗</a></footer>
+    </section>
     <section id="gridPanel" class="popover" hidden aria-label="坐标定位">
       <div class="pop-head"><b>坐标定位</b><button type="button" class="icon pop-close" aria-label="关闭">×</button></div>
       <form id="gridForm">

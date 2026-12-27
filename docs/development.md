@@ -63,7 +63,13 @@ node tests/upgrade.browser.mjs /absolute/path/to/playwright-core/index.mjs
 - **带房间的自建版本**　需同时提供静态前端与房间同步服务 [server.mjs](../server/server.mjs)，并由反向代理将 `/ws/` 的 HTTP 与 WebSocket 流量转发至同步服务。仓库内提供 [Dockerfile.web](../Dockerfile.web)、[server/Dockerfile](../server/Dockerfile) 与 [deploy/nginx.conf](../deploy/nginx.conf) 作为参考配置。
 - **单位标牌**　公开仓库默认使用北约军标，`public/game/` 游戏标牌不随仓库分发。
 
+珐琅剪影使用同一份可选挂载。用 `node scripts/install-enamel.mjs /path/to/masters` 将 208×108 的 RGB 母版装入本地 `public/game/enamel/`。第二个参数可指定宿主机挂载目录中的 `game/enamel` 路径。脚本先写入按内容区分的目录，再切换索引。更新时保留仍有旧页面使用的目录。母版、索引和经典标牌都不进入 Git 或 Web 镜像，直接分发静态构建时也要检查 `dist/game/`。
+
 ### 发布与更新日志
+
+沙盘版本独立于游戏数据版本。用 `npm version --no-git-tag-version <版本>` 更新包和锁文件，同时更新 [站内更新日志](../src/releases.json) 的首条记录。新版本放在最前，候选版转正式版时更新同一条记录，保留其余历史。封面用站点单位编号，`requires` 为 `enamel` 的项目只在装有剪影包的站点展示。
+
+运行 `node scripts/release-notes.mjs` 预览玩家说明。站内直接打包这份内容，右下角版本按钮按本机已读版本显示提示。GitHub 草稿也会把它放在自动生成的 PR 列表之前。候选版标签不生成正式版草稿。
 
 PR 标题写清玩家能看到的变化。合并前选一个标签，`enhancement` 表示新增功能，`performance` 表示性能优化，`bug` 表示问题修复。其他改动归入「其他更新」，标为 `internal` 的内部维护会从[更新日志](https://github.com/exusiaiwei/ba-sandbox/releases)中排除。
 
