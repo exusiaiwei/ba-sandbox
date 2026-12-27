@@ -161,3 +161,59 @@ test("只接受能唯一匹配的完整地图名或场景名", () => {
   assert.equal(matchReplayMap({ mapName: "Cold" }, maps), null);
   assert.equal(matchReplayMap({ mapName: "Cold", mapSceneName: "Fortress" }, maps), null);
 });
+
+test("独立点亮来袭弹，按静态高度档、雷达生效时间和三维距离裁切尾迹", () => {
+  const hf = terrain();
+  const raw = recording();
+  raw.units[0].radarOrders = [{ t: 400, on: true }, { t: 8000, on: false }];
+  raw.smokeEvents.push({ source: "unit", t: 0, x: 200, z: 6, unitNetId: 1, team: 0 });
+  for (const [netId, ammoId, x, elev] of [[11, 1, 460, 2], [12, 2, 460, 2],
+    [13, 1, 460, 280], [14, 3, 380, 2], [15, 2, 300, 2]]) {
+    raw.missiles.push({
+      netId, ammoId, shooterNetId: 2, team: 1, spawnMs: 0, despawnMs: 9000,
+      t: Uint32Array.of(0, 1000), x: Float32Array.of(610, x),
+      z: Float32Array.of(6, 6), elev: Float32Array.of(elev, elev),
+    });
+  }
+  const catalog = createUnitCatalog({ units: [
+    { id: 7, type: "Vehicle", stealth: 1, h: 2, vision: [1000, 400, 200] },
+  ], specs: [] });
+  const replay = bindReplay(raw, catalog, grid.h, [], {
+    missileBand: id => ({ 1: "low", 2: "high" })[id],
+    radars: new Map([[7, [1.25, 2, 5000]]]),
+  });
+  const tl = createReplayTimeline(replay, hf, empty);
+  const at = t => tl.spotted(t, 0).spottedMissiles;
+  assert.equal(at(5399).size, 0);
+  const active = at(5400);
+  assert.deepEqual([...active.keys()], [11, 15]);
+  assert.ok(Math.abs(active.get(11) - 1 / 3) < 1e-6);
+  assert.equal(tl.spotted(5400, 0).spottedUnits.has(2), false);
+  assert.equal(tl.spotted(5400, 1).spottedMissiles.size, 0);
+  active.clear();
+  assert.equal(at(5400).size, 2);
+  assert.equal(at(8000).size, 0);
+  assert.equal(at(6500).size, 2);
+  assert.equal(at(1000).size, 0);
+});
+
+test("击毁的视野按事发时刻锁定，不受消失、事后烟幕或跳转顺序影响", () => {
+  for (const [smokeT, seen] of [[1100, true], [800, false]]) {
+    const raw = recording();
+    Object.assign(raw.units[1], { lost: true, d4Ms: 31000 });
+    raw.smokeEvents.push({ source: "unit", t: smokeT, x: 400, z: 6, unitNetId: 1, team: 0 });
+    const replay = bind(raw, 1200);
+    const kill = replay.kills[0];
+    const hf = terrain(), tl = createReplayTimeline(replay, hf, empty);
+    const sample = tl.query(1800, 0);
+    assert.deepEqual(sample.frame.units.map(u => u.track.netId), [1]);
+    const smoke = hf.smokePuffs;
+    assert.equal(tl.lossVisible(kill, 0), seen);
+    assert.equal(tl.lossVisible(kill, 1), true);
+    assert.equal(hf.smokePuffs, smoke);
+    assert.equal(tl.query(1800, 0).frame, sample.frame);
+    assert.equal(tl.spotted(kill.t, 0).spottedUnits.has(2), seen);
+    tl.sample(500);
+    assert.equal(tl.lossVisible(kill, 0), seen);
+  }
+});

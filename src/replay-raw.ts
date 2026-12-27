@@ -71,6 +71,8 @@ export interface ReplayUnitData {
   flareMax?: number;
   flareT?: Uint32Array;
   flareV?: Uint16Array;
+  /** 雷达开关指令，生效时间由绑定时的单位能力决定。 */
+  radarOrders?: readonly { t: number; on: boolean }[];
   /** 武器弹药槽总数与实时打空种数关键帧（来自开火 fn9 与 0xd1 code=181 补给回弹） */
   ammoSlots?: number;
   ammoT?: Uint32Array;
@@ -86,7 +88,13 @@ interface RawUnit extends ReplayUnitData {
   refunded: boolean;
 }
 
-export interface RawMissile {
+interface MissileLaunch {
+  ammoId?: number;
+  shooterNetId?: number;
+  targetNetId?: number;
+}
+
+export interface RawMissile extends MissileLaunch {
   netId: number;
   clientId: number;
   team: 0 | 1;
@@ -376,13 +384,14 @@ interface MutableUnit {
   ifvSupplyV: number[];
   flareMax: number;
   flareT: number[];
+  radarOrders?: { t: number; on: boolean }[];
   flareV: number[];
   ammoRem: Map<number, number>;
   ammoT: number[];
   ammoV: number[];
 }
 
-interface MutableMissile {
+interface MutableMissile extends MissileLaunch {
   netId: number;
   clientId: number;
   team: 0 | 1;
@@ -548,13 +557,25 @@ export async function decodeReplayRaw(zip: ZipReader, header: ReplayHeader): Pro
     if (code !== 101 || !inner) return;
     const shotBuf = parseProto(inner).find((f) => f.fn === 1 && f.b)?.b;
     if (!shotBuf) return;
-    let ammoId = 0;
+    let ammoId = 0, targetNetId = 0;
     let ammoRem = 0;
     for (const f of parseProto(shotBuf)) {
       if (f.fn === 3 && f.v !== undefined) ammoId = f.v;
+      else if (f.fn === 6 && f.v !== undefined) targetNetId = f.v;
       else if (f.fn === 9 && f.v !== undefined) ammoRem = f.v;
     }
     if (ammoId > 0) recordAmmo(unitsMap.get(shooter), tMs, ammoId, ammoRem);
+    return { ammoId, shooterNetId: shooter, targetNetId };
+  };
+
+  const radarOrder = (netId: number, t: number, start: number, end: number, packet: Uint8Array) => {
+    // NetworkCommand 22。首位为目标状态，次位区分下令和直接同步。
+    const unit = unitsMap.get(netId);
+    if (!unit) return;
+    const fields = parseProto(packet, start, end);
+    if (!fields.some(f => f.fn === 1 && f.v === 22)) return;
+    const bits = fields.find(f => f.fn === 2)?.b;
+    if (bits?.length) (unit.radarOrders ??= []).push({ t, on: !!(bits[0] & 1) });
   };
 
   while (pos < n) {
@@ -698,8 +719,9 @@ export async function decodeReplayRaw(zip: ZipReader, header: ReplayHeader): Pro
         });
       } else {
         // 导弹生成 cdata 中内嵌 WeaponMessage（fn4=发射者 netId，fn3->fn1->fn3=弹药ID / fn9=剩余发数）
-        if (cdata.length > 0) parseWeaponShotAmmo(cdata, 0, cdata.length, 0, tMs);
+        const launch = cdata.length ? parseWeaponShotAmmo(cdata, 0, cdata.length, 0, tMs) : undefined;
         const m: MutableMissile = {
+          ...launch,
           netId,
           clientId,
           team: teamOf(clientId),
@@ -732,7 +754,9 @@ export async function decodeReplayRaw(zip: ZipReader, header: ReplayHeader): Pro
           const [sz, oS] = readVarint(pkt, off);
           const evEnd = oS + sz;
           if (evEnd > pkt.length) { off = pkt.length; break; }
-          if (code === 100) {
+          if (code === 10) {
+            radarOrder(netId, tMs, oS, evEnd, pkt);
+          } else if (code === 100) {
             parseWeaponShotAmmo(pkt, oS, evEnd, netId, tMs);
           } else if (code === 181) {
             for (const f of parseProto(pkt, oS, evEnd)) {
@@ -947,6 +971,8 @@ export async function decodeReplayRaw(zip: ZipReader, header: ReplayHeader): Pro
             }
           }
         }
+      } else if (ext === 10) {
+        radarOrder(netId, tMs, o2, plEnd, pkt);
       } else if (ext === 0x64) {
         // WeaponEvent -> WeaponShot (101)
         const pf = parseProto(pkt, o2, plEnd);
@@ -1171,6 +1197,7 @@ export async function decodeReplayRaw(zip: ZipReader, header: ReplayHeader): Pro
       ifvSupplyT: u.ifvSupplyT.length ? Uint32Array.from(u.ifvSupplyT) : undefined,
       ifvSupplyV: u.ifvSupplyV.length ? Float32Array.from(u.ifvSupplyV) : undefined,
       flareMax: u.flareMax > 0 ? u.flareMax : undefined,
+      radarOrders: u.radarOrders,
       flareT: u.flareT.length ? Uint32Array.from(u.flareT) : undefined,
       flareV: u.flareV.length ? Uint16Array.from(u.flareV) : undefined,
       ammoSlots: u.ammoRem.size,
@@ -1182,6 +1209,7 @@ export async function decodeReplayRaw(zip: ZipReader, header: ReplayHeader): Pro
   const missiles: RawMissile[] = [];
   for (const m of missilesMap.values()) {
     missiles.push({
+      ammoId: m.ammoId, shooterNetId: m.shooterNetId, targetNetId: m.targetNetId,
       netId: m.netId,
       clientId: m.clientId,
       team: m.team,

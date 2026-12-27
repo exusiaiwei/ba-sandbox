@@ -74,7 +74,7 @@ function siteData() {
       "vision-rules.ts", "detection.ts", "heightfield.ts", "helicopter.ts", "fog-scan.ts", "units.ts", "buildings.ts", "scene-inputs.ts", "planning-session.ts",
     ))),
     decoderRevision: revision(JSON.stringify(implementation(
-      "replay-raw.ts", "replay.ts", "replay-crew.ts", "zip.ts", "unit-status.ts", "replay-timeline.ts", "replay-binding.ts",
+      "replay-raw.ts", "replay.ts", "replay-crew.ts", "replay-sensors.ts", "zip.ts", "unit-status.ts", "replay-timeline.ts", "replay-binding.ts",
     ))),
   };
   return { __SCENIC_BLOCKS__: JSON.stringify(scenic), __DATA_VERSIONS__: JSON.stringify(versions), __SITE_ENVIRONMENT__: JSON.stringify(manifest) };

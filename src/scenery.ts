@@ -245,6 +245,9 @@ export class Scenery {
     if (this.trees) this.layoutTrees();
   }
 
+  /** 供历史帧创建独立的废墟索引，不触碰当前画面。 */
+  get buildingData() { return this.buildings?.index.data; }
+
   hasBuilding(idx: number) {
     return this.buildings?.index.hasBuilding(idx) ?? false;
   }

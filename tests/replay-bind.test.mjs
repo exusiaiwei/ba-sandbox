@@ -51,7 +51,9 @@ function fixture() {
     ...record(1010, emit(0xaa, field(1, [8, 1, 24, 3]))), // 补充烟幕不重复触发
     ...record(1020, fire([48, 21])),
     ...record(1100, fire(field(5, ground))),
-    ...record(1150, spawn("Missile", 13, 1, 110, 220)),
+    ...record(1130, emit(10, [8, 22, ...field(2, [3, 0, 0, 0, 0])])),
+    ...record(1150, spawn("Missile", 13, 1, 110, 220, [8, 101, ...field(3, field(1, [24, 35, 48, 21])), 32, 11])),
+    ...record(1170, [0xd1, 0, 10, 0, 1, 22, 1, 10, 5, 8, 22, 18, 1, 2]),
     ...record(1200, [0, 0x51, 0, 0, ...zone]),
     ...record(1250, [0, 0x54, 0, 0, 8, 99, 24, 11]),
     ...record(7200, [0xd6, 0, 0, 1, 1, 1, 42, 4, ...f32(350)]),
@@ -89,6 +91,9 @@ test("Node 直接解码一次，换地图、目录和改装后，投影、坠机
   const raw = await decodeReplayRaw(fixture(), header);
   const original = structuredClone(raw);
   assert.equal(raw.header.durationMs, 35000);
+  assert.deepEqual(raw.units[0].radarOrders, [{ t: 1130, on: true }, { t: 1170, on: false }]);
+  const missile = raw.missiles[0];
+  assert.deepEqual([missile.ammoId, missile.shooterNetId, missile.targetNetId], [35, 11, 21]);
   assert.deepEqual([...raw.units[1].z], [300, 300, 350]);
   assert.equal(raw.units[1].cost, 0);
   assert.equal(raw.units[1].maxHp, 0);
@@ -111,6 +116,8 @@ test("Node 直接解码一次，换地图、目录和改装后，投影、坠机
   assert.deepEqual([a.players.get(1).killPts, b.players.get(1).killPts], [60, 200]);
   assert.deepEqual([a.players.get(2).lossPts, b.players.get(2).lossPts], [60, 200]);
   assert.deepEqual([a.kills[0].y, b.kills[0].y], [700, 1650]);
+  assert.equal(a.kills[0].airborneLoss, undefined);
+  assert.ok(b.kills[0].airborneLoss.y > 1650); // 击落时尚未飞到坠地点
   assert.deepEqual([a.smokes.map(s => s.r), b.smokes.map(s => s.r)], [[30, 50], [35]]);
   assert.deepEqual([a.smokes[1].y, a.smokes[1].endT - a.smokes[1].t], [580, 20000]);
   assert.deepEqual([a.stats.artySmokes, b.stats.artySmokes], [1, 0]);

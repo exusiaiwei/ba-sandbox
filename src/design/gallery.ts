@@ -46,7 +46,7 @@ export function setupGallery(control: DesignController, catalog: UnitCatalog, ho
       <div class="dg-actions"><button data-damage>修复</button><button data-camera>近看树林</button></div>
       <div class="dg-fx" role="group" aria-label="特效预览">
         <div class="dg-fx-head"><select aria-label="试放特效" data-fx-kind>
-          <option value="burst">击毁爆燃</option><option value="fire">枪炮齐射</option>
+          <option value="burst">击毁爆燃</option><option value="skull">仅击毁标记</option><option value="fire">枪炮齐射</option>
           <option value="missile">导弹尾焰</option><option value="flare">热诱弹</option>
           <option value="dust">倒楼扬尘</option></select><span data-fx-time></span><button data-fx-rate aria-label="切换试放速度">1×</button></div>
         <div class="dg-fx-controls">

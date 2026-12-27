@@ -1,5 +1,6 @@
 // 回放视图协调地图切换、帧取样、军标、选区和战报。时钟、进度同步与实例绘制独立管理。
 import { renderOverviewCard } from "./shell/overview";
+import { SkullLayer } from "./effects/skull.ts";
 import { ReplayMeshes } from "./replay-meshes";
 import { FOREST, type RubbleFootprint, type SmokePuff } from "./heightfield";
 import { helicopterEye } from "./helicopter";
@@ -108,6 +109,7 @@ export class ReplayPlayer {
   }>();
   private supplyPool = new Map<number, HTMLElement>();
   private labelRoot: HTMLElement;
+  private skulls: SkullLayer;
 
   private replay: ParsedReplay | null = null;
   private frame: ReplayTimelineFrame | null = null;
@@ -127,6 +129,7 @@ export class ReplayPlayer {
   private teamView: "all" | 0 | 1 = "all";
   private showTeamFog = true;
   private hideUnspotted = true;
+  private spottedMissiles: ReadonlyMap<number, number> = new Map();
   private spottedUnits: ReadonlySet<number> = new Set();
   private spottedSupplies: ReadonlySet<number> = new Set();
   private lastFogSync = 0;
@@ -174,6 +177,7 @@ export class ReplayPlayer {
     this.table = new ReplayCatalogUI(() => host.siteEnvironment(), next => this.rebind(next));
 
     this.labelRoot = $("replayLabels");
+    this.skulls = new SkullLayer(this.labelRoot);
     this.board = new BoardLayer(this.labelRoot, () => this.placeLabels());
     this.bindUI();
     store.beforePlanChange = () => {
@@ -258,6 +262,7 @@ export class ReplayPlayer {
   private syncTeamVision(force = false) {
     const hf = this.view.hf;
     if (!this.replay || !this.frame || !hf || this.teamView === "all") {
+      if (this.spottedMissiles.size) this.spottedMissiles = new Map();
       if (this.spottedUnits.size) this.spottedUnits = new Set();
       if (this.spottedSupplies.size) this.spottedSupplies = new Set();
       this.fog.hide();
@@ -265,6 +270,7 @@ export class ReplayPlayer {
     }
     // 点亮按当前帧查询，只有迷雾贴图限频。切换表和阵营不会沿用上一帧的集合。
     const sp = this.timeline!.spotted(this.frame.tMs, this.teamView);
+    this.spottedMissiles = sp.spottedMissiles;
     this.spottedUnits = sp.spottedUnits;
     this.spottedSupplies = sp.spottedSupplies;
 
@@ -370,6 +376,7 @@ export class ReplayPlayer {
   }
 
   private clearLabels() {
+    this.skulls.clear();
     this.clearPieces();
     this.board.clear();
     for (const el of this.supplyPool.values()) el.remove();
@@ -693,6 +700,7 @@ export class ReplayPlayer {
     this.teamView = "all";
     this.showTeamFog = true;
     this.hideUnspotted = true;
+    this.spottedMissiles = new Map();
     this.spottedUnits = new Set();
     this.spottedSupplies = new Set();
     this.lastFogSync = 0;
@@ -849,6 +857,7 @@ export class ReplayPlayer {
     this.followSelected = false;
     this.filterPlayerId = null;
     this.teamView = "all";
+    this.spottedMissiles = new Map();
     this.spottedUnits = new Set();
     this.spottedSupplies = new Set();
     this.fog.clearMesh();
@@ -1015,6 +1024,8 @@ export class ReplayPlayer {
       team: this.teamView,
       siteVersion: this.binding?.environment.source === "site" ? this.binding.environment.catalog.gameVersion : undefined,
       visible: (id, team) => this.enemyVis(id, team) === "show",
+      spottedMissiles: this.spottedMissiles,
+      visibleLoss: kill => this.teamView === "all" || this.timeline!.lossVisible(kill, this.teamView),
       showSmokes: this.showSmokes, showSupplies: this.showSupplies, showTracers: this.showTracers,
       brief: document.body.classList.contains("brief"),
       matchesCat: track => this.matchesCat(track),
@@ -1093,6 +1104,7 @@ export class ReplayPlayer {
 
   private placeLabels() {
     if (!this.replay || !this.frame || !this.view.hf) return;
+    this.skulls.draw(this.view, this.frame.recentKills, this.frame.tMs, this.colors.own);
     const r = this.replay;
     const hf = this.view.hf;
     const w = this.view.canvas.clientWidth;

@@ -1,4 +1,5 @@
 import type { View } from "../view.ts";
+import { SkullLayer } from "../effects/skull.ts";
 import { FireLayer } from "../effects/fire.ts";
 import { DESTRUCTION_MS, EffectsLayer } from "../effects/layer.ts";
 
@@ -12,6 +13,7 @@ export interface PreviewHost {
 export function setupDestructionPreview(host: PreviewHost, root: HTMLElement) {
   const { view } = host;
   const layer = new EffectsLayer(view.scene);
+  const skulls = new SkullLayer(view.canvas.parentElement!);
   const kind = root.querySelector<HTMLSelectElement>("[data-fx-kind]")!;
   let fire: FireLayer | undefined;
   const play = root.querySelector<HTMLButtonElement>("[data-fx-play]")!;
@@ -35,6 +37,7 @@ export function setupDestructionPreview(host: PreviewHost, root: HTMLElement) {
     playing = false;
     age = 0;
     layer.clear();
+    skulls.clear();
     fire?.dispose();
     fire = undefined;
     sync();
@@ -77,7 +80,9 @@ export function setupDestructionPreview(host: PreviewHost, root: HTMLElement) {
     }
     const { x, z, hf } = sample;
     const ground = hf.meshHeight(x, z) * view.exag;
-    if (kind.value === "burst") {
+    if (kind.value === "burst" || kind.value === "skull") {
+      skulls.draw(view, [{ x, y: z, victimTeam: 1, t: 0 }], age, 0);
+      if (kind.value === "skull") return;
       layer.draw([{ kind: "destruction", seed: 208, x, z, ground, atMs: 0 }], age, view.mode);
       return;
     }

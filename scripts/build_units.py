@@ -720,6 +720,30 @@ def main():
         'import { createUnitCatalog } from "./units.ts";\n\n'
         f'export const crew = createUnitCatalog({{ gameVersion: "{version}", specs: [], units: [\n'
         + "".join(f'  {row},\n' for row in entries) + '] });\n')
+    # 只有 CanBeTargeted 生成独立视野目标。巡航弹高度档由 LoftHeight 个位编码。
+    bands = {"low": [], "high": []}
+    for aid, ammo in sorted(ammos.items()):
+        if ammo.get("CanBeTargeted"):
+            kind = ammo["TrajectoryType"]
+            high = kind == 300 or (kind == 200 and max(0, ammo["LoftHeight"]) % 10 >= 5)
+            bands["high" if high else "low"].append(aid)
+    radars = []
+    for uid, ids in sorted(uab_by_u.items()):
+        rows = [abilities[i] for i in ids if abilities[i].get("IsRadar")]
+        if not rows:
+            continue
+        # 同一车体挂有多套雷达而录像未区分时，取保守的增益。
+        values = [min(a[key] for a in rows) for key in ("RadarLowAltOpticsModifier", "RadarHighAltOpticsModifier")]
+        delay = round(max(a["RadarSwitchCooldown"] for a in rows) * 1000)
+        radars.append(f"  [{uid}, [{values[0]:g}, {values[1]:g}, {delay}]],\n")
+    (HERE / "src/replay-sensors.ts").write_text(
+        '// 由 scripts/build_units.py 生成，仅供同版站点录像使用。\n'
+        f'export const sensorVersion = "{version}";\n'
+        + "".join(f'const {k} = new Set<number>({json.dumps(v)});\n' for k, v in bands.items())
+        + 'export function missileBand(id: number) {\n'
+        + '  return high.has(id) ? "high" : low.has(id) ? "low" : undefined;\n}\n'
+        + 'export const radars = new Map<number, readonly [low: number, high: number, warmupMs: number]>([\n'
+        + "".join(radars) + ']);\n')
     # 回放中的 weaponSlot 是弹药编号。只导出外观分组，不能当作弹速、命中或威力。
     kinds = {"light": [], "cannon": [], "heavy": []}
     for aid, ammo in sorted(ammos.items()):

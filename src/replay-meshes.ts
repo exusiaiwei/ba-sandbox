@@ -4,7 +4,7 @@ import type { HeightField } from "./heightfield";
 import type { View } from "./view";
 import { DEFAULT_SUPPLY_R } from "./overlay";
 import type { ReplayColors, Team } from "./replay-colors";
-import { sampleUnitAt, trackUnitDef, type ParsedReplay, type ReplayFrame, type ReplayUnitTrack } from "./replay";
+import { sampleUnitAt, trackUnitDef, type ParsedReplay, type ReplayFrame, type ReplayKill, type ReplayUnitTrack } from "./replay";
 import type { ReplayTimelineFrame } from "./replay-timeline";
 import { DUST_MS, FireLayer, FLARE_MS, gunForAmmo } from "./effects/fire.ts";
 import { ammoVersion } from "./effects/ammo.ts";
@@ -33,6 +33,8 @@ interface ReplayLayers {
   team: "all" | Team;
   siteVersion?: string;
   visible(id: number, team: Team): boolean;
+  spottedMissiles: ReadonlyMap<number, number>;
+  visibleLoss(kill: ReplayKill): boolean;
   brief: boolean;
   matchesCat(track: ReplayUnitTrack): boolean;
   hideUnit(id: number, team: Team): boolean;
@@ -337,18 +339,22 @@ export class ReplayMeshes {
         pushLine(sh.ax, ga, sh.ay, sh.bx, gb, sh.by, c.r * fade, c.g * fade, c.b * fade, 1.0 * fade, 0.88 * fade, 0.35 * fade);
       }
       for (const m of f.missiles) {
-        // 导弹轨迹没有独立点亮记录，选边后仅绘制本方。
-        if (!hf.inside(m.x, m.y) || !hf.inside(m.px, m.py) ||
-            (layers.team !== "all" && m.track.team !== layers.team) ||
+        if (!hf.inside(m.x, m.y) ||
             (layers.filterPlayerId !== null && m.track.clientId !== layers.filterPlayerId)) continue;
-        const gy0 = hf.meshHeight(m.px, m.py) * e + Math.max(4, m.pe - hf.ground(m.px, m.py));
+        const tail = layers.team === "all" || m.track.team === layers.team
+          ? 1 : layers.spottedMissiles.get(m.track.netId);
+        if (!tail) continue;
+        const px = m.x + (m.px - m.x) * tail, py = m.y + (m.py - m.y) * tail;
+        const pe = m.elev + (m.pe - m.elev) * tail;
+        if (!hf.inside(px, py)) continue;
+        const gy0 = hf.meshHeight(px, py) * e + Math.max(4, pe - hf.ground(px, py));
         const gy1 = hf.meshHeight(m.x, m.y) * e + Math.max(4, m.elev - hf.ground(m.x, m.y));
         if (fire) {
-          fire.missile(m.x, gy1, m.y, m.px, gy0, m.py);
+          fire.missile(m.x, gy1, m.y, px, gy0, py);
           continue;
         }
         const c = col.set(layers.colors.player(m.track.clientId, m.track.team));
-        pushLine(m.px, gy0, m.py, m.x, gy1, m.y, c.r, c.g, c.b, 1.0, 1.0, 1.0);
+        pushLine(px, gy0, py, m.x, gy1, m.y, c.r, c.g, c.b, 1.0, 1.0, 1.0);
       }
     }
     this.fire?.end();
@@ -361,10 +367,12 @@ export class ReplayMeshes {
   private drawEffects(hf: HeightField, frame: ReplayFrame, layers: ReplayLayers) {
     this.events.length = 0;
     for (const k of frame.recentKills) {
-      if (!hf.inside(k.x, k.y) || !layers.visible(k.victimNetId, k.victimTeam)) continue;
+      const { x, y } = k.airborneLoss ?? k;
+      if (!hf.inside(x, y) || !layers.visibleLoss(k)) continue;
+      const altitude = k.airborneLoss ? Math.max(0, k.airborneLoss.elev - hf.ground(x, y)) : 0;
       this.events.push({
         kind: "destruction", atMs: k.t, seed: k.victimNetId,
-        x: k.x, z: k.y, ground: hf.meshHeight(k.x, k.y) * this.view.exag,
+        x, z: y, ground: hf.meshHeight(x, y) * this.view.exag + altitude,
       });
       if (this.events.length === MAX_DESTRUCTIONS) break;
     }
