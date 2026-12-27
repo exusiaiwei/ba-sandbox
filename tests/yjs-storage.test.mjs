@@ -328,6 +328,10 @@ test("独立更新、显式手势、同值更新和撤销分支在两个后端�
   both({ type: "undo" }, 20);
   both({ type: "redo" }, 31);
   both(drag("a", 33, "first"), 33);
+  // 即使没有可重做的内容，历史命令也会结束上一个拖动手势。
+  both({ type: "redo" }, 33, false);
+  both(drag("a", 34, "first"), 34);
+  both({ type: "undo" }, 33);
   both({ type: "undo" }, 31);
 });
 

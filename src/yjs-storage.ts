@@ -51,11 +51,11 @@ class MarkHistory {
 
   private apply(from: Step[], to: Step[]) {
     this.stopCapturing();
+    // 整步失效时只移除这一步，不能顺带撤销上一次无关的操作。
+    const step = from.pop();
+    if (!step) return false;
     const inverse: Step = new Map();
     this.marks.doc!.transact(() => {
-      // 整步失效时只移除这一步，不能顺带撤销上一次无关的操作。
-      const step = from.pop();
-      if (!step) return;
       for (const [key, value] of step) {
         if (this.keys.get(key.id) !== key) continue;
         inverse.set(key, this.marks.get(key.id));
@@ -132,8 +132,8 @@ export class YjsSceneStorage implements SceneStorage {
 
   canUndo() { return this.writable && this.history.canUndo(); }
   canRedo() { return this.writable && this.history.canRedo(); }
-  undo() { return this.canUndo() && !!this.history.undo(); }
-  redo() { return this.canRedo() && !!this.history.redo(); }
+  undo() { return this.writable && this.history.undo(); }
+  redo() { return this.writable && this.history.redo(); }
 
   commit(edit: SceneEdit) {
     if (!this.writable) return;
