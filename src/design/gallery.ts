@@ -48,7 +48,9 @@ export function setupGallery(control: DesignController, catalog: UnitCatalog, ho
         <div class="dg-fx-head"><select aria-label="试放特效" data-fx-kind>
           <option value="burst">击毁爆燃</option><option value="skull">仅击毁标记</option><option value="fire">枪炮齐射</option>
           <option value="missile">导弹尾焰</option><option value="flare">热诱弹</option>
-          <option value="dust">倒楼扬尘</option></select><span data-fx-time></span><button data-fx-rate aria-label="切换试放速度">1×</button></div>
+          <option value="dust">倒楼扬尘</option><option value="vehicle">车辆扬尘</option>
+          <option value="rotor">旋翼下洗</option><option value="wake">水面航迹</option>
+          <option value="smoke">烟幕展开</option></select><span data-fx-time></span><button data-fx-rate aria-label="切换试放速度">1×</button></div>
         <div class="dg-fx-controls">
           <button data-fx-play>试放</button>
           <input type="range" min="0" step="5" data-fx-seek aria-label="特效进度" />

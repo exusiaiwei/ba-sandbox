@@ -12,7 +12,7 @@ export interface ReplayBuildings extends ReplayGarrisons {
     includeNonEnterable: boolean;
     includeDestroyed: boolean;
     exclude: ReadonlySet<number>;
-  }): { idx: number; x?: number; y?: number } | null;
+  }): { idx: number; x?: number; y?: number; footprints?: readonly RubbleFootprint[] } | null;
   setDestroyed(indices: Iterable<number>): {
     changed: boolean;
     footprints: RubbleFootprint[];
@@ -20,7 +20,7 @@ export interface ReplayBuildings extends ReplayGarrisons {
   };
 }
 
-interface Collapse { t: number; idx: number; x?: number; y?: number }
+interface Collapse { t: number; idx: number; x?: number; y?: number; footprints?: readonly RubbleFootprint[] }
 
 interface BattleFrame extends ReplayFrame {
   readonly collapses: readonly Collapse[];
@@ -52,7 +52,8 @@ function resolveBuildings(replay: ParsedReplay, buildings: ReplayBuildings) {
       ?? buildings.findBuilding(ev.x, ev.y, 180, { ...opts, includeNonEnterable: true });
     if (hit) {
       used.add(hit.idx);
-      resolved.push({ t: ev.t, idx: hit.idx, x: hit.x, y: hit.y });
+      resolved.push({ t: ev.t, idx: hit.idx, x: hit.x, y: hit.y,
+        ...(hit.footprints?.length ? { footprints: hit.footprints } : {}) });
     }
   }
   return resolved;

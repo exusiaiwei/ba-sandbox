@@ -5,21 +5,20 @@ import type { View } from "./view";
 import { DEFAULT_SUPPLY_R } from "./overlay";
 import type { ReplayColors, Team } from "./replay-colors";
 import { sampleUnitAt, trackUnitDef, type ParsedReplay, type ReplayFrame, type ReplayKill, type ReplayUnitTrack } from "./replay";
-import type { ReplayTimelineFrame } from "./replay-timeline";
+import type { VisualFrame } from "./replay-impacts.ts";
 import { DUST_MS, FireLayer, FLARE_MS, gunForAmmo } from "./effects/fire.ts";
+import { MotionLayer } from "./effects/motion.ts";
+import { MAX_SMOKES, SmokeLayer } from "./effects/smoke.ts";
 import { ammoVersion } from "./effects/ammo.ts";
 import { EffectsLayer, MAX_DESTRUCTIONS, type Destruction } from "./effects/layer.ts";
 import { smokeRingTexture } from "./smoke-tex";
 import {
-  dioramaSmokeGeometry,
   dioramaSupplyBeaconGeometry,
   dioramaSupplyGeometry,
-  makeDioramaSmokeMaterial,
   makeDioramaSupplyMaterial,
 } from "./diorama-fx";
 
 const MAX_UNITS = 512;
-const MAX_SMOKES = 256;
 const MAX_SUPPLIES = 128;
 const MAX_LINES = 1024;
 
@@ -50,7 +49,8 @@ function flush(mesh: THREE.InstancedMesh, count: number) {
 export class ReplayMeshes {
   readonly group = new THREE.Group();
   private readonly unitMesh: THREE.InstancedMesh;
-  private readonly smokeCloudMesh: THREE.InstancedMesh;
+  private smoke?: SmokeLayer;
+  private motion?: MotionLayer;
   private readonly smokeRingMesh: THREE.InstancedMesh;
   private readonly supplyRingMesh: THREE.InstancedMesh;
   private readonly supplyFillMesh: THREE.InstancedMesh;
@@ -78,9 +78,6 @@ export class ReplayMeshes {
 
     // 2. 低模立体高耸棉絮烟幕（与低模树同宗平直着色 + 地面精确 LOS 虚线遮蔽环）
     const sPlane = new THREE.PlaneGeometry(2, 2).rotateX(-Math.PI / 2);
-    const sCloudMat = makeDioramaSmokeMaterial(0.86, true);
-    this.smokeCloudMesh = this.pool(dioramaSmokeGeometry(), sCloudMat, MAX_SMOKES, 6);
-
     const sRingMat = new THREE.MeshBasicMaterial({
       map: smokeRingTexture(),
       color: 0xffffff,
@@ -137,11 +134,15 @@ export class ReplayMeshes {
     this.effects.clear();
     this.fire?.dispose();
     this.fire = undefined;
+    this.motion?.dispose();
+    this.motion = undefined;
+    this.smoke?.dispose();
+    this.smoke = undefined;
     for (const mesh of this.pools) mesh.count = 0;
     this.lineGeo.setDrawRange(0, 0);
   }
 
-  draw(hf: HeightField, frame: ReplayTimelineFrame, replay: ParsedReplay, layers: ReplayLayers) {
+  draw(hf: HeightField, frame: VisualFrame, replay: ParsedReplay, layers: ReplayLayers) {
     this.drawSmokes(hf, frame, layers);
     this.drawSupplies(hf, frame, layers);
     this.drawUnitsAndTracers(hf, frame, replay, layers);
@@ -155,42 +156,24 @@ export class ReplayMeshes {
     const smList = layers.showSmokes ? f.smokes : [];
     const sCount = Math.min(MAX_SMOKES, smList.length);
     const is3d = this.view.mode === "3d";
-    const brief = layers.brief;
+    if (sCount) this.smoke ??= new SmokeLayer(this.group);
+    this.smoke?.begin();
     for (let i = 0; i < sCount; i++) {
       const sm = smList[i];
       const g = hf.meshHeight(sm.x, sm.y) * e;
       const age = f.tMs - sm.t;
       const rem = sm.endT - f.tMs;
-      // 平滑展开（1.5s）与消散（最后 3s），让低模立体烟团缓缓鼓起又缓缓扁塌消散
-      const grow = Math.min(1, 0.42 + 0.58 * (age / 1500));
-      const fade = Math.min(1, 0.35 + 0.65 * (rem / 3000));
-      const life = Math.min(grow, fade);
-      const sc = sm.r * life;
-      // 完整烟幕高度 26–30 m，与树林齐高或略高于树冠，还原战术烟墙的立体压迫感
-      const billow = 1 + .038 * Math.sin(age * .002 + sm.unitNetId);
-      const h = is3d ? Math.min(34, hf.rules.smokeHeight * 1.42) * Math.sqrt(life) * billow : 1.5;
-      const rot = ((sm.unitNetId * 1.73 + sm.t * 0.0013 + age * 0.00004) % (Math.PI * 2));
-      col.set(
-        brief
-          ? (sm.source === "arty" ? 0x8ea6be : 0xa0b4c6)
-          : (sm.source === "arty" ? 0xe0ecfa : 0xf4f6f8),
-      );
-
-      dummy.position.set(sm.x, g + (is3d ? 0.4 : 2.2), sm.y);
-      dummy.rotation.set(0, rot, 0);
-      dummy.scale.set(sc * 1.04, h, sc * 1.04);
-      dummy.updateMatrix();
-      this.smokeCloudMesh.setMatrixAt(i, dummy.matrix);
-      this.smokeCloudMesh.setColorAt(i, col);
-
+      this.smoke!.puff(sm.x, g, sm.y, sm.r, Math.min(34, hf.rules.smokeHeight * 1.42),
+        sm.unitNetId * 1.73 + sm.t * .0013, age, rem, sm.source === "arty", layers.brief, !is3d);
+      col.set(layers.brief ? 0x96aabf : sm.source === "arty" ? 0xe0ecfa : 0xf4f6f8);
       dummy.position.set(sm.x, g + 2.4, sm.y);
       dummy.rotation.set(0, 0, 0);
-      dummy.scale.set(sc, 1, sc);
+      dummy.scale.set(sm.r, 1, sm.r);
       dummy.updateMatrix();
       this.smokeRingMesh.setMatrixAt(i, dummy.matrix);
       this.smokeRingMesh.setColorAt(i, col);
     }
-    flush(this.smokeCloudMesh, sCount);
+    this.smoke?.end();
     flush(this.smokeRingMesh, sCount);
   }
 
@@ -243,18 +226,20 @@ export class ReplayMeshes {
     flush(this.supplyBeaconMesh, supIdx);
   }
 
-  private drawUnitsAndTracers(hf: HeightField, f: ReplayTimelineFrame, r: ParsedReplay, layers: ReplayLayers) {
+  private drawUnitsAndTracers(hf: HeightField, f: VisualFrame, r: ParsedReplay, layers: ReplayLayers) {
     const { dummy, col } = this;
     const e = this.view.exag;
     const fire = this.view.mode === "3d" && layers.showTracers
       ? this.fire ??= new FireLayer(this.group) : undefined;
     this.fire?.begin();
+    const motion = fire ? this.motion ??= new MotionLayer(this.group) : undefined;
+    this.motion?.begin();
     if (fire) for (let i = f.collapses.length - 1; i >= 0; i--) {
       const event = f.collapses[i];
       if (f.tMs - event.t >= DUST_MS) break;
       const { x, y } = event;
       if (x != null && y != null && hf.inside(x, y))
-        fire.collapse(f.tMs - event.t, event.idx, x, hf.meshHeight(x, y) * e, y);
+        fire.collapse(f.tMs - event.t, event.idx, x, hf.meshHeight(x, y) * e, y, event.footprints);
     }
     // 3. 单位地面光圈（按玩家分色）+ 空中单位垂线
     let uIdx = 0;
@@ -274,13 +259,13 @@ export class ReplayMeshes {
       lIdx++;
     };
 
-    for (const u of f.units) {
+    for (const u of f.displayUnits) {
       if (u.inTransport) continue;
       if (!layers.matchesCat(u.track)) continue;
       if (layers.hideUnit(u.track.netId, u.track.team)) continue;
       if (layers.filterPlayerId !== null && u.track.clientId !== layers.filterPlayerId) continue;
       if (!hf.inside(u.x, u.y)) continue;
-      if (fire && u.track.flareT && layers.visible(u.track.netId, u.track.team)) {
+      if (fire && !u.falling && u.track.flareT && layers.visible(u.track.netId, u.track.team)) {
         const { flareT, flareV, flareMax } = u.track;
         let lo = 0, hi = flareT.length;
         while (lo < hi) {
@@ -300,6 +285,15 @@ export class ReplayMeshes {
       const pHex = layers.colors.player(u.track.clientId, u.track.team);
       const g = hf.meshHeight(u.x, u.y) * e;
       const alt = Math.max(0, u.elev - hf.ground(u.x, u.y));
+      const type = trackUnitDef(u.track)?.type;
+      if (motion && !u.falling && !u.inBuilding && layers.visible(u.track.netId, u.track.team)) {
+        const tr = u.track;
+        if (type === "Vehicle" && alt < 4 && tr.t.length > 1 && f.tMs - tr.t[tr.t.length - 1] < 2800) {
+          motion.vehicle(hf, e, f.tMs, tr.netId, t => sampleUnitAt(tr, t));
+        } else if (type === "Helicopter" && alt < 28) {
+          motion.rotor(hf, e, f.tMs, tr.netId, u.x, u.y, alt);
+        }
+      }
       if (uIdx < MAX_UNITS) {
         dummy.position.set(u.x, g + 2.2, u.y);
         dummy.rotation.set(0, 0, 0);
@@ -311,7 +305,7 @@ export class ReplayMeshes {
         this.unitMesh.setColorAt(uIdx, col);
         uIdx++;
       }
-      if (alt > 12 || (alt > 2.2 && trackUnitDef(u.track)?.type === "Helicopter")) {
+      if (alt > 12 || (alt > 2.2 && type === "Helicopter")) {
         const c = col.set(pHex);
         pushLine(u.x, g + 1, u.y, u.x, g + alt, u.y, c.r * 0.4, c.g * 0.4, c.b * 0.4, c.r, c.g, c.b);
       }
@@ -358,21 +352,20 @@ export class ReplayMeshes {
       }
     }
     this.fire?.end();
+    this.motion?.end();
     (this.lineGeo.getAttribute("position") as THREE.BufferAttribute).needsUpdate = true;
     (this.lineGeo.getAttribute("color") as THREE.BufferAttribute).needsUpdate = true;
     this.lineGeo.setDrawRange(0, lIdx * 2);
   }
 
   /** 沿用回放已公开的击毁事件，不从射击终点或伤害量推断命中。 */
-  private drawEffects(hf: HeightField, frame: ReplayFrame, layers: ReplayLayers) {
+  private drawEffects(hf: HeightField, frame: VisualFrame, layers: ReplayLayers) {
     this.events.length = 0;
-    for (const k of frame.recentKills) {
-      const { x, y } = k.airborneLoss ?? k;
-      if (!hf.inside(x, y) || !layers.visibleLoss(k)) continue;
-      const altitude = k.airborneLoss ? Math.max(0, k.airborneLoss.elev - hf.ground(x, y)) : 0;
+    for (const { loss, t, x, y } of frame.impacts) {
+      if (!hf.inside(x, y) || !layers.visibleLoss(loss)) continue;
       this.events.push({
-        kind: "destruction", atMs: k.t, seed: k.victimNetId,
-        x, z: y, ground: hf.meshHeight(x, y) * this.view.exag + altitude,
+        kind: "destruction", atMs: t, seed: loss.victimNetId,
+        x, z: y, ground: hf.meshHeight(x, y) * this.view.exag,
       });
       if (this.events.length === MAX_DESTRUCTIONS) break;
     }

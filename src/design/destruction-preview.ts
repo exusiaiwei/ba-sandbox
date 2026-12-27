@@ -2,6 +2,8 @@ import type { View } from "../view.ts";
 import { iconTint } from "../icons.ts";
 import { LABEL_COLORS } from "../replay-colors.ts";
 import { SkullLayer } from "../effects/skull.ts";
+import { MotionLayer } from "../effects/motion.ts";
+import { SmokeLayer } from "../effects/smoke.ts";
 import { FireLayer } from "../effects/fire.ts";
 import { DESTRUCTION_MS, EffectsLayer } from "../effects/layer.ts";
 
@@ -18,6 +20,8 @@ export function setupDestructionPreview(host: PreviewHost, root: HTMLElement) {
   const skulls = new SkullLayer(view.canvas.parentElement!);
   const kind = root.querySelector<HTMLSelectElement>("[data-fx-kind]")!;
   let fire: FireLayer | undefined;
+  let motion: MotionLayer | undefined;
+  let smoke: SmokeLayer | undefined;
   const play = root.querySelector<HTMLButtonElement>("[data-fx-play]")!;
   const restart = root.querySelector<HTMLButtonElement>("[data-fx-restart]")!;
   const slider = root.querySelector<HTMLInputElement>("[data-fx-seek]")!;
@@ -42,6 +46,10 @@ export function setupDestructionPreview(host: PreviewHost, root: HTMLElement) {
     skulls.clear();
     fire?.dispose();
     fire = undefined;
+    motion?.dispose();
+    motion = undefined;
+    smoke?.dispose();
+    smoke = undefined;
     sync();
     view.requestRender();
   }
@@ -51,7 +59,8 @@ export function setupDestructionPreview(host: PreviewHost, root: HTMLElement) {
     if (!sample || frame) {
       host.use3D();
       const hf = view.hf;
-      const [x, z] = hf.data.info.slug === "black-coast" ? [4600, 3010] : view.getCam().t;
+      const [x, z] = hf.data.info.slug === "black-coast"
+        ? kind.value === "wake" ? [5440, 1520] : [4600, 3010] : view.getCam().t;
       sample = { hf, x, z };
       // 微缩林缘近景，适当右移演示中心，避开左侧设计面板。
       const offset = view.canvas.clientWidth > 830 ? 34 : 0;
@@ -95,6 +104,29 @@ export function setupDestructionPreview(host: PreviewHost, root: HTMLElement) {
       layer.draw([{ kind: "destruction", seed: 208, x, z, ground, atMs: 0 }], age, view.mode);
       return;
     }
+    if (kind.value === "smoke") {
+      smoke ??= new SmokeLayer(view.scene);
+      smoke.begin();
+      smoke.puff(x, ground, z, 32, 29, 33, age, DESTRUCTION_MS - age, false, false, false);
+      smoke.end();
+      return;
+    }
+    if (["vehicle", "rotor", "wake"].includes(kind.value)) {
+      motion ??= new MotionLayer(view.scene);
+      motion.begin();
+      if (kind.value === "rotor") {
+        motion.rotor(hf, view.exag, age, 11, x, z, 8 + 18 * ((age - 2500) / 2500) ** 2);
+      } else {
+        const wake = kind.value === "wake";
+        motion.vehicle(hf, view.exag, age, 11, t => {
+          const px = x + (t - 1800) * (wake ? .012 : .021);
+          const y = z + Math.sin(t * .001) * 7;
+          return { x: px, y, elev: hf.ground(px, y) };
+        });
+      }
+      motion.end();
+      return;
+    }
     fire ??= new FireLayer(view.scene);
     fire.begin();
     if (kind.value === "fire") {
@@ -132,7 +164,7 @@ export function setupDestructionPreview(host: PreviewHost, root: HTMLElement) {
     example(id: string) {
       if (!Array.from(kind.options).some(option => option.value === id)) return;
       kind.value = id;
-      seek(id === "burst" ? 240 : id === "fire" ? 55 : 920, false);
+      seek(id === "burst" ? 240 : id === "fire" ? 55 : ["vehicle", "wake", "rotor", "smoke"].includes(id) ? 2310 : 920, false);
     },
     preview(paused = false) {
       if (!sample || age === DESTRUCTION_MS) seek(paused ? 240 : 0, !paused);

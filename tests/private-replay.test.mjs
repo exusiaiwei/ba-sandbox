@@ -122,11 +122,11 @@ test("回放绘制按图层和点亮结果更新实例，退出清空烟幕、�
   const meshes = new ReplayMeshes({ scene: new Scene(), mode: "3d", exag: 1 });
   const track = { netId: 7, clientId: 2, team: 0 };
   const frame = {
-    tMs: 2000, units: [{ track, x: 8, y: 10, elev: 100 }], shots: [], missiles: [],
+    tMs: 2000, displayUnits: [{ track, x: 8, y: 10, elev: 100 }], shots: [], missiles: [],
     smokes: [{ unitNetId: 7, x: 9, y: 10, r: 45, t: 0, endT: 20000 }],
     supplies: [{ supply: { ...track, x: 10, y: 12, initialPoints: 100 }, points: 90 }],
     collapses: [],
-    recentKills: [{ x: 12, y: 14, victimTeam: 1, victimNetId: 10, t: 1500 }],
+    impacts: [{ x: 12, y: 14, loss: { victimTeam: 1, victimNetId: 10, t: 1500 }, t: 1500 }],
   };
   const layers = {
     colors: new ReplayColors([], 0), matchesCat: () => true, filterPlayerId: null,
@@ -146,7 +146,7 @@ test("回放绘制按图层和点亮结果更新实例，退出清空烟幕、�
   assert.equal(lines.geometry.drawRange.count, 0);
   assert.equal(frame.smokes.length, 1);
   const crossfire = {
-    ...frame, recentKills: [],
+    ...frame, impacts: [],
     shots: [{ shot: { t: 1980, weaponSlot: 19, shooterNetId: 7, targetNetId: 8 },
       ax: 10, ay: 10, ae: 2, bx: 90, by: 90, be: 3, team: 0, ageMs: 20 }],
     missiles: [{ track: { netId: 99, team: 1, clientId: 3 }, x: 10, y: 10, elev: 20, px: 20, py: 20, pe: 21 }],
