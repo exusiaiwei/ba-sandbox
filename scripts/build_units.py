@@ -744,12 +744,23 @@ def main():
         + '  return high.has(id) ? "high" : low.has(id) ? "low" : undefined;\n}\n'
         + 'export const radars = new Map<number, readonly [low: number, high: number, warmupMs: number]>([\n'
         + "".join(radars) + ']);\n')
-    # 回放中的 weaponSlot 是弹药编号。只导出外观分组，不能当作弹速、命中或威力。
+    # 回放中的 weaponSlot 是弹药编号。大口径直射单独取初速，分组本身不表示威力。
+    direct, speeds = [], []
     kinds = {"light": [], "cannon": [], "heavy": []}
     for aid, ammo in sorted(ammos.items()):
         parts = ammo["Name"].split()
         if not parts:
             continue
+        if ammo["TrajectoryType"] == 10 and ammo["MuzzleVelocity"] > 0:
+            speeds.append([aid, ammo["MuzzleVelocity"]])
+            kind = next((k for k in ("AP", "HEAT", "HE", "HESH") if k in parts), None)
+            if kind and parts[0] == "Round" and parts[1].isdigit() and int(parts[1]) >= 75:
+                row = [aid, [kind, ammo["MuzzleVelocity"]]]
+                if (kind == "AP" and ammo["ArmorTargeted"] == 1
+                        and not ammo["StressAOERadius"] and not ammo["HealthAOERadius"]):
+                    row[1].append([ammo["StressDamage"], ammo["PenetrationAtMinRange"],
+                                   ammo["PenetrationAtGroundRange"], ammo["GroundRange"] - ammo["MinimalRange"]])
+                direct.append("  " + json.dumps(row) + ",\n")
         if parts[0] in ("InfBullet", "Bullet"):
             kinds["light"].append(aid)
         elif parts[0] in ("Shell", "Obus"):
@@ -776,6 +787,10 @@ def main():
         '// 由 scripts/build_units.py 生成，仅用于本站回放的外观。\n'
         f'export const ammoVersion = "{version}";\n'
         + "".join(f'export const {k} = new Set({json.dumps(v)});\n' for k, v in kinds.items())
+        + f'export const directSpeeds = new Map<number, number>({json.dumps(speeds)});\n'
+        + 'export type GunAmmo = readonly [kind: "AP" | "HEAT" | "HE" | "HESH", speed: number,\n'
+        + '  kinetic?: readonly [stress: number, near: number, far: number, range: number]];\n'
+        + 'export const directGuns = new Map<number, GunAmmo>([\n' + "".join(direct) + ']);\n'
         + f'export const rocketBurn = new Map<number, number>({json.dumps(burn)});\n')
     OUT.write_text(json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")))
     print(f"客户端 {version} · {len(visible_ids)} 个可选单位 / {len(out)} 条记录 / {len(specs)} 个专精")

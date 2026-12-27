@@ -198,6 +198,23 @@ test("回放绘制按图层和点亮结果更新实例，退出清空烟幕、�
   assert.ok(pools.slice(-2).some(m => m.count > 0));
   meshes.draw(hf, frame, replay, { ...active, visibleLoss: () => false });
   assert.ok(pools.slice(-2).every(m => m.count === 0));
+  const tank = () => ({ type: "Vehicle", h: 3 });
+  const bound = { ...track, ...trackDefinitions({ unitDef: tank, resolve: tank }, 1),
+    spawnMs: 0, despawnMs: 8000, t: [0], x: [10], y: [10], yaw: [0], elev: [0], garrison: [] };
+  const ap = { ...crossfire.shots[0].shot, weaponSlot: 11 };
+  const duel = { unitByNetId: new Map([[7, bound], [8, { ...bound, netId: 8, team: 1, x: [535] }]]), shots: [ap] };
+  const cannon = { ...crossfire, displayUnits: [], missiles: [], shots: [{ ...crossfire.shots[0], shot: ap }] };
+  meshes.draw(hf, cannon, duel, active);
+  assert.equal(fire[0].count, 3); // 炮口亮芯、火焰和一条曳光，去掉原有的通用炮线
+  assert.equal(lines.geometry.drawRange.count, 0);
+  for (const opts of [{ visible: id => id === 7 }, { visible: id => id === 8 }, { filterPlayerId: 99 },
+    { matchesCat: () => false }, { showTracers: false }]) {
+    meshes.draw(hf, cannon, duel, { ...active, ...opts });
+    assert.ok(fire.every(m => !m.count));
+  }
+  meshes.draw(hf, cannon, duel, { ...active, siteVersion: undefined });
+  assert.ok(fire.every(m => !m.count));
+  assert.equal(lines.geometry.drawRange.count, 2);
   const gun = () => ({ flight: [{ id: 931, kind: 40, min: 750, max: 2750, velocity: 50, top: 280, accel: 70 }] });
   const launcher = { ...track, ...trackDefinitions({ unitDef: gun, resolve: gun }, 1),
     spawnMs: 0, despawnMs: 8000, t: [0], x: [10], y: [10], yaw: [0], elev: [0], garrison: [] };

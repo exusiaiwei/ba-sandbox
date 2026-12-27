@@ -68,6 +68,9 @@ export interface ReplayShot {
   gx: number;
   gy: number;
   weaponSlot: number;
+  /** 101 发射消息中的炮口俯仰、方位角，沿用游戏坐标。 */
+  pitchDeg?: number;
+  yawDeg?: number;
 }
 
 export interface ReplaySmoke {
@@ -296,9 +299,9 @@ function projectY(z: Float32Array, mapH: number): Float32Array {
 
 function bindShots(raw: RawReplay, catalog: ReplayCatalog, mapH: number, units: Map<number, ReplayUnitTrack>) {
   const shots: ReplayShot[] = [];
-  for (const { t, shooterNetId, targetNetId, gx, gz, weaponSlot } of raw.shots) {
+  for (const { t, shooterNetId, targetNetId, gx, gz, weaponSlot, pitchDeg, yawDeg } of raw.shots) {
     const gy = gz === undefined ? 0 : mapH - gz;
-    if (targetNetId > 0 || (gx !== 0 && gy !== 0)) shots.push({ t, shooterNetId, targetNetId, gx, gy, weaponSlot });
+    if (targetNetId > 0 || (gx !== 0 && gy !== 0)) shots.push({ t, shooterNetId, targetNetId, gx, gy, weaponSlot, pitchDeg, yawDeg });
   }
 
   const artillerySmoke = catalog.replaySmokeAmmo(raw.header.clientVersion);
@@ -584,7 +587,7 @@ export function bindReplay(raw: RawReplay, catalog: ReplayCatalog, mapH: number,
 
 // ---------- O(log K) 时间轴采样 ----------
 
-function upperBound(arr: Uint32Array, val: number): number {
+export function upperBound(arr: Uint32Array, val: number): number {
   let lo = 0;
   let hi = arr.length;
   while (lo < hi) {

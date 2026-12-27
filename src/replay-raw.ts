@@ -114,6 +114,8 @@ interface RawShot {
   /** 无对地坐标时保持 undefined，不能和坐标轴 z=0 混淆。 */
   gz?: number;
   weaponSlot: number;
+  pitchDeg?: number;
+  yawDeg?: number;
 }
 
 type SmokeEvent =
@@ -990,12 +992,13 @@ export async function decodeReplayRaw(zip: ZipReader, header: ReplayHeader): Pro
             let targetNetId = 0;
             let weaponSlot = 0;
             let ammoRem = 0;
-            let pitchDeg = 315;
+            let pitchDeg: number | undefined, yawDeg: number | undefined;
             let gx = 0;
             let gz: number | undefined;
             let gBuf: Uint8Array | undefined;
             for (const f of sp) {
               if (f.fn === 1 && f.f !== undefined) pitchDeg = f.f;
+              else if (f.fn === 2 && f.f !== undefined) yawDeg = f.f;
               else if (f.fn === 3 && f.v !== undefined) weaponSlot = f.v;
               else if (f.fn === 5 && f.b && f.b.length > 0) gBuf = f.b;
               else if (f.fn === 6 && f.v !== undefined) targetNetId = f.v;
@@ -1011,11 +1014,11 @@ export async function decodeReplayRaw(zip: ZipReader, header: ReplayHeader): Pro
               }
             }
             if (targetNetId > 0 || gx !== 0) {
-              const shot = { t: tMs, shooterNetId: netId, targetNetId, gx, gz, weaponSlot };
+              const shot = { t: tMs, shooterNetId: netId, targetNetId, gx, gz, weaponSlot, pitchDeg, yawDeg };
               shots.push(shot);
               // 不知道弹种，先记录对地射击的发射位置和仰角。绑定目录后再判断是否为烟幕。
               const u = gx !== 0 ? unitsMap.get(netId) : undefined;
-              if (u) smokeEvents.push({ source: "arty", shot, x: u.px, z: u.pz, pitchDeg, team: u.team });
+              if (u) smokeEvents.push({ source: "arty", shot, x: u.px, z: u.pz, pitchDeg: pitchDeg ?? 315, team: u.team });
             }
           }
         }

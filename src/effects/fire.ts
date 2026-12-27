@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import type { RubbleFootprint } from "../heightfield.ts";
 import { getAppearance } from "../appearance.ts";
+import { muzzleLife, type DirectRound } from "../replay-direct.ts";
 import { EffectBatches } from "./batches.ts";
 import { facets } from "./burst.ts";
 import { cannon, heavy, light } from "./ammo.ts";
@@ -122,6 +123,89 @@ export class FireLayer {
       const spread = 2 + u * 6;
       this.cloud(x + axis.x * d + Math.cos(a) * spread, y + 1 + u * (10 + i),
         z + axis.z * d + Math.sin(a) * spread, size * (.5 + 2.4 * u) * (1 - u), a + u, 0xcac1ac);
+    }
+  }
+
+  /** 主炮共用火光、棱片与烟尘批次。方向和弧高来自发射解，地形夸张只影响基线。 */
+  direct(round: DirectRound, age: number, exag: number) {
+    const { x, y, dx, dy, distance, duration, lift, kind, impact, vehicle } = round;
+    const start = round.start * exag + 4, end = round.end * exag + 4 + round.offset;
+    const s = this.scale, ap = kind === "AP";
+    const seed = (round.shot.t + round.shot.shooterNetId) % 29;
+    if (age < muzzleLife) {
+      const t = age / muzzleLife, u = Math.sqrt(t);
+      const nose = Math.min(7, distance * .1);
+      const mx = x + dx * nose, mz = y + dy * nose;
+      if (age < .145) {
+        const r = (1 - age / .145) ** .65 * s;
+        this.pose.quaternion.setFromUnitVectors(forward, this.axis.set(dx, (end - start + lift) / distance, dy).normalize());
+        this.ember(mx, start, mz, 5.2 * r);
+        this.pose.scale.set(3.3 * r, 3.3 * r, 13 * r);
+        this.spark(0xffcb70);
+      }
+      // 炮口两翼贴地卷尘，中间一小缕炮烟沿炮线散开。
+      for (let i = 0; i < 6; i++) {
+        const side = (i % 2 ? 1 : -1) * (2 + u * (10 + 3 * i));
+        const fwd = (i - 2) * 2.2 * u;
+        this.cloud(mx - dy * side + dx * fwd, start - 2 + t * (2 + i % 3), mz + dx * side + dy * fwd,
+          s * (1 + 11 * u) * (1 - t), seed + i + t, i % 3 ? 0xb7aa92 : 0xd4c5ab);
+      }
+      for (let i = 0; i < 3; i++) {
+        const d = (5 + i * 7) * u;
+        this.cloud(mx + dx * d, start + t * (9 + i * 3), mz + dy * d,
+          s * (2 + 9 * u) * (1 - t), seed + 2 * i - t, 0xd3cfc3);
+      }
+    }
+    if (age < duration) {
+      const u = age / duration;
+      const half = Math.min(distance * .09, ap ? 19 : 11, distance * u / 2);
+      if (half < .1) return;
+      const d = u * distance - half, k = d / distance;
+      const size = s * (impact ? 1 : 1 - u ** 5);
+      const h = start + (end - start) * k + lift * k * (1 - k);
+      this.axis.set(dx, (end - start + lift * (1 - 2 * k)) / distance, dy).normalize();
+      this.pose.quaternion.setFromUnitVectors(forward, this.axis);
+      this.pose.position.set(x + dx * d, h, y + dy * d);
+      this.pose.scale.set(1.15 * size, 1.15 * size, half);
+      this.spark(ap ? 0xfff9dc : 0xffd18a);
+      this.pose.scale.set(3.2 * size, 3.2 * size, half * 1.18);
+      this.glow(ap ? 0xffc267 : 0xff822c);
+      return;
+    }
+    if (!impact || impact === "kill" || age - duration >= .65) return;
+    const glance = impact === "glance", blast = !ap && kind !== "HEAT";
+    const t = (age - duration) / .65, u = Math.sqrt(t);
+    const edge = vehicle ? Math.min(distance * .05, 3) : 0;
+    const bx = x + dx * (distance - edge), bz = y + dy * (distance - edge);
+    if (t < .25) {
+      const r = s * (1 - t * 4) * (glance ? 2 : ap ? 3.8 : blast ? 6.5 : 5);
+      this.pose.quaternion.identity();
+      this.ember(bx, end, bz, r);
+    }
+    if (vehicle) {
+      // 扇面朝来弹一侧；疑似未穿只画单侧银屑，不画第二枚飞行弹。
+      for (let i = 0; i < (glance ? 5 : blast ? 6 : 10); i++) {
+        const life = t / (.45 + (i % 4) * .115);
+        if (life >= 1) continue;
+        const a = glance ? (seed % 2 ? 1 : -1) * (1.1 + i * .12) : (i - (blast ? 2.5 : 4.5)) * (blast ? .55 : .32);
+        const lateral = Math.sin(a), back = Math.cos(a);
+        const vx = -dx * back - dy * lateral, vz = -dy * back + dx * lateral;
+        const rise = .29 + ((seed + i * 7) % 9) * .12;
+        const d = (1 - (1 - life) ** 2) * (10 + (i % 3) * 5);
+        this.pose.position.set(bx + vx * d, end + rise * d - 14 * life * life, bz + vz * d);
+        this.pose.quaternion.setFromUnitVectors(forward, this.axis.set(vx, rise - 1.5 * life, vz).normalize());
+        const size = s * (1 - life);
+        const width = size * (.42 + (i % 3) * .12);
+        this.pose.scale.set(width, width, size * (glance ? 5.2 : ap ? 3.8 : 2.9));
+        this.spark(glance ? 0xd7e9f2 : i % 3 ? white : 0xffb341);
+      }
+    }
+    if (!glance) {
+      for (let i = 0; i < (blast ? 7 : 4); i++) {
+        const a = seed + 2.4 * i, d = (blast ? 13 : 7) * u;
+        this.cloud(bx + Math.cos(a) * d, end + (7 + i) * t, bz + Math.sin(a) * d,
+          (blast ? 12 : ap ? 5.5 : 8) * s * (.2 + u) * (1 - t), a + t, ap ? 0x7d7770 : 0xac9680);
+      }
     }
   }
 

@@ -41,7 +41,7 @@ function fixture() {
   };
   const emit = (ext, data) => [2, ext, 0, 0, 22, 0, data.length, ...data];
   const ground = [13, ...f32(300), 29, ...f32(420)];
-  const fire = target => emit(0x64, [8, 101, ...field(3, field(1, [24, 73, ...target]))]);
+  const fire = target => emit(0x64, [8, 101, ...field(3, field(1, [13, ...f32(358.75), 21, ...f32(47.5), 24, 73, ...target]))]);
   const zone = [8, 3, ...field(2, [...field(1, [8, 2, 16, 1]), 16, 1, 24, 1])];
   const stream = Uint8Array.from([
     ...record(10, spawn("Unit", 11, 1, 100, 200, [53, ...f32(8)])),
@@ -126,6 +126,7 @@ test("Node 直接解码一次，换地图、目录和改装后，投影、坠机
   for (const [r, h] of [[a, 1000], [b, 2000]]) {
     const frame = sampleReplayFrame(r, 1200);
     assert.deepEqual([frame.units[0].y, frame.supplies[0].supply.y, frame.missiles[0].y], [h - 200, h - 210, h - 220]);
+    assert.deepEqual([frame.shots[0].shot.pitchDeg, frame.shots[0].shot.yawDeg], [358.75, 47.5]);
     assert.deepEqual([frame.shots[0].shot.gy, frame.shots[0].by, frame.shots[1].by], [0, h - 300, h - 420]);
   }
   assert.equal(bindReplay(raw, catalog, 2000, caps).capEvents[0].capIdx, 1);
