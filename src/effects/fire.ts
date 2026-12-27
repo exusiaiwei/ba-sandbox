@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import type { RubbleFootprint } from "../heightfield.ts";
 import { getAppearance } from "../appearance.ts";
 import { EffectBatches } from "./batches.ts";
 import { facets } from "./burst.ts";
@@ -10,10 +11,19 @@ export function gunForAmmo(id: number): Gun | undefined {
 }
 
 const forward = new THREE.Vector3(0, 0, 1);
-const TAU = Math.PI * 2;
 const warm = 0xffae44, white = 0xfff3c1;
 export const FLARE_MS = 1650;
 export const DUST_MS = 2300;
+
+/** 将射线与旋转后的外墙求交，碎块和灰尘从墙角散开，不会埋在大型厂房内部。 */
+function edge(fp: RubbleFootprint | undefined, angle: number, x: number, z: number) {
+  const dx = Math.cos(angle), dz = Math.sin(angle);
+  if (!fp) return { x, z, dx, dz };
+  const u = (dx * fp.c - dz * fp.s) / Math.max(1, fp.hx);
+  const v = (dx * fp.s + dz * fp.c) / Math.max(1, fp.hz);
+  const d = 1 / (fp.shape === "box" ? Math.max(Math.abs(u), Math.abs(v)) : Math.hypot(u, v));
+  return { x: fp.wx + dx * d, z: fp.wz + dz * d, dx, dz };
+}
 
 // 光晕朝轮廓淡出，亮芯仍保留硬朗的棱面。复用同一组实例，无需后处理。
 function haloMaterial() {
@@ -155,15 +165,40 @@ export class FireLayer {
     }
   }
 
-  collapse(age: number, seed: number, x: number, ground: number, z: number) {
+  collapse(age: number, seed: number, x: number, ground: number, z: number,
+    footprints: readonly RubbleFootprint[] = []) {
     if (age < 0 || age >= DUST_MS) return;
     const t = age / DUST_MS;
-    for (let i = 0; i < 14; i++) {
-      const a = seed % 23 + TAU * i / 14;
-      const d = (i % 3 === 0 ? 13 : 26) * Math.sqrt(t);
-      const r = (8 + i % 4) * (1 - t) * (.55 + 3.2 * Math.sqrt(t)) * this.scale;
-      this.cloud(x + d * Math.cos(a), ground + 2 + (9 + i % 6) * t, z + d * Math.sin(a),
-        r, a + t * 1.5, i % 2 ? 0xb9a68c : 0xd8c9af);
+    // 先塌顶，再向外翻起贴地的灰尘。近处碎石各自有短促的抛物线和一次回弹。
+    const fragments = getAppearance().effects.fragments;
+    for (let i = 0; i < fragments; i++) {
+      const a = seed % 13 + 2.4 * i;
+      const u = (age - 45 - (i * 43 % 170)) / (540 + i * 41);
+      if (u <= 0 || u >= 1.32) continue;
+      const bounce = u > 1;
+      const p = bounce ? (u - 1) / .32 : u;
+      const h = 4 * p * (1 - p) * (bounce ? 1.15 : 6 + (seed + i * 7) % 8);
+      const wall = footprints.length ? footprints[i % footprints.length] : undefined;
+      const start = edge(wall, a, x, z);
+      const d = (wall ? 0 : 5) + (9 + i * 1.8) * (bounce ? 1 + .14 * p : u) * this.scale;
+      const r = (1.1 + (i % 3) * .55) * (bounce ? 1 - p : 1) * this.scale;
+      const drop = Math.max(0, 1 - u) * (wall?.ruinH ?? 0);
+      this.pose.position.set(start.x + start.dx * d, ground + drop + h + r, start.z + start.dz * d);
+      this.pose.rotation.set(a + 5 * u, i, 8 * u);
+      this.pose.scale.set(r * .85, r * 1.42, r);
+      this.spark(i % 2 ? 0x756252 : 0x938575);
+    }
+    const count = footprints.length ? Math.min(42, 22 + footprints.length * 3) : 17;
+    for (let i = 0; i < count; i++) {
+      const u = (t - (i % 4) * .039) / (1 - (i % 4) * .039);
+      if (u <= 0) continue;
+      const a = seed % 23 + 2.4 * i;
+      const wall = footprints.length ? footprints[i % footprints.length] : undefined;
+      const start = edge(wall, a, x, z);
+      const d = (wall ? 14 : i % 3 === 0 ? 13 : 28) * Math.sqrt(u);
+      const r = (8 + i % 4) * (1 - u) * (.32 + 3.75 * Math.sqrt(u)) * this.scale;
+      this.cloud(start.x + d * start.dx, ground + 1 + (8 + i % 9) * u, start.z + d * start.dz,
+        r, a + u, i % 2 ? 0xb9a68c : 0xd8c9af);
     }
   }
 }

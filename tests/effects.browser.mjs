@@ -68,6 +68,15 @@ try {
     await page.waitForFunction(() => sb.view.scene.getObjectByName("replay-fire")?.children.some(m => m.count > 0));
     assert.equal(await page.evaluate(() => !!sb.view.scene.getObjectByName("destruction:burst")), false);
   }
+  for (const kind of ["vehicle", "wake", "rotor", "smoke"]) {
+    await page.selectOption("[data-fx-kind]", kind);
+    await page.locator("[data-fx-seek]").evaluate(slider => {
+      slider.value = "2280";
+      slider.dispatchEvent(new Event("input"));
+    });
+    await page.waitForFunction(k => sb.view.scene.getObjectByName(k === "smoke" ? "replay-smoke" : "replay-motion")
+      ?.children[k === "wake" ? 1 : 0].count > 0, kind);
+  }
   assert.equal(await page.locator("#stage > .kill-skull").count(), 0);
   await page.setInputFiles("#replayFile", fileURLToPath(new URL("./fixtures/black-coast.synthetic.replay.zip", import.meta.url)));
   await page.waitForFunction(() => sb.replay.isPrivate && !sb.replay.pending && document.querySelector("[data-fx-play]").disabled);
@@ -75,11 +84,12 @@ try {
   assert.equal(await page.locator("#rpPickTable, #rpUnitFile, #rpRevisions, #rpEnvironment").count(), 0);
   assert.equal(await page.evaluate(() => sb.replay.binding.raw), null);
   // 合成录像本身没有战损，补一条已知坐标的击毁，不触碰真实存档。
-  await page.evaluate(() => {
+  await page.evaluate(async () => {
     const r = sb.replay;
     if (r.playing) r.togglePlay();
     r.replay.kills.push({ t: 150000, x: 4600, y: 3010, killerNetId: 11, victimNetId: 22,
       killerClientId: null, victimClientId: 2, killerTeam: 0, victimTeam: 1, victimCost: 60 });
+    r.present = (await import("/src/replay-impacts.ts")).impactTrack(r.replay, sb.view.hf);
     r.seek(150240, true);
   });
   const counts = () => page.evaluate(() => sb.replay.meshes.group.getObjectByName("destruction:burst").children.map(m => m.count));

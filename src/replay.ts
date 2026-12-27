@@ -100,7 +100,7 @@ export interface ReplayKill {
   killerTeam: 0 | 1 | null;
   victimTeam: 0 | 1;
   victimCost: number;
-  /** 空中击毁可能早于坠地。战报保留落点，事件按击毁位置显示。 */
+  /** 空中击毁可能早于坠地。此处保留击落位置，x/y 为最终落点。 */
   airborneLoss?: { x: number; y: number; elev: number };
   x: number;
   y: number;

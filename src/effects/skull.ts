@@ -4,7 +4,6 @@ import "./skull.css";
 
 interface Loss {
   t: number; x: number; y: number;
-  airborneLoss?: { x: number; y: number; elev: number };
 }
 
 const LIFE_MS = 2700;
@@ -36,10 +35,9 @@ export class SkullLayer {
     const size = Math.max(18, 25 - view.metersPerPixel() * 1.8) * getAppearance().effects.scale;
     for (const k of losses) {
       const age = time - k.t;
-      const { x, y } = k.airborneLoss ?? k;
+      const { x, y } = k;
       if (age < 0 || age >= LIFE_MS || !view.hf?.inside(x, y)) continue;
-      const altitude = k.airborneLoss ? Math.max(0, k.airborneLoss.elev - view.hf.ground(x, y)) : 0;
-      const p = view.project(x, y, altitude / view.exag);
+      const p = view.project(x, y);
       if (!p.visible || p.x < -size || p.x > clientWidth + size ||
           p.y < -size || p.y > clientHeight + size * 3 + 24) continue;
       let el = this.pool[count++];

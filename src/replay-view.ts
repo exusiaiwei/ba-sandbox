@@ -13,7 +13,8 @@ import type { MapInfo } from "./maps";
 import type { Environment } from "./environment";
 import { bindReplayScene, rebindReplayUnits, replayMap, type ReplayBinding } from "./replay-binding";
 import { catalogLab, ReplayCatalogUI, readUnitTable } from "./replay-catalog-ui";
-import { createReplayTimeline, type ReplayTimeline, type ReplayTimelineFrame } from "./replay-timeline";
+import { impactTrack, type VisualFrame } from "./replay-impacts.ts";
+import { createReplayTimeline, type ReplayTimeline } from "./replay-timeline";
 import { formatDist, VIEWSHED_PRESETS, type Overlay, type ViewshedPreset } from "./overlay";
 import { describeCrit } from "./plate-hud";
 import { BoardLayer } from "./board/layer.ts";
@@ -26,8 +27,6 @@ import {
   trackBaseDef,
   peekReplayZip,
   samplePlayerEcon,
-  sampleUnitAt,
-  sampleUnitStatus,
   squadAliveMen,
   trackUnitDef,
   type ParsedReplay,
@@ -112,7 +111,8 @@ export class ReplayPlayer {
   private skulls: SkullLayer;
 
   private replay: ParsedReplay | null = null;
-  private frame: ReplayTimelineFrame | null = null;
+  private frame: VisualFrame | null = null;
+  private present: ReturnType<typeof impactTrack> | null = null;
   private timeline: ReplayTimeline | null = null;
   private binding: ReplayBinding | null = null;
   private readonly table: ReplayCatalogUI;
@@ -217,8 +217,12 @@ export class ReplayPlayer {
     return [...this.frame?.destroyedBuildings ?? []];
   }
 
+  private displayed(track: ReplayUnitTrack) {
+    return this.frame?.displayUnits.find(u => u.track === track);
+  }
+
   private sampleFrame() {
-    this.frame = this.timeline!.sample(this.tMs);
+    this.frame = this.present!(this.timeline!.sample(this.tMs));
     if (this.frame.rubbleChanged) this.view.invalidateShadows();
   }
 
@@ -666,6 +670,7 @@ export class ReplayPlayer {
     this.binding = binding;
     this.replay = binding.parsed;
     this.timeline = createReplayTimeline(this.replay, this.view.hf!, this.scenery);
+    this.present = impactTrack(this.replay, this.view.hf!);
     this.fog.build();
     this.lastFogSync = 0;
     this.lastKdSync = 0;
@@ -716,6 +721,7 @@ export class ReplayPlayer {
     this.fog.build();
 
     this.timeline = createReplayTimeline(parsed, this.view.hf!, this.scenery);
+    this.present = impactTrack(parsed, this.view.hf!);
     this.table.show(binding);
 
     this.meshes.group.visible = true;
@@ -850,6 +856,7 @@ export class ReplayPlayer {
     document.documentElement.style.removeProperty("--team-0");
     document.documentElement.style.removeProperty("--team-1");
     this.frame = null;
+    this.present = null;
     this.timeline = null;
     this.binding = null;
     this.table.clear();
@@ -862,6 +869,7 @@ export class ReplayPlayer {
     this.spottedSupplies = new Set();
     this.fog.clearMesh();
     $("rpFowBar").hidden = true;
+    this.scenery.settleRuins([], 0);
     this.meshes.clear();
     this.clearLabels();
     this.labelRoot.hidden = true;
@@ -988,7 +996,7 @@ export class ReplayPlayer {
     if (this.selectedNetId !== null) {
       const track = this.replay.unitByNetId.get(this.selectedNetId);
       if (track && this.followSelected) {
-        const s = sampleUnitAt(track, this.tMs);
+        const s = this.displayed(track);
         if (s && !s.inTransport) this.view.centerOn(s.x, s.y, 0.22);
       }
       if (now - this.lastSelSync > 260) {
@@ -1019,6 +1027,7 @@ export class ReplayPlayer {
     // 采样已同步真实烟幕与废墟，绘制开关不影响点亮计算。
     this.overlay.setCapOwners(f.capOwners);
     this.syncTeamVision(forceFog || f.environmentChanged);
+    this.scenery.settleRuins(this.showTracers && this.view.mode === "3d" ? f.collapses : [], f.tMs);
     this.meshes.draw(hf, f, r, {
       colors: this.colors, selectedNetId: this.selectedNetId, filterPlayerId: this.filterPlayerId,
       team: this.teamView,
@@ -1104,8 +1113,8 @@ export class ReplayPlayer {
 
   private placeLabels() {
     if (!this.replay || !this.frame || !this.view.hf) return;
-    this.skulls.draw(this.view, this.frame.recentKills, this.frame.tMs,
-      k => iconTint(this.colors.player(k.victimClientId, k.victimTeam)));
+    this.skulls.draw(this.view, this.frame.impacts, this.frame.tMs,
+      ({ loss }) => iconTint(this.colors.player(loss.victimClientId, loss.victimTeam)));
     const r = this.replay;
     const hf = this.view.hf;
     const w = this.view.canvas.clientWidth;
@@ -1132,7 +1141,7 @@ export class ReplayPlayer {
     const counts = new Map<number, number>();
     const standalone: { u: SampledUnit; def: UnitDef | undefined; visState: "show" | "ghost" }[] = [];
 
-    for (const u of this.frame.units) {
+    for (const u of this.frame.displayUnits) {
       if (u.inTransport) continue;
       if (!this.matchesCat(u.track)) continue;
       const visState = this.enemyVis(u.track.netId, u.track.team);
@@ -1306,14 +1315,12 @@ export class ReplayPlayer {
     if (!this.replay || this.selectedNetId === null) return;
     const track = this.replay.unitByNetId.get(this.selectedNetId);
     const def = trackUnitDef(track);
-    const sample = track && sampleUnitAt(track, this.tMs);
+    const sample = track && this.displayed(track);
     if (!track || !def || !sample || sample.inTransport || this.enemyVis(track.netId, track.team) === "hide") {
       this.overlay.clearSelection();
       return;
     }
-    const st = sampleUnitStatus(track, this.tMs);
-    const su: SampledUnit = { track, ...sample, firing: false, ...st };
-    const { eye, inBuilding, footprints } = this.resolveUnitEye(su);
+    const { eye, inBuilding, footprints } = this.resolveUnitEye(sample);
     const pHex = this.colors.player(track.clientId, track.team);
     this.overlay.showReplayUnit(def, [sample.x, sample.y], eye, inBuilding, pHex, {
       ...this.inspectOpts,
@@ -1329,7 +1336,7 @@ export class ReplayPlayer {
     if (!box) return;
     const track = this.replay.unitByNetId.get(this.selectedNetId);
     if (!track) return;
-    const sample = sampleUnitAt(track, this.tMs);
+    const sample = this.displayed(track);
     if (!sample) {
       box.className = "uc-eye ruined";
       box.innerHTML = `<span class="lbl-k">当前时刻不在场</span><span class="eye-note">点击「定位」跳到该单位出动时刻</span>`;
@@ -1340,9 +1347,9 @@ export class ReplayPlayer {
       box.innerHTML = `<span class="lbl-k">当前状态</span><b>载具搭载中</b><span class="eye-note">下车后自动显示实时位置与视野</span>`;
       return;
     }
-    const st = sampleUnitStatus(track, this.tMs);
+    const st = sample;
     const def = trackUnitDef(track);
-    const eyeInfo = this.resolveUnitEye({ track, ...sample, firing: false, ...st });
+    const eyeInfo = this.resolveUnitEye(sample);
     const chips: string[] = [];
     const men = squadAliveMen(def, st.hp, track.maxHp);
     if (men) {
@@ -1396,7 +1403,7 @@ export class ReplayPlayer {
       card.replaceChildren();
       return;
     }
-    const sample = sampleUnitAt(track, this.tMs);
+    const sample = this.displayed(track);
     const pl = this.replay.players.get(track.clientId);
     const pHex = this.colors.player(track.clientId, track.team);
     const teamTag = this.colors.name(track.team);
@@ -1406,7 +1413,7 @@ export class ReplayPlayer {
       .map((p) => `<option value="${p.id}" title="${esc(p.desc)}"${this.inspectOpts.preset === p.id ? " selected" : ""}>${esc(p.label)}</option>`)
       .join("");
     const lifeTxt = track.deathReason === 2
-      ? `阵亡 @ ${fmtTime(track.despawnMs)}`
+      ? `阵亡 @ ${fmtTime(this.replay.kills.find(k => k.victimNetId === track.netId)?.t ?? track.despawnMs)}`
       : track.deathReason === 1
         ? track.despawnMs === this.replay.header.durationMs ? "终场已退还" : `离场约 ${fmtTime(track.despawnMs)}`
         : "存活至终局";
@@ -1473,7 +1480,7 @@ export class ReplayPlayer {
       this.syncSelectionOverlay(false);
     });
     card.querySelector('[data-act="focus"]')?.addEventListener("click", () => {
-      const s = sampleUnitAt(track, this.tMs) ?? { x: track.x[0], y: track.y[0] };
+      const s = this.displayed(track) ?? { x: track.x[0], y: track.y[0] };
       if (!sample) this.seek(track.spawnMs + 500, true, false, true);
       this.flyToPoint(s.x, s.y, 1200);
     });
@@ -1481,7 +1488,7 @@ export class ReplayPlayer {
       this.host.onLocalCamera();
       this.followSelected = !this.followSelected;
       if (this.followSelected) {
-        const s = sampleUnitAt(track, this.tMs);
+        const s = this.displayed(track);
         if (!s) this.seek(track.spawnMs + 500, true, false, true);
         else if (!s.inTransport) this.view.centerOn(s.x, s.y, 0.55);
       }
@@ -1848,9 +1855,9 @@ export class ReplayPlayer {
           }
           const tr = r.unitByNetId.get(pick);
           if (!tr) return;
-          const s = sampleUnitAt(tr, this.tMs);
+          const s = this.displayed(tr);
           if (!s && !this.pauseAt(tr.spawnMs + 500)) return;
-          const pos = sampleUnitAt(tr, this.tMs) ?? { x: tr.x[0], y: tr.y[0] };
+          const pos = this.displayed(tr) ?? { x: tr.x[0], y: tr.y[0] };
           this.selectUnit(pick);
           this.flyToPoint(pos.x, pos.y, 1200);
         };

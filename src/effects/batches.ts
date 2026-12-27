@@ -24,6 +24,28 @@ export class EffectBatches {
     };
   }
 
+  /** 逐实例渐隐，沿用同一批次。只使用专用几何和材质。 */
+  fading(geometry: THREE.BufferGeometry, capacity: number, order: number) {
+    const alpha = new THREE.InstancedBufferAttribute(new Float32Array(capacity), 1);
+    geometry.setAttribute("fxAlpha", alpha.setUsage(THREE.DynamicDrawUsage));
+    const material = new THREE.MeshBasicMaterial({
+      vertexColors: true, transparent: true, depthWrite: false, toneMapped: false,
+    });
+    material.onBeforeCompile = shader => {
+      shader.vertexShader = "attribute float fxAlpha; varying float vFxAlpha;\n" +
+        shader.vertexShader.replace("#include <begin_vertex>", "#include <begin_vertex>\nvFxAlpha = fxAlpha;");
+      shader.fragmentShader = "varying float vFxAlpha;\n" +
+        shader.fragmentShader.replace("#include <color_fragment>", "#include <color_fragment>\ndiffuseColor.a *= vFxAlpha;");
+    };
+    const emit = this.batch(geometry, material, capacity, order);
+    const mesh = this.meshes[this.meshes.length - 1];
+    return (tint: number, opacity: number) => {
+      if (mesh.count === capacity || opacity < .01) return;
+      alpha.setX(mesh.count, opacity);
+      emit(tint);
+    };
+  }
+
   reset() {
     for (const mesh of this.meshes) mesh.count = 0;
   }
@@ -31,7 +53,7 @@ export class EffectBatches {
   flush() {
     for (const mesh of this.meshes) {
       if (!mesh.count) continue;
-      for (const attr of [mesh.instanceMatrix, mesh.instanceColor]) {
+      for (const attr of [mesh.instanceMatrix, mesh.instanceColor, mesh.geometry.getAttribute("fxAlpha") as THREE.InstancedBufferAttribute | undefined]) {
         if (!attr) continue;
         attr.clearUpdateRanges();
         attr.addUpdateRange(0, mesh.count * attr.itemSize);

@@ -104,6 +104,16 @@ function buildingMaterial(brief: THREE.IUniform<boolean>, terrain: THREE.IUnifor
   return m;
 }
 
+interface RuinPart {
+  mesh: THREE.InstancedMesh;
+  slot: number;
+  topHeight: number;
+  topCenter: number;
+  ruinHeight: number;
+  ruinCenter: number;
+  blend: number;
+}
+
 interface ShapeBucket {
   shape: RenderShape;
   mesh: THREE.InstancedMesh;
@@ -141,6 +151,7 @@ export class Scenery {
   private treeData: { x: Float32Array; y: Float32Array; w: Float32Array; h: Float32Array; t: Uint8Array; types: TreeType[] } | null = null;
   private hf: HeightField | null = null;
   private exag = 1;
+  private ruins = new Map<number, RuinPart[]>();
   private brief = { value: false };
   private terrain = { value: true };
   private showBuildings = true;
@@ -156,6 +167,7 @@ export class Scenery {
     this.pending?.abort();
     this.pending = undefined;
     this.hf = null;
+    this.ruins.clear();
     const materials = new Set<THREE.Material>();
     for (const { mesh } of this.buildings?.buckets ?? []) {
       mesh.geometry.dispose();
@@ -356,7 +368,33 @@ export class Scenery {
     this.layoutBuildings();
   }
 
+  /** 物理楼高已在倒楼事件时刻更新。仅让画面中的楼体从原高度沉到废墟，回拖时也能恢复。 */
+  settleRuins(events: readonly { idx: number; t: number }[], time: number) {
+    if (!this.ruins.size) return;
+    const active = new Map<number, number>();
+    for (let i = events.length - 1; i >= 0; i--) {
+      const age = time - events[i].t;
+      if (age >= 760) break;
+      if (age >= 0) active.set(events[i].idx, age / 760);
+    }
+    for (const [idx, parts] of this.ruins) {
+      const t = active.get(idx) ?? 1;
+      const blend = 1 - t * t * (3 - 2 * t);
+      for (const part of parts) {
+        if (part.blend === blend) continue;
+        part.blend = blend;
+        const attr = part.mesh.instanceMatrix;
+        const at = part.slot * 16;
+        attr.array[at + 5] = part.ruinHeight + (part.topHeight - part.ruinHeight) * blend;
+        attr.array[at + 13] = part.ruinCenter + (part.topCenter - part.ruinCenter) * blend;
+        attr.addUpdateRange(at, 16);
+        attr.needsUpdate = true;
+      }
+    }
+  }
+
   private layoutBuildings() {
+    this.ruins.clear();
     const { buckets, index } = this.buildings!;
     const { src, types } = this.buildings!.art;
     const e = this.exag;
@@ -413,6 +451,12 @@ export class Scenery {
             RUIN_WALL.toArray(wall, k * 3);
             RUIN_ROOF.toArray(roof, k * 3);
           }
+          let parts = this.ruins.get(bi);
+          if (!parts) this.ruins.set(bi, parts = []);
+          const g = hf.ground(x, z);
+          parts.push({ mesh, slot: k, topHeight: sy * 2 * hy,
+            topCenter: g * e + src[i + 2] - g - .5 + sy * cy,
+            ruinHeight: a[o + 5], ruinCenter: a[o + 13], blend: 0 });
         } else {
           dayRoof.setXYZ(k, baseDayRoof[k * 3], baseDayRoof[k * 3 + 1], baseDayRoof[k * 3 + 2]);
           // 地面随垂直夸张抬升，建筑底部相对地面的偏移（如半埋油罐、楼顶烟囱）与楼高本身不拉伸
@@ -430,6 +474,8 @@ export class Scenery {
           roof[k * 3] = baseRoof[k * 3]; roof[k * 3 + 1] = baseRoof[k * 3 + 1]; roof[k * 3 + 2] = baseRoof[k * 3 + 2];
         }
       }
+      mesh.instanceMatrix.clearUpdateRanges();
+      mesh.instanceMatrix.addUpdateRange(0, a.length);
       mesh.instanceMatrix.needsUpdate = true;
       wallAttr.needsUpdate = true;
       roofAttr.needsUpdate = true;
