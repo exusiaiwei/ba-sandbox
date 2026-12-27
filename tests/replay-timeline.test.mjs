@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { HeightField } from "../src/heightfield.ts";
 import { createUnitCatalog } from "../src/units.ts";
 import { bindReplay, computeTeamSpotted, matchReplayMap, sampleReplayFrame } from "../src/replay.ts";
+import { impactTrack } from "../src/replay-impacts.ts";
 import { createReplayTimeline } from "../src/replay-timeline.ts";
 
 const grid = { w: 1100, h: 12, px: 1 };
@@ -215,5 +216,31 @@ test("击毁的视野按事发时刻锁定，不受消失、事后烟幕或跳�
     assert.equal(tl.spotted(kill.t, 0).spottedUnits.has(2), seen);
     tl.sample(500);
     assert.equal(tl.lossVisible(kill, 0), seen);
+  }
+});
+
+test("击落当帧仍能结算目击，坠落和触地清理期间不再提供单位或导弹视野", () => {
+  for (const type of ["Plane", "Helicopter"]) {
+    const raw = recording(), hf = terrain();
+    Object.assign(raw.units[0], { unitId: 8, lost: true, d4Ms: 31000, lastMoveT: 2000, elev: Float32Array.of(100, 0) });
+    raw.missiles.push({ netId: 3, ammoId: 1, shooterNetId: 2, team: 1, spawnMs: 0, despawnMs: 4000,
+      t: Uint32Array.of(0, 4000), x: Float32Array.of(500, 300), z: Float32Array.of(6, 6), elev: Float32Array.of(50, 50) });
+    const catalog = createUnitCatalog({ units: [
+      { id: 7, type: "Vehicle", stealth: 1, h: 2, vision: [1200, 1200, 1200] },
+      { id: 8, type, stealth: 1, h: 3, vision: [1200, 1200, 1200] },
+    ], specs: [] });
+    const r = bindReplay(raw, catalog, grid.h, [], { missileBand: () => "low", radars: new Map() });
+    const tl = createReplayTimeline(r, hf, empty), visual = impactTrack(r, hf);
+    for (const t of [1000, 1001, 1500, 2100, 999]) {
+      const { spottedUnits, spottedMissiles } = tl.spotted(t, 0);
+      assert.equal(spottedUnits.has(2), t <= 1000, type + " unit at " + t);
+      assert.equal(spottedMissiles.has(3), t <= 1000, type + " missile at " + t);
+    }
+    const fall = visual(tl.sample(1500));
+    assert.ok(fall.displayUnits.some(u => u.track.netId === 1 && u.falling));
+    assert.equal(fall.impacts.length, 0);
+    const ground = visual(tl.sample(2100));
+    assert.equal(ground.displayUnits.some(u => u.track.netId === 1), false);
+    assert.equal(ground.impacts[0].t, 2000);
   }
 });

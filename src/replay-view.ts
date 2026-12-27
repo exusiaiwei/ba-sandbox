@@ -24,6 +24,7 @@ import {
   computeLiveKD,
   computeSorties,
   decodeReplayRaw,
+  isReplayObserver,
   trackBaseDef,
   peekReplayZip,
   samplePlayerEcon,
@@ -289,7 +290,7 @@ export class ReplayPlayer {
 
     const observers: GroundObserver[] = [];
     for (const u of this.frame.units) {
-      if (u.track.team !== this.teamView || u.inTransport) continue;
+      if (!isReplayObserver(u, this.teamView, this.frame.tMs)) continue;
       if (!hf.inside(u.x, u.y)) continue;
       const def = trackUnitDef(u.track);
       if (!def || def.vision[0] <= 0) continue;
@@ -483,7 +484,7 @@ export class ReplayPlayer {
     } catch (error) {
       if (!signal.aborted) {
         this.transfer = { step: "error" };
-        this.roomError("复盘未同步 · " + (error as Error).message, true);
+        this.roomError("复盘未同步 · " + (error as Error).message, !this.store.replayVersionMismatch);
       }
     } finally {
       if (session && session.provider !== this.store.provider) session.close();
@@ -1261,11 +1262,11 @@ export class ReplayPlayer {
         if (!el) {
           el = document.createElement("div");
           el.className = "rsup";
-          el.style.setProperty("--c", pHex);
           el.innerHTML = `${SUPPLY_ICON_SVG}<span class="sv"></span>`;
           this.labelRoot.appendChild(el);
           this.supplyPool.set(s.netId, el);
         }
+        if (el.style.getPropertyValue("--c") !== pHex) el.style.setProperty("--c", pHex);
         const dimmed = this.filterPlayerId !== null && s.clientId !== this.filterPlayerId;
         el.style.display = "";
         el.style.transform = `translate(${p.x.toFixed(1)}px, ${p.y.toFixed(1)}px)`;

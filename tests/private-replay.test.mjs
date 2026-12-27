@@ -41,6 +41,37 @@ test("房间外只在本机打开，不读写共享进度", async () => {
   replay.playback.publish(true);
 });
 
+test("房间复盘版本不同会保留原规划，不能把版本冲突当作下载失败重试", async () => {
+  const { Store } = await vite.ssrLoadModule("/src/store.ts");
+  const recording = { replayId: "a", envId: "old", mapSlug: "coast", mapRevision: "1" };
+  const site = { replayEnvId: "new", mapRevisions: { coast: "1" } };
+  const store = new Store();
+  store.site = site;
+  const activity = { replay: recording };
+  store.plan.connection = { provider: { synced: true }, table: { ready: true, activity }, room: {},
+    binding: { permission: "write" } };
+  const prev = store.doc;
+  const { replay } = player();
+  replay.store = store;
+  replay.host.siteEnvironment = () => site;
+  replay.applyRoomState = () => {};
+  const failures = [];
+  replay.roomError = (text, retry) => failures.push({ text, retry });
+  await replay.followRoom();
+  assert.equal(failures[0].retry, false);
+  assert.match(failures[0].text, /版本不同.*结束复盘/);
+  assert.equal(store.doc, prev);
+  assert.equal(store.switchingReplay, true);
+  recording.envId = "new";
+  recording.mapRevision = "2";
+  assert.equal(store.replayVersionMismatch, true);
+  recording.mapRevision = "1";
+  assert.equal(store.replayVersionMismatch, false);
+  activity.replay = undefined;
+  assert.equal(store.switchingReplay, false);
+  assert.equal(store.doc, prev);
+});
+
 test("隐藏烟幕时仍保留实录烟幕用于通视", () => {
   const { replay } = player();
   replay.replay = {};
@@ -109,6 +140,30 @@ test("取消读取本机表后，迟到的文件不再解析或覆盖目录", as
   controller.abort();
   pending.resolve(new ArrayBuffer(8));
   await assert.rejects(result, { name: "AbortError" });
+});
+
+test("切换阵营时复用补给点徽标，并刷新已显示的颜色", t => {
+  const { replay } = player();
+  const css = new Map();
+  const el = { classList: { toggle() {} }, querySelector: () => null,
+    style: { getPropertyValue: k => css.get(k), setProperty: (k, v) => css.set(k, v) } };
+  const supply = { netId: 9, team: 0, clientId: 1, x: 10, y: 20, initialPoints: 100 };
+  globalThis.document = { body: { classList: { contains: () => false } }, createElement: () => el };
+  t.after(() => { delete globalThis.document; });
+  Object.assign(replay, {
+    replay: { players: new Map() }, frame: { displayUnits: [], supplies: [{ supply, points: 90 }] },
+    showSupplies: true, teamView: "all", filterPlayerId: null, skulls: { draw() {} },
+    view: { hf: {}, canvas: { clientWidth: 200, clientHeight: 200 }, metersPerPixel: () => 1,
+      project: () => ({ x: 70, y: 50, visible: true }) },
+    board: { beginFrame() {}, endFrame() {} }, labelPool: new Map(), supplyPool: new Map(),
+    labelRoot: { appendChild() {} },
+  });
+  for (const color of ["#187abc", "#bc2d18", "#187abc"]) {
+    replay.colors = { player: () => color };
+    replay.placeLabels();
+    assert.equal(replay.supplyPool.get(9), el);
+    assert.equal(css.get("--c"), color);
+  }
 });
 
 test("回放绘制按图层和点亮结果更新实例，退出清空烟幕、补给、火焰和轨迹", async t => {
