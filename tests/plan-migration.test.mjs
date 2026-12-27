@@ -68,7 +68,7 @@ test("不按同名配对或借用未知版本单位，不接收错误来源修�
     assert.deepEqual(r.unresolved[0].mark, mark);
   }
   assert.equal(previewPlan(doc, target, { mode: "defaults" }).marks.length, 0);
-  assert.throws(() => previewPlan(doc, target, { ...options, source: target }), /修订不符/);
+  assert.throws(() => previewPlan(doc, target, { ...options, source: target }), /原版本不符/);
 });
 
 test("多图副本保留可核实路线、驻楼和废墟，隔离重排建筑、缺图、运输和占点引用", () => {

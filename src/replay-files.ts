@@ -1,3 +1,4 @@
+import { catalogLab } from "./replay-catalog-ui";
 import type { Store } from "./store";
 import type { ReplayPlayer } from "./replay-view";
 import { closePopovers, element as $ } from "./shell-ui";
@@ -8,8 +9,8 @@ export function setupReplayFiles(store: Store, replay: ReplayPlayer) {
     const shared = !!store.room;
     const replacing = !!store.table?.activity?.replay;
     const action = replacing ? "为全房更换录像" : shared ? "全房一起看录像" : "在本机打开录像";
-    picker.accept = shared ? ".zip,.replay.zip" : ".zip,.replay.zip,.json";
-    picker.multiple = !shared;
+    picker.accept = shared || !catalogLab ? ".zip,.replay.zip" : ".zip,.replay.zip,.json";
+    picker.multiple = !!catalogLab && !shared;
     $("replayBtn").querySelector("span")!.textContent = replacing ? "换录像" : shared ? "全房复盘" : "回放";
     $("replayBtn").title = action + "（.replay.zip）";
     $("roomContext").textContent = replacing ? "一起复盘" : "一起规划";
@@ -23,7 +24,7 @@ export function setupReplayFiles(store: Store, replay: ReplayPlayer) {
     const list = Array.from(files);
     const archives = list.filter(f => /\.zip$/i.test(f.name));
     const tables = list.filter(f => /\.json$/i.test(f.name));
-    if (archives.length !== 1 || tables.length > (store.room ? 0 : 1) || list.length !== 1 + tables.length) {
+    if (archives.length !== 1 || tables.length > (store.room || !catalogLab ? 0 : 1) || list.length !== 1 + tables.length) {
       return replay.roomError("请选择一份 .replay.zip 录像");
     }
     if (store.room && replay.locked) {

@@ -6,6 +6,7 @@ import { defineConfig } from "vite";
 import { SITE_PROFILE, type SiteManifest } from "./src/environment.ts";
 import type { MapEntry, MapInfo } from "./src/maps.ts";
 import { DEFAULT_VISION_RULES } from "./src/vision-rules.ts";
+import structures from "./src/scene-art/structures.json" with { type: "json" };
 import { isMapArt } from "./src/map-revision.ts";
 import { validateUnitData } from "./src/catalog-validation.ts";
 
@@ -35,6 +36,11 @@ function siteData() {
     if (!versions[file]) throw new Error(`缺少环境资源 ${file}`);
   };
 
+  const scenic: Record<string, number[]> = {};
+  for (const [slug, { hashes, blocks }] of Object.entries(structures)) {
+    if (["map.json", "buildings.bin", "height.png"].every((file, i) => versions[`maps/${slug}/${file}`] === hashes[i]))
+      scenic[slug] = blocks;
+  }
   const units = validateUnitData(json("units.json"));
   if (units.gameVersion !== SITE_PROFILE.gameVersion) throw new Error("站点单位表没有对应的正式版规则");
   const mapRevisions: Record<string, string> = {};
@@ -60,7 +66,7 @@ function siteData() {
     ...SITE_PROFILE,
     unitsRevision: versions["units.json"], mapIndexRevision: versions["maps/index.json"], mapRevisions,
     mapSetRevision: revision(JSON.stringify([versions["maps/index.json"], Object.entries(mapRevisions).sort()])),
-    mapArtRevision: revision(JSON.stringify(resources("maps/").filter(([file]) => isMapArt(file)))),
+    mapArtRevision: revision(JSON.stringify([resources("maps/").filter(([file]) => isMapArt(file)), scenic])),
     modelsRevision: revision(JSON.stringify(resources("models/"))),
     iconsRevision: revision(JSON.stringify([implementation("icons.ts", "milsym.ts", "label-mask.ts", "board/enamel.ts", "board/enamel-icons.ts"), resources("game/labels/")])),
     rules: DEFAULT_VISION_RULES,
@@ -68,10 +74,10 @@ function siteData() {
       "vision-rules.ts", "detection.ts", "heightfield.ts", "helicopter.ts", "fog-scan.ts", "units.ts", "buildings.ts", "scene-inputs.ts", "planning-session.ts",
     ))),
     decoderRevision: revision(JSON.stringify(implementation(
-      "replay-raw.ts", "replay.ts", "zip.ts", "unit-status.ts", "replay-timeline.ts", "replay-binding.ts",
+      "replay-raw.ts", "replay.ts", "replay-crew.ts", "zip.ts", "unit-status.ts", "replay-timeline.ts", "replay-binding.ts",
     ))),
   };
-  return { __DATA_VERSIONS__: JSON.stringify(versions), __SITE_ENVIRONMENT__: JSON.stringify(manifest) };
+  return { __SCENIC_BLOCKS__: JSON.stringify(scenic), __DATA_VERSIONS__: JSON.stringify(versions), __SITE_ENVIRONMENT__: JSON.stringify(manifest) };
 }
 
 // base 用相对路径，GitHub Pages 子路径和自己的服务器都能直接放

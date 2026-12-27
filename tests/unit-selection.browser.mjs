@@ -81,6 +81,16 @@ export async function checkUnitSelection(page) {
     const [x, y] = await center("a");
     await pointer.move(x, y);
     await pointer.down();
+    const element = await page.locator('#labels [data-id="a"]').elementHandle();
+    await pointer.move(x + 85, y + 100, { steps: 4 });
+    await page.waitForFunction(x => document.querySelector('#labels [data-id="a"]').getBoundingClientRect().right > x + 60, x);
+    assert.deepEqual(await marks(), original, "预览期间不应写入共享方案");
+    assert.ok(await element.evaluate(el => el.isConnected), "不反复挂载剪影");
+    await key.press("Escape");
+    await pointer.up();
+    assert.deepEqual(await marks(), original);
+    await pointer.move(x, y);
+    await pointer.down();
     await pointer.move(x + 85, y + 100, { steps: 4 });
     await pointer.up();
     const moved = await marks();

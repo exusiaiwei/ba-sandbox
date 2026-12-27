@@ -11,7 +11,7 @@ import type { BuildingHit } from "./scenery";
 import { coversMap, estimateRoute, routeTime } from "./route";
 import { COLORS } from "./mark-colors.ts";
 import type { Mark } from "./scene-contract.ts";
-import { RING_COLORS, unitRings, type UnitCatalog, type UnitDef } from "./units";
+import { observer, RING_COLORS, unitRings, type UnitCatalog, type UnitDef } from "./units";
 import { teamColor, type Team } from "./replay-colors";
 import { unitIcon } from "./icons";
 import type { PlanningObserver } from "./scene-contract";
@@ -462,6 +462,17 @@ export class Overlay {
     return el;
   }
 
+  private readonly dragMarks = new Map<string, Mark>();
+
+  dragMark(id: string) { return this.dragMarks.get(id); }
+
+  previewDrag(marks: Mark[]) {
+    this.dragMarks.clear();
+    for (const mark of marks) this.dragMarks.set(mark.id, mark);
+    if (marks.length && this.selectedId) this.rebuildSelection();
+    else this.view.requestRender();
+  }
+
   private placeLabels() {
     const w = this.view.canvas.clientWidth, h = this.view.canvas.clientHeight;
     this.board.beginFrame();
@@ -470,7 +481,7 @@ export class Overlay {
     const counts = new Map<number, number>();
     for (const l of this.labels.marks) {
       if (l.unit?.def?.type !== "Infantry" || l.unit.mark.garrison === false) continue;
-      const m = l.unit.mark;
+      const m = this.dragMark(l.unit.mark.id) ?? l.unit.mark;
       const b = this.garrisonInfo?.(m);
       if (!b?.canEnterNow) continue;
       const key = `${b.idx}:${m.color}`;
@@ -490,7 +501,9 @@ export class Overlay {
       for (const l of list) {
         const roof = roofLabels.get(l);
         if (roof === "group") continue;
-        const p = this.view.project(l.x, l.y, l.lift ? l.lift() / this.view.exag : LIFT);
+        const drag = l.unit && list === this.labels.marks && this.dragMark(l.unit.mark.id);
+        const p = this.view.project(drag ? drag.pts[0][0] : l.x, drag ? drag.pts[0][1] : l.y,
+          l.lift ? l.lift() / this.view.exag : LIFT);
         const on = p.visible && p.x > -50 && p.y > -50 && p.x < w + 50 && p.y < h + 50;
         if (on && l.unit && list === this.labels.marks) {
           this.board.place({ id: l.unit.mark.id, el: l.el, piece: l.unit.piece }, p.x, p.y, { solo: roof === "solo" });
@@ -772,7 +785,7 @@ export class Overlay {
           return piece;
         };
         const entry = this.labels[key].at(-1)!;
-        entry.lift = preview ? () => (m.roof ?? 0) + LIFT : () => this.unitTop?.(m) ?? LIFT;
+        entry.lift = preview ? () => (m.roof ?? 0) + LIFT : () => this.unitTop?.(this.dragMark(m.id) ?? m) ?? LIFT;
         entry.unit = { mark: m, def: u, piece: mount(), mount };
         break;
       }
@@ -803,12 +816,20 @@ export class Overlay {
     this.clear("selection");
     const sel = this.selected, hf = this.hf;
     const id = this.selectedId;
-    const m = id && this.lastMarks.find((x) => x.id === id);
+    const preview = id && this.dragMark(id);
+    const m = preview || (id && this.lastMarks.find((x) => x.id === id));
     const u = m && this.resolveMark(m);
     if (!sel || !m || !u || !hf) return this.view.requestRender();
     const c = m.pts[0];
     if (sel.viewshed) {
-      const obs = u.type === "Plane" ? undefined : this.planningObserver?.(m.id);
+      let obs: PlanningObserver | undefined;
+      if (preview && u.type !== "Plane") {
+        const stationed = u.type === "Infantry" && m.garrison !== false;
+        const b = stationed ? this.garrisonInfo?.(m) : null;
+        const altitude = u.type === "Helicopter" ? hf.helicopterAltitude(...c, m.alt ?? "low") : undefined;
+        const { eye, inBuilding } = observer(u, hf, c, stationed, altitude, b?.eye)!;
+        obs = { eye, inBuilding, footprints: b?.canEnterNow ? b.footprints : undefined };
+      } else if (u.type !== "Plane") obs = this.planningObserver?.(m.id);
       const vs = this.viewshedParams(u, sel.preset, obs?.inBuilding ?? false, sel.dragging ?? false, obs?.footprints);
       if (obs && vs.optics > 0) {
         this.viewshedMesh(c, obs.eye, vs.optics, vs.opts, COLORS[m.color]?.hex ?? "#fff");
@@ -834,7 +855,7 @@ export class Overlay {
     dragging: boolean,
     ignoreFootprints?: readonly RubbleFootprint[],
   ): { optics: number; opts: ViewshedOptions } {
-    const rays = dragging ? 180 : 360;
+    const rays = dragging ? 96 : 360;
     const base: ViewshedOptions = ignoreFootprints?.length
       ? { rays, inBuilding, ignoreFootprints }
       : { rays, inBuilding };
@@ -882,18 +903,21 @@ export class Overlay {
         }
       }
     }
-    const idx: number[] = [];
+    const Index = rays * (rings + 1) >= 65535 ? Uint32Array : Uint16Array;
+    const idx = new Index(rays * rings * 6);
+    let offset = 0;
     for (let i = 0; i < rays; i++) {
       const i2 = (i + 1) % rays;
       for (let k = 0; k < rings; k++) {
         const a = i * (rings + 1) + k, b = i2 * (rings + 1) + k;
-        idx.push(a, b, a + 1, b, b + 1, a + 1);
+        idx[offset++] = a; idx[offset++] = b; idx[offset++] = a + 1;
+        idx[offset++] = b; idx[offset++] = b + 1; idx[offset++] = a + 1;
       }
     }
     const geo = new THREE.BufferGeometry();
-    geo.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
-    geo.setAttribute("color", new THREE.Float32BufferAttribute(col, 4));
-    geo.setIndex(idx);
+    geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+    geo.setAttribute("color", new THREE.BufferAttribute(col, 4));
+    geo.setIndex(new THREE.BufferAttribute(idx, 1));
     const mat = new THREE.MeshBasicMaterial({
       vertexColors: true, transparent: true, depthWrite: false, side: THREE.DoubleSide, depthTest: this.view.mode === "3d",
     });

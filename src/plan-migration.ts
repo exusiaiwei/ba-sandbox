@@ -89,7 +89,7 @@ function copyUnit(mark: Mark, from: UnitDef, to: UnitDef, mode: MigrationMode) {
   // 先验证原配置，避免 resolveUnit 对无效选项回退到默认挂载。
   for (const [slot, id] of Object.entries(mark.mods ?? {})) {
     if (!from.mods?.find(s => String(s.id) === slot)?.opts.some(o => o.id === id)) {
-      return "原单位表缺少槽位 " + slot + " 的选项 " + id;
+      return "原版本缺少槽位 " + slot + " 的选项 " + id;
     }
   }
   let choices: Record<number, number> = {};
@@ -129,7 +129,7 @@ export function previewPlan(doc: MigrationDocument, target: Environment, options
 }): MigrationReport {
   const revision = doc.unitsRevision ?? (doc.envId === target.envId ? target.unitsRevision : undefined);
   const table = options.source ?? (revision === target.unitsRevision ? target : undefined);
-  if (revision && table && revision !== table.unitsRevision) throw new Error("所选单位表与方案记录的修订不符");
+  if (revision && table && revision !== table.unitsRevision) throw new Error("所选数据与方案的原版本不符");
   const source: Origin = {
     documentId: doc.documentId, envId: doc.envId, mapRevisions: { ...doc.mapRevisions },
     unitsRevision: revision ?? table?.unitsRevision,
@@ -148,24 +148,24 @@ export function previewPlan(doc: MigrationDocument, target: Environment, options
       report.rows.push({ status: "unresolved", map, label, detail: reason });
       report.unresolved.push({ mark: structuredClone(mark), envId: doc.envId, mapRevision: oldRevision, reason });
     };
-    if (!entry || !target.mapRevisions[map]) { reject("站点缺少此地图"); continue; }
+    if (!entry || !target.mapRevisions[map]) { reject("当前版本没有这张地图"); continue; }
     const reason = markProblem(mark);
     if (reason) { reject(reason); continue; }
     const notes: string[] = [];
     if (oldRevision !== target.mapRevisions[map]) {
       if (mark.type === "rubble" || mark.bldIdx !== undefined || mark.roof !== undefined || mark.garrison) {
-        reject("地图修订无法核对，不能沿用旧建筑或驻楼位置"); continue;
+        reject("地图版本无法核对，不能沿用旧建筑或驻楼位置"); continue;
       }
       if (mark.route) { reject("地形与道路未核实，需重新规划路线"); continue; }
-      if (oldRevision) { reject("地图修订有变化，无法核对坐标"); continue; }
-      if (!options.trustLegacyCoordinates) { reject("原方案缺少地图修订"); continue; }
-      notes.push("按站点同名地图解释坐标");
+      if (oldRevision) { reject("地图版本有变化，无法核对坐标"); continue; }
+      if (!options.trustLegacyCoordinates) { reject("原方案缺少地图版本"); continue; }
+      notes.push("沿用同名地图上的位置");
     }
     let next = mark;
     if (mark.type === "unit") {
       const to = target.catalog.unitDef(mark.unitId);
-      if (!table) { reject("请指定原单位表"); continue; }
-      if (!from || !to) { reject("单位编号未能在两份表中对应"); continue; }
+      if (!table) { reject("请载入旧版单位数据"); continue; }
+      if (!from || !to) { reject("无法在两个版本间匹配这个单位"); continue; }
       const key = JSON.stringify([mark.unitId, mark.mods]);
       let result = unitCache.get(key);
       if (!result) {
@@ -175,7 +175,7 @@ export function previewPlan(doc: MigrationDocument, target: Environment, options
       if (typeof result === "string") { reject(result); continue; }
       next = { ...mark, mods: result.mods };
       if (!next.mods) delete next.mods;
-      if (!revision) notes.push("按指定单位表解释");
+      if (!revision) notes.push("按所选版本核对");
       notes.push(...result.notes);
     }
     report.marks.push(structuredClone(next));

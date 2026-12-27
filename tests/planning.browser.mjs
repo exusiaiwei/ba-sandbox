@@ -130,6 +130,32 @@ try {
   assert.deepEqual(errors, []);
   console.log("黑海岸实图通过，DOM 放置、驻楼、改装、拆楼、撤销、刷新与无头通视一致", hit.idx);
   await checkUnitSelection(page);
+
+  await page.evaluate(() => {
+    sb.setMode("2d");
+    sb.view.flyTo({ mode: "2d", t: [4500, 3000], h: 1400 }, true);
+  });
+  const routes = () => page.evaluate(() => sb.editor.planning.observe().marks.filter(m => m.type === "arrow" && m.route));
+  const start = async () => {
+    await page.click('#toolBtns [data-t="route"]');
+    await page.mouse.click(610, 415);
+    await page.mouse.click(730, 420);
+  };
+  await start();
+  await page.waitForSelector("#routeSave:enabled");
+  await page.mouse.click(790, 480);
+  await page.waitForSelector("#routeLegs > div:nth-child(2)");
+  await page.keyboard.press("Backspace");
+  await page.waitForFunction(() => document.getElementById("routeLegs").childElementCount === 1);
+  await page.mouse.click(790, 480);
+  await page.mouse.click(790, 480, { button: "right" });
+  await page.waitForSelector("#routeOpts", { state: "hidden" });
+  assert.deepEqual(await routes(), []);
+  await start();
+  await page.keyboard.press("Enter");
+  await page.waitForSelector("#routeOpts", { state: "hidden" });
+  assert.equal((await routes()).length, 1);
+  console.log("机动规划左键续接、退格撤点、右键取消、回车保存通过");
   assert.deepEqual(errors, []);
 } finally {
   await browser?.close();

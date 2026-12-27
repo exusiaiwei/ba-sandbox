@@ -3,6 +3,7 @@
 import * as THREE from "three";
 import { getAppearance } from "./appearance";
 import type { HeightField } from "./heightfield";
+import { scenicStructures, siteStructures } from "./scene-art/structures";
 import { createTreeArt } from "./scene-art/vegetation";
 import { facadeStyle, wallBase, FACADE_VERTEX, FACADE_FRAG } from "./facade";
 import type { Layers } from "./view";
@@ -117,12 +118,12 @@ export async function loadScenery(info: MapInfo, signal?: AbortSignal, source?: 
     info.trees?.count ? read("trees.bin", info.trees.count * 8) : null,
   ]);
   signal?.throwIfAborted();
-  return { buildings, trees };
+  return { buildings, trees, structures: source?.mapRoot === undefined ? siteStructures(info.slug) : undefined };
 }
 
 export class Scenery {
   readonly group = new THREE.Group();
-  private buildings: { buckets: ShapeBucket[]; index: BuildingIndex } | null = null;
+  private buildings: { buckets: ShapeBucket[]; index: BuildingIndex; art: BuildingIndex["data"] } | null = null;
   private trees: { meshes: THREE.InstancedMesh[]; slots: { mesh: THREE.InstancedMesh; idx: Int32Array }[] } | null = null;
   private treeArt?: ReturnType<typeof createTreeArt>;
   private treeData: { x: Float32Array; y: Float32Array; w: Float32Array; h: Float32Array; t: Uint8Array; types: TreeType[] } | null = null;
@@ -181,7 +182,7 @@ export class Scenery {
     this.dispose();
     this.hf = hf;
     this.exag = exag;
-    if (data.buildings) this.makeBuildings(new BuildingIndex(readBuildings(info, data.buildings), hf));
+    if (data.buildings) this.makeBuildings(new BuildingIndex(readBuildings(info, data.buildings), hf), data.structures);
     if (data.trees) this.makeTrees(data.trees, info, info.trees!.types);
   }
 
@@ -264,8 +265,9 @@ export class Scenery {
 
   // ---------- 建筑 ----------
 
-  private makeBuildings(index: BuildingIndex) {
-    const { src, types, count } = index.data;
+  private makeBuildings(index: BuildingIndex, structures?: number[]) {
+    const art = scenicStructures(index.data, structures);
+    const { src, types, count } = art;
     const byShape: Record<BuildingShape, { bIdx: number[]; boxIdx: number[] }> = {
       box: { bIdx: [], boxIdx: [] },
       cyl: { bIdx: [], boxIdx: [] },
@@ -331,13 +333,13 @@ export class Scenery {
       });
     }
 
-    this.buildings = { buckets, index };
+    this.buildings = { buckets, index, art };
     this.layoutBuildings();
   }
 
   private layoutBuildings() {
     const { buckets, index } = this.buildings!;
-    const { src, types } = index.data;
+    const { src, types } = this.buildings!.art;
     const e = this.exag;
     const hf = this.hf!;
     const rubbleHeight = hf.rules.rubbleHeight;
@@ -360,7 +362,7 @@ export class Scenery {
         const wz = z - s * sx * cx + c * sz * cz;
         const o = k * 16;
 
-        if (index.isDestroyed(bi)) {
+        if (bi < index.data.count && index.isDestroyed(bi)) {
           dayRoof.setXYZ(k, 0, 0, 0);
           const m = index.metricsOf(bi);
           if (m.ruinH <= rubbleHeight) {

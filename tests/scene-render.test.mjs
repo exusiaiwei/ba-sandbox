@@ -3,12 +3,13 @@ import { after, test } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { Group, Scene } from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
-import { createServer } from "vite";
+import { createServer, resolveConfig } from "vite";
 
 const vite = await createServer({
   configFile: false, server: { middlewareMode: true, watch: null, ws: false, hmr: false },
   optimizeDeps: { noDiscovery: true },
-  define: { __DATA_VERSIONS__: "{}", "document.baseURI": JSON.stringify("https://sandbox.test/") },
+  define: { __SCENIC_BLOCKS__: (await resolveConfig({ configLoader: "native" }, "build")).define.__SCENIC_BLOCKS__,
+    __DATA_VERSIONS__: "{}", "document.baseURI": JSON.stringify("https://sandbox.test/") },
 });
 after(() => vite.close());
 const { createUnitCatalog } = await vite.ssrLoadModule("/src/units.ts");
@@ -228,4 +229,20 @@ test("同一地图的栅格、建筑、导航都使用站点子目录与指定�
   assert.throws(() => mapAsset("m", "map.json", { ...source, mapRoot: "https://other.invalid/maps" }), /本站/);
   info.slug = "other";
   await assert.rejects(loadMap("black-coast", undefined, source), /地图名称不符/);
+});
+
+test("列宁号厂房和圆塔作为纯外观绘制，不扩展拆楼索引", async () => {
+  const { siteStructures } = await vite.ssrLoadModule("/src/scene-art/structures.ts");
+  const structures = siteStructures("nuclear-lenin");
+  assert.ok(structures.length >= 7 * 8);
+  const info = { slug: "demo", buildings: { count: 1, types: [{ cls: "misc", boxes: [[0, 3, 0, 2, 3, 2]] }] } };
+  const buildings = Float32Array.of(10, 10, 0, 0, 1, 1, 1, 0).buffer;
+  const scenery = new Scenery(new Scene());
+  scenery.install(info, hf, 1, { buildings, structures, trees: null });
+  assert.equal(scenery.hasBuilding(1), false);
+  assert.equal(scenery.group.children.length, 2);
+  assert.equal(scenery.group.children.reduce((sum, mesh) => sum + mesh.count, 0), 1 + structures.length / 8);
+  assert.equal(scenery.setDestroyed([0]).footprints.length, 1);
+  assert.equal(buildings.byteLength, 32);
+  scenery.dispose();
 });

@@ -3,6 +3,10 @@ import type { ReplayBinding } from "./replay-binding";
 
 const el = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 
+// 历史数据对照只在显式开启的本机开发工具中提供。
+export const catalogLab = import.meta.env?.DEV && typeof location !== "undefined" &&
+  new URLSearchParams(location.search).get("catalogLab") === "1";
+
 export async function readUnitTable(file: File, site: Environment, signal: AbortSignal) {
   const data = await file.arrayBuffer();
   signal.throwIfAborted();
@@ -15,6 +19,21 @@ export class ReplayCatalogUI {
   private local?: Environment;
 
   constructor(private site: () => Environment, private apply: (next: Environment) => void) {
+    if (!catalogLab) return;
+    el("rpNotice").insertAdjacentHTML("afterend", `      <details id="rpEnvironment" hidden>
+        <summary><span>单位表</span><b id="rpTableName"></b><small id="rpRecorded"></small></summary>
+        <div id="rpRevisions"></div>
+        <div id="rpTableNote"></div>
+        <div id="rpTableControls">
+          <button type="button" id="rpUseSite" hidden>站点</button>
+          <button type="button" id="rpUseLocal" hidden>本机</button>
+          <button type="button" id="rpPickTable" title="仅用于本次复盘，不上传、不改方案">选择本机 units.json</button>
+          <button type="button" id="rpCancelTable" hidden>取消</button>
+          <input type="file" id="rpUnitFile" accept=".json,application/json" hidden />
+        </div>
+        <div id="rpTableError" role="alert"></div>
+      </details>
+`);
     const input = el<HTMLInputElement>("rpUnitFile");
     el("rpPickTable").onclick = () => input.click();
     input.onchange = () => {
@@ -28,6 +47,7 @@ export class ReplayCatalogUI {
   }
 
   cancel() {
+    if (!catalogLab) return;
     this.request?.abort();
     this.request = undefined;
     el("rpCancelTable").hidden = true;
@@ -35,6 +55,8 @@ export class ReplayCatalogUI {
   }
 
   clear() {
+    el("rpNotice").hidden = true;
+    if (!catalogLab) return;
     this.cancel();
     this.local = undefined;
     el<HTMLDetailsElement>("rpEnvironment").open = false;
@@ -65,6 +87,16 @@ export class ReplayCatalogUI {
     const version = env.gameVersion || "版本未知";
     const recorded = parsed.header.clientVersion;
     const mismatch = recorded && recorded !== env.gameVersion;
+    const notice = el("rpNotice");
+    const issues = [];
+    if (missingUnits) issues.push(`${missingUnits} 种单位未识别`);
+    if (unmatchedLoadouts) issues.push(`${unmatchedLoadouts} 个单位的配装不完整`);
+    const caution = mismatch || !recorded || !env.gameVersion;
+    if (caution) issues.push("不同版本的视野和战报可能有偏差");
+    notice.textContent = issues.join(" · ");
+    notice.title = caution ? `录像 ${recorded || "版本未知"}，按游戏 ${version} 的数据估算` : "";
+    notice.hidden = !issues.length;
+    if (!catalogLab) return;
     const label = el("rpTableName");
     label.textContent = (local ? "本机 " : "站点 ") + version;
     el("rpRecorded").textContent = "录像 " + (recorded || "版本未知");
@@ -78,7 +110,7 @@ export class ReplayCatalogUI {
     if (local && !Object.keys(env.catalog.replaySmokeAmmo(recorded)).length) notes.push("此表缺少炮击烟幕数据，无法按弹种推算烟幕。");
     if (missingUnits) notes.push(`${missingUnits} 种单位在表中缺失。`);
     if (unmatchedLoadouts) notes.push(`${unmatchedLoadouts} 个单位的部分挂载无法核对。`);
-    el("rpEnvironment").hidden = !raw && !notes.length;
+    el("rpEnvironment").hidden = !raw;
     el("rpRevisions").hidden = !raw;
     el("rpTableNote").textContent = notes.join("");
     el("rpTableControls").hidden = !raw;
