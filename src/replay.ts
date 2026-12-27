@@ -47,6 +47,8 @@ export interface ReplayUnitTrack extends ReplayUnitData {
   readonly [boundDefinitions]?: { base?: UnitDef; resolved?: UnitDef };
   /** 已映射成沙盘 units.json 的改装覆盖表（modId -> optionId），供 resolveUnit 还原真实改型名/武器/观瞄/装甲 */
   mods?: Record<number, number>;
+  /** 击落与坠机动画结束可能相隔数秒。 */
+  lossMs?: number;
   despawnMs: number;
   /** 0 = 存活至终局, 1 = 离场且未记战损（含退还）, 2 = 阵亡 */
   deathReason: number;
@@ -409,6 +411,7 @@ export function bindReplay(raw: RawReplay, catalog: ReplayCatalog, mapH: number,
       ammoSlots: Math.max(1, def?.weapons?.length ?? 1, u.ammoSlots ?? 0),
       optionIds: [...u.optionIds],
       garrison: u.garrison.map(e => ({ ...e })),
+      lossMs: killMs >= 0 ? killMs : undefined,
       despawnMs,
       deathReason,
       y: projectY(z, mapH),
@@ -1044,6 +1047,11 @@ export interface TeamSpottingResult {
   spottedSupplies: Set<number>;
 }
 
+/** 点亮与迷雾共用。同帧损失仍能结算目击，之后的坠落只保留动画。 */
+export function isReplayObserver(u: SampledUnit, team: 0 | 1, tMs: number) {
+  return u.track.team === team && !u.inTransport && (u.track.lossMs === undefined || tMs <= u.track.lossMs);
+}
+
 /** 计算 team（0=Alpha / 1=Bravo）在当前帧基于真实 3D 地形/建筑/林地/烟幕与改装观瞄发现的敌方单位、弹体与补给堆 */
 export function computeTeamSpotted(
   frame: ReplayFrame,
@@ -1068,7 +1076,7 @@ export function computeTeamSpotted(
   }
   const observers: Obs[] = [];
   for (const u of frame.units) {
-    if (u.track.team !== team || u.inTransport) continue;
+    if (!isReplayObserver(u, team, frame.tMs)) continue;
     if (!hf.inside(u.x, u.y)) continue;
     const def = trackUnitDef(u.track);
     if (!def) continue;

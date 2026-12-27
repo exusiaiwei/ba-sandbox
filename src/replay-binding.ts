@@ -3,7 +3,7 @@ import { missileBand, radars, sensorVersion } from "./replay-sensors.ts";
 import { crew } from "./replay-crew.ts";
 import { sameVisionRules } from "./vision-rules.ts";
 import type { Environment } from "./environment.ts";
-import type { ReplayScope } from "./room-protocol.ts";
+import { matchesReplayVersion, type ReplayScope } from "./room-protocol.ts";
 import type { MapInfo } from "./maps.ts";
 import { bindReplay, checkReplayProfile, matchReplayMap, trackBaseDef, type ParsedReplay, type RawReplay, type ReplayHeader } from "./replay.ts";
 
@@ -30,8 +30,9 @@ export function replayMap(header: ReplayHeader, env: Environment) {
 export function bindReplayScene(raw: RawReplay, environment: Environment, map: MapInfo, privateOnly: boolean,
   scope?: ReplayScope): ReplayBinding {
   if (!privateOnly && !scope && environment.source !== "site") throw new Error("共享回放缺少已确认的环境");
-  if (scope && (privateOnly || !environment.replayEnvId || scope.envId !== environment.replayEnvId || scope.mapSlug !== map.slug ||
-      scope.mapRevision !== environment.mapRevisions[map.slug])) throw new Error("共享回放环境或地图修订不匹配");
+  if (scope && (privateOnly || scope.mapSlug !== map.slug || !matchesReplayVersion(scope, environment))) {
+    throw new Error("共享回放环境或地图修订不匹配");
+  }
   const entry = replayMap(raw.header, environment);
   if (map.slug !== entry.slug || entry.size.some((n, i) => n !== map.size[i])) {
     throw new Error("录像与地图坐标不匹配");

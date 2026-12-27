@@ -2,6 +2,7 @@
 import * as Y from "yjs";
 import type { WebsocketProvider } from "y-websocket";
 import type { Environment } from "./environment.ts";
+import { matchesReplayVersion } from "./room-protocol.ts";
 import { RoomSession } from "./room-session.ts";
 import type { RoomRecording } from "./room-table.ts";
 import { LocalPlans, type LocalPlan } from "./local-plans.ts";
@@ -69,6 +70,10 @@ export class Store {
   // 尚在下载、或新录像打开失败时，保留旧画面供查看，但不能往上一个场景落笔。
   get switchingReplay() {
     return !!this.table?.activity && this.table.activity.replay?.replayId !== this.shared?.replayId;
+  }
+  get replayVersionMismatch() {
+    const recording = this.table?.activity?.replay;
+    return !!recording && !matchesReplayVersion(recording, this.site);
   }
   private canWrite = () => !this.sceneFrozen && !this.readOnly && !this.switchingReplay;
 
@@ -203,8 +208,8 @@ export class Store {
     const link = this.plan.connection;
     if (!link?.provider.synced) throw new Error("等待规划房间连接");
     if (create && (link.binding.permission !== "write" || this.readOnly)) throw new Error("当前房间只读");
-    if (!env.replayEnvId || invite.envId !== env.replayEnvId || invite.mapRevision !== env.mapRevisions[invite.mapSlug]) {
-      throw new Error("缺少该复盘的单位、地图或规则版本，已保留当前场景");
+    if (!matchesReplayVersion(invite, env)) {
+      throw new Error("沙盘版本不同。请先保存批注，结束复盘后全员刷新，再打开录像。");
     }
     const { replayId, envId, mapSlug, mapRevision, fileId } = invite;
     const session = await RoomSession.connect(link.room, this.site.envId, signal, {

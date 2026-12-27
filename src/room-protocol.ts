@@ -1,3 +1,5 @@
+import type { Environment } from "./environment.ts";
+
 // 协商成功后再创建独立的 Y.Doc 和 IndexedDB。重连只能使用同一份绑定。
 export interface ReplayScope {
   replayId: string;
@@ -41,6 +43,12 @@ export class RoomProtocolError extends Error {
 }
 
 const validId = (id: unknown) => typeof id === "string" && /^[a-f0-9]{32}$/.test(id);
+
+/** 连接、解码和重试入口必须对同一份共享录像作出相同判断。 */
+export function matchesReplayVersion(scope: ReplayScope, site: Environment) {
+  return !!site.replayEnvId && scope.envId === site.replayEnvId && !!scope.mapRevision &&
+    scope.mapRevision === site.mapRevisions[scope.mapSlug];
+}
 
 export function sameReplay(a: ReplayScope, b: ReplayScope) {
   return a.replayId === b.replayId && a.envId === b.envId && a.fileId === b.fileId &&

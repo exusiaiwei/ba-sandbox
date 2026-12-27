@@ -117,7 +117,9 @@ export function setupRoomMonitor(store: Store, room: Room, replay: ReplayPlayer,
     $("memberScene").title = recording?.fileName ?? "";
     $("memberSummary").textContent = !store.table.ready ? "等待连接" : synced + " / " + count + " 已同步";
     retry.hidden = !recording;
-    retry.disabled = !store.table.ready || !!(replay.transfer && replay.transfer.step !== "error");
+    const mismatch = store.replayVersionMismatch;
+    retry.textContent = mismatch ? "版本不同" : "重新同步";
+    retry.disabled = mismatch || !store.table.ready || !!(replay.transfer && replay.transfer.step !== "error");
     end.hidden = !recording || store.watchingLecture || store.readOnly;
     end.disabled = !store.table.ready;
   }
