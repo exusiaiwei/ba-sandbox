@@ -1104,7 +1104,8 @@ export class ReplayPlayer {
 
   private placeLabels() {
     if (!this.replay || !this.frame || !this.view.hf) return;
-    this.skulls.draw(this.view, this.frame.recentKills, this.frame.tMs, this.colors.own);
+    this.skulls.draw(this.view, this.frame.recentKills, this.frame.tMs,
+      k => this.colors.player(k.victimClientId, k.victimTeam));
     const r = this.replay;
     const hf = this.view.hf;
     const w = this.view.canvas.clientWidth;

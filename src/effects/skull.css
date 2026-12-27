@@ -5,9 +5,8 @@
   width: 64px;
   height: 68px;
   z-index: 4;
-  color: #ed6246;
-  filter: drop-shadow(0 3px 2px #1e1914a8);
+  filter: drop-shadow(0 2px 1.5px #1e1914a8)
+    drop-shadow(0 0 2.4px color-mix(in srgb, currentColor 42%, transparent));
   pointer-events: none;
   user-select: none;
 }
-.kill-skull.ally { color: #5daaf0; }

@@ -1,4 +1,5 @@
 import type { View } from "../view.ts";
+import { LABEL_COLORS } from "../replay-colors.ts";
 import { SkullLayer } from "../effects/skull.ts";
 import { FireLayer } from "../effects/fire.ts";
 import { DESTRUCTION_MS, EffectsLayer } from "../effects/layer.ts";
@@ -80,9 +81,16 @@ export function setupDestructionPreview(host: PreviewHost, root: HTMLElement) {
     }
     const { x, z, hf } = sample;
     const ground = hf.meshHeight(x, z) * view.exag;
-    if (kind.value === "burst" || kind.value === "skull") {
-      skulls.draw(view, [{ x, y: z, victimTeam: 1, t: 0 }], age, 0);
-      if (kind.value === "skull") return;
+    if (kind.value === "skull") {
+      skulls.draw(view, [
+        { x: x - 20, y: z, t: 0, color: LABEL_COLORS.player },
+        { x, y: z, t: 0, color: LABEL_COLORS.allies[0] },
+        { x: x + 20, y: z, t: 0, color: LABEL_COLORS.enemies[0] },
+      ], age, k => k.color);
+      return;
+    }
+    if (kind.value === "burst") {
+      skulls.draw(view, [{ x, y: z, t: 0 }], age, () => LABEL_COLORS.enemies[0]);
       layer.draw([{ kind: "destruction", seed: 208, x, z, ground, atMs: 0 }], age, view.mode);
       return;
     }
