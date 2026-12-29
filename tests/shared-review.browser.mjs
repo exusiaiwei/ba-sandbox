@@ -59,6 +59,50 @@ async function share(p) {
   return p.evaluate(() => sb.store.shared.replayId);
 }
 const joined = (p, id) => wait(p, id => sb.store.shared?.replayId === id && !sb.replay.pending, id);
+// 讲解席掌控播放，其他有写权限的队员仍可摆棋。两人的历史只撤销各自的改动。
+async function checkReplayPieces(speaker, guest) {
+  const members = [speaker, guest];
+  const sharedIds = async wanted => Promise.all(members.map(p => wait(p, ids => {
+    const idsNow = sb.editor.forMap("black-coast").map(m => m.id);
+    return idsNow.length === ids.length && ids.every(id => idsNow.includes(id)) &&
+      document.querySelectorAll("#labels .unit.manual").length === ids.length;
+  }, wanted)));
+  const real = p => p.evaluate(() => {
+    const r = sb.replay;
+    return {
+      t: r.tMs, roster: [...r.replay.unitByNetId.keys()], kills: r.replay.kills.length,
+      spotted: [0, 1].map(side => [...r.timeline.spotted(r.tMs, side).spottedUnits]),
+      report: document.querySelector("#rpKdMeta").textContent,
+    };
+  });
+  const before = await Promise.all(members.map(real));
+  const place = async (p, unitId, x, y) => {
+    await p.click('#toolBtns [data-t="unit"]');
+    assert.ok(await p.locator("#replayDrawer").isHidden());
+    await p.click('#unitList [data-id="' + unitId + '"]');
+    await p.mouse.click(x, y);
+    await wait(p, uid => sb.editor.get(sb.overlay.selectedId)?.unitId === uid, unitId);
+    assert.ok(await p.locator("#unitCard").isVisible());
+    assert.equal(await p.evaluate(() => sb.overlay.unitFinish), "ivory-wire");
+    return p.evaluate(() => sb.overlay.selectedId);
+  };
+  const a = await place(speaker, 235, 578, 360);
+  await sharedIds([a]);
+  assert.ok(await guest.evaluate(() => !sb.editor.undo.canUndo() && sb.store.watchingLecture));
+  const b = await place(guest, 57, 693, 415);
+  await sharedIds([a, b]);
+  await click(speaker, "undoBtn");
+  await sharedIds([b]);
+  await click(guest, "undoBtn");
+  await sharedIds([]);
+  await click(speaker, "redoBtn");
+  await sharedIds([a]);
+  assert.deepEqual(await Promise.all(members.map(real)), before);
+  await click(speaker, "undoBtn");
+  await sharedIds([]);
+  console.log("共享手摆、讲解中双端独立撤销、视野与战报隔离通过");
+}
+
 async function exercise() {
   const [planner, speaker, guest, old] = await Promise.all(Array.from({ length: 4 }, client));
   await planner.evaluate(() => sb.editor.add({ map: "ignalina-powerplant", type: "unit", color: "own",
@@ -108,10 +152,14 @@ async function exercise() {
   console.log("全房自动进入、失败重试与跨场景聊天通过");
   assert.ok(await speaker.evaluate(() => {
     try { stalePlanner.execute({ type: "clear" }); return false; } catch { /* 旧会话必须失效 */ }
-    try { sb.editor.add({ type: "unit", unitId: 57, map: "black-coast", color: "enemy", pts: [[12, 12]] }); }
-    catch { return sb.store.marks.size === 0 && !sb.editor.undo.canUndo(); }
-    return false;
+    const note = { type: "unit", unitId: 57, map: "black-coast", color: "enemy", pts: [[12, 12]] };
+    for (const patch of [{ unitId: -7 }, { map: "ignalina-powerplant" }, { mods: { 814: -1 } },
+      { pts: [[-1, 0]] }, { type: "rubble" }, { type: "arrow", route: {} }]) {
+      try { sb.editor.add({ ...note, ...patch }); return false; } catch { /* 批注不可修改地形或写入未知单位 */ }
+    }
+    return sb.store.marks.size === 0 && !sb.editor.undo.canUndo();
   }));
+  await checkReplayPieces(speaker, guest);
   assert.ok(await guest.evaluate(async () => {
     const table = sb.store.table;
     try { await table.change({ action: "end", replayId: sb.store.shared.replayId }); return false; }
@@ -148,7 +196,8 @@ async function exercise() {
   await wait(guest, () => sb.store.marks.size === 1);
   await speaker.evaluate(() => sb.store.toggleLecture());
   await wait(guest, () => sb.store.watchingLecture);
-  await guest.evaluate(() => sb.editor.add({ type: "mark", color: "own", map: "black-coast", pts: [[35, 40]] }));
+  await guest.evaluate(() => sb.editor.add({ type: "unit", unitId: 57, mods: { 814: 3346 },
+    color: "own", map: "black-coast", pts: [[3500, 3200]] }));
   await wait(speaker, () => sb.store.marks.size === 2);
   await guest.evaluate(() => sb.store.provider.disconnect());
   await speaker.evaluate(() => sb.replay.seek(190000, true, false, true));
@@ -161,6 +210,8 @@ async function exercise() {
   await small.setViewportSize({ width: 390, height: 844 });
   for (const p of [late, small]) {
     await joined(p, first);
+    await wait(p, () => document.querySelectorAll("#labels .unit.manual").length === 1 &&
+      sb.editor.forMap("black-coast").some(m => m.mods?.[814] === 3346));
     await wait(p, () => window.sbAppearance && sb.replay.tMs === 190000 && sb.store.watchingLecture);
   }
   await late.evaluate(() => sbAppearance.use(["vegetation"]));
@@ -180,17 +231,22 @@ async function exercise() {
   await planner.evaluate(() => { window.slowSkin = sbAppearance.use(["board", "vegetation"]); });
   const held = await delayed.promise;
   // 整个房间连接断开期间换片，恢复时不能把旧进度写回。
-  await guest.evaluate(() => sb.store.roomProvider.disconnect());
+  await guest.evaluate(() => {
+    window.firstNotes = sb.editor.capture();
+    sb.store.roomProvider.disconnect();
+  });
   const second = await share(speaker);
   await guest.evaluate(() => sb.store.roomProvider.connect());
   await Promise.all([planner, guest].map(p => joined(p, second)));
-  assert.ok(await guest.evaluate(() => !sb.store.marks.size && sb.replay.tMs === 0 && sb.store.watchingLecture));
+  assert.ok(await guest.evaluate(() => !firstNotes() && !sb.store.marks.size && sb.replay.tMs === 0 &&
+    sb.store.watchingLecture && !document.querySelector("#labels .manual") && !sb.editor.undo.canUndo()));
   await held.continue();
   assert.ok(await planner.evaluate(async id => await slowSkin && sb.store.shared.replayId === id &&
     sb.replay.tMs === 0 && sbAppearance.current().vegetation.crown === "round", second));
   await click(speaker, "rpExitBtn");
   await Promise.all([speaker, planner, guest].map(p => wait(p, () => !sb.replay.active && sb.store.marks.size === 1)));
-  assert.ok(await speaker.evaluate(() => sb.store.doc === saved.doc && sb.store.undo === saved.undo && sb.store.isLecturer));
+  assert.ok(await speaker.evaluate(() => sb.store.doc === saved.doc && sb.store.undo === saved.undo && sb.store.isLecturer &&
+    !sb.overlay.manualPieces && !document.querySelector("#labels .manual")));
   await speaker.evaluate(() => sb.store.toggleLecture());
   await wait(guest, () => !sb.store.watchingLecture);
   const result = await plan(planner);
@@ -238,16 +294,21 @@ async function exercise() {
     const send = ws.send.bind(ws);
     ws.send = data => { if (data[0] !== 0) send(data); };
     sb.editor.add({ type: "mark", color: "own", map: "black-coast", pts: [[35, 40]], label: "pending" });
+    sb.editor.add({ type: "unit", unitId: 57, mods: { 814: 3346 }, color: "enemy", map: "black-coast", pts: [[70, 90]] });
   });
   writeFileSync(policy, JSON.stringify({ readOnly: true }));
   await Promise.all([speaker, guest].map(p => wait(p, () => sb.store.status === "obsolete" && !sb.editor.writable)));
-  assert.ok(await speaker.evaluate(() => sb.replay.locked && document.getElementById("rpPlay").disabled));
+  assert.ok(await speaker.evaluate(() => sb.replay.locked && document.getElementById("rpPlay").disabled &&
+    document.querySelector('#toolBtns [data-t="unit"]').disabled && !sb.editor.undo.undo()));
   await speaker.evaluate(() => sb.room.leave());
   assert.ok(await speaker.evaluate(() => sb.store.status === "local" && !!sb.store.interruptedNotes.length));
   const recoveredFile = speaker.waitForEvent("download");
   await click(speaker, "recoverNotes");
   const recovered = JSON.parse(readFileSync(await (await recoveredFile).path()));
   assert.equal(recovered.marks[0].label, "pending");
+  assert.equal(recovered.marks[1].unitId, 57);
+  assert.deepEqual(recovered.marks[1].mods, { 814: 3346 });
+  assert.equal(recovered.source.mapRevisions["black-coast"], recovered.mapRevisions["black-coast"]);
   writeFileSync(policy, JSON.stringify({ readOnly: false }));
   await speaker.evaluate(key => sb.room.join(key), key);
   await joined(speaker, third);

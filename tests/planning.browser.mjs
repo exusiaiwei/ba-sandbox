@@ -171,6 +171,11 @@ try {
   local.execute({ type: "undo" });
   await check(false);
   assert.deepEqual(await page.evaluate(() => window.landings), [[infantry.id, 1]]);
+  // Yjs 会在单独的 IndexedDB 事务中持久化撤销。先读回同一文档，避免刷新中止未完成的写入。
+  assert.equal(await page.evaluate(async () => {
+    const saved = await sb.store.plans.read(sb.store.sceneId);
+    return saved.marks.some(mark => mark.type === "rubble");
+  }), false);
   console.log("浏览器与 Node 驻楼、改装、拆楼和撤销已验证，准备刷新");
   await page.reload({ waitUntil: "domcontentloaded" });
   await page.waitForFunction(() => window.sb?.view.hf && document.getElementById("loading").hidden);

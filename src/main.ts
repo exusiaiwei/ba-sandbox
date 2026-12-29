@@ -5,6 +5,11 @@ import "./style.css";
 import { setupRoomMonitor } from "./room-monitor";
 import { HeightField } from "./heightfield";
 import { loadMap, type MapEntry } from "./maps";
+import { MapPackLibrary, type VerifiedMapPack } from "./map-pack";
+import { packRevision } from "./map-pack-id";
+import { showMapGuide } from "./map-guide";
+import { setupMapPackUI } from "./map-pack-ui";
+import { clearRoomMapFailure, downloadRoomMapPack, reportRoomMapFailure, setRoomMapRetry, uploadRoomMapPack } from "./room-map-pack";
 import { SceneSession } from "./scene-session";
 import { EditorSession } from "./editor-session";
 import { loadSiteEnvironment, type Environment } from "./environment";
@@ -39,7 +44,7 @@ const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 overlay.motion.reduce(reducedMotion.matches);
 reducedMotion.addEventListener("change", e => overlay.motion.reduce(e.matches));
 overlay.manualFinish = "ivory-wire";
-const scenery = new Scenery(view.scene);
+const scenery = new Scenery(view.scene, () => view.invalidateShadows());
 const backdrop = new Backdrop(view.scene);
 const minis = new Minis(view);
 view.onBeforeRender(() => scenery.update(view.camera.position, view.mode, view.metersPerPixel()));
@@ -52,14 +57,20 @@ minis.marks = { get: id => overlay.dragMark(id) ?? editor.get(id) };
 minis.lift = id => overlay.motion.lift(id);
 overlay.unitTop = (m) => minis.topOf(m);
 let maps: readonly MapEntry[] = [];
+let mapPacks: MapPackLibrary;
+let mapChoice: AbortController | undefined;
 let slug = "";
 let hf: HeightField | null = null;
-type MapRequest = { controller: AbortController; follow?: () => boolean };
+type MapRequest = { controller: AbortController; follow?: () => boolean; table: Store["table"]; packId?: string };
 let mapRequest: MapRequest | undefined;
 let peerRequest = 0;
 let loadingMap: Promise<void> = Promise.resolve();
 let loadingSlug = "";
 let readySlug = "";
+
+function pickBuilding(x: number, y: number) {
+  return scenery.pickBuilding(view.camera, x * 2 / view.viewportWidth - 1, 1 - y * 2 / view.viewportHeight);
+}
 
 const tools = new Tools(view, overlay, editor, {
   map: () => slug,
@@ -71,6 +82,11 @@ const tools = new Tools(view, overlay, editor, {
   },
   askLabel: (x, y, text) => exitPreview ? Promise.resolve(null) : askLabel(view, x, y, text),
   pendingUnit: () => unitUI.pendingUnit(),
+  buildingPoint(x, y, uid) {
+    if (!scenery.hasBuildingDetails || (uid !== undefined && unitUI.activeCatalog.unitDef(uid)?.type !== "Infantry")) return;
+    const b = pickBuilding(x, y);
+    if (b && (uid === undefined || b.canEnterNow)) return [b.x, b.y];
+  },
   snapUnit: (uid, p) => unitUI.snapById(uid, p),
   placedUnit: (id, keep) => unitUI.placed(id, keep),
   afterPlace: (keep) => {
@@ -129,13 +145,22 @@ const scenes = new SceneSession(loadMap, loadScenery, ({ data, scenery: source, 
   view.setMap(terrain, data);
   backdrop.build(terrain, info, view.exag);
   scenery.install(info, terrain, view.exag, source);
+  showMapGuide(data.pack, (t, [x, y, z]) => {
+    setMode("3d");
+    const k = Math.max(1, Math.min(1.7, 1.15 / view.persp.aspect));
+    view.flyTo({ mode: "3d", t, o: [x * k, y * k, z * k] }, reducedMotion.matches);
+  });
   minis.setMap(terrain);
   overlay.setMap(terrain, info);
+  const base = $<HTMLSelectElement>("baseSel");
+  base.querySelector<HTMLOptionElement>('[value="tactical"]')!.disabled = !info.tactical;
+  if (!info.tactical && base.value === "tactical") base.value = "terrain";
   applyLayers();
   $<HTMLSelectElement>("mapSel").value = info.slug;
   $("mapZh").textContent = info.nameZh;
   $("mapEn").textContent = info.name;
-  $<HTMLSelectElement>("baseSel").querySelector<HTMLOptionElement>('[value="tactical"]')!.disabled = !info.tactical;
+  $("roomCarryRow").hidden = !!data.pack;
+  $("roomPackHint").hidden = !data.pack;
   document.title = `${info.nameZh} · 断箭战术沙盘`;
   if (rollback) {
     if (replay.active) {
@@ -148,14 +173,21 @@ const scenes = new SceneSession(loadMap, loadScenery, ({ data, scenery: source, 
     if (!editor.privateReplay) room.mapChanged();
     return;
   }
-  editor.bindMap(data, site, source.buildings ?? undefined, terrain);
+  editor.bindMap(data, planningEnvironment(data.pack), source.buildings ?? undefined, terrain);
   hf = terrain;
   readySlug = slug = info.slug;
 }, bookmark);
 
-function prepareScene(map: string, env: Environment, signal: AbortSignal) {
+// 只为当前规划会话增加已验签的底图。录像和站点清单始终使用原始环境。
+function planningEnvironment(pack?: VerifiedMapPack): Environment {
+  if (!pack) return site;
+  return { ...site, maps: [...site.maps, pack.entry],
+    mapRevisions: { ...site.mapRevisions, [pack.slug]: packRevision(pack.slug)! } };
+}
+
+function prepareScene(map: string, env: Environment, signal: AbortSignal, pack?: VerifiedMapPack) {
   return scenes.prepare(map, signal, {
-    mapRevision: env.mapRevisions[map],
+    mapRevision: env.mapRevisions[map], pack,
     rulesRevision: env.rulesRevision,
     rules: env.rules,
   });
@@ -222,7 +254,8 @@ const grid = new GridUI(view, chat, () => !!store.room && !editor.privateReplay,
 room.onPeers = (peers) => overlay.setRemote(peers);
 overlay.onDraft = (m) => room.draft(m);
 room.planningSlug = () => scenes.planningMap ?? slug;
-room.mapName = (s) => maps.find((m) => m.slug === s)?.nameZh ?? s;
+room.mapName = s => maps.find(m => m.slug === s)?.nameZh ?? mapPacks?.name(s)
+  ?? (packRevision(s) ? "房间地图" : s);
 room.onFollow = (p) => goToPeer(p.id);
 function cancelPeerRequest() {
   ++peerRequest;
@@ -237,18 +270,34 @@ room.onStopFollow = () => {
 };
 
 setupPopovers(view, () => grid.open());
-setupReplayFiles(store, replay);
+const packUI = setupMapPackUI(importMapPack, removeMapPack);
+setupReplayFiles(store, replay, importMapPack);
 setupRoomMonitor(store, room, replay, view, () => readySlug);
 let planningReady = false;
 let tableRequest = 0;
+function mapMatches(map: string, packId?: string) {
+  return readySlug === map && hf?.data.pack?.id === packId;
+}
+
+function freezeMismatch() {
+  if (exitPreview || editor.privateReplay) return;
+  const activity = store.table?.activity;
+  const waitingForBoard = !!store.room && !!packRevision(readySlug) && !activity?.map;
+  store.setSceneFrozen(!replay.active && (waitingForBoard || (!!activity?.map && !mapMatches(activity.map, activity.packId))));
+}
+
 async function syncTable() {
   const request = ++tableRequest;
   const table = store.table;
+  if (mapRequest && (mapRequest.table !== table || (table && !table.ready))) mapRequest.controller.abort();
+  freezeMismatch();
   if (!planningReady || !table?.ready) return;
   const activity = table.activity!;
   if (!activity.map) {
     if (!store.readOnly && !store.watchingLecture && readySlug) {
-      try { await table.change({ action: "map", map: readySlug }); }
+      // 创建房间不代表同意上传本机文件。
+      const initial = packRevision(readySlug) ? maps[0].slug : readySlug;
+      try { await table.change({ action: "map", map: initial }); }
       catch (error) {
         if (table === store.table && !table.activity?.map) replay.roomError((error as Error).message);
       }
@@ -257,12 +306,13 @@ async function syncTable() {
   }
   if (!activity.replay) await replay.followRoom();
   if (request !== tableRequest || table !== store.table) return;
-  if (!replay.active && (readySlug !== activity.map || (loadingSlug && loadingSlug !== activity.map))) {
+  if (!replay.active && (!mapMatches(activity.map, activity.packId) || (loadingSlug && loadingSlug !== activity.map))) {
     await openMap(activity.map);
-    if (request !== tableRequest || table !== store.table || readySlug !== activity.map) return;
+    if (request !== tableRequest || table !== store.table || !mapMatches(activity.map, activity.packId)) return;
   }
   if (activity.replay) await replay.followRoom();
 }
+setRoomMapRetry(store, () => void syncTable());
 store.onActivity(() => void syncTable());
 const { setTool, cancelAction, updateEditingControls, updateUndoButtons } = setupEditorControls({
   store, editor, tools, unitUI, overlay, route, view, replay, chat, room, grid, setMode,
@@ -304,6 +354,7 @@ async function goToPeer(id: number) {
   view.flyTo(v, instant);
 }
 room.onRoomChange = () => {
+  mapChoice?.abort();
   grid.reset();
   if (!$("gridPanel").hidden) closePopovers();
   unitUI.select(null);
@@ -345,7 +396,7 @@ function switchReplay(active: boolean, back?: ReturnType<typeof bookmark>) {
     bindScene(site);
     store.leaveShared();
   }
-  overlay.manualPieces = replay.isPrivate;
+  overlay.manualPieces = active;
   // 共享批注绑定独立的复盘文档，私看则只在本机保留。
   if (replay.isPrivate) editor.enterReplay(slug);
   else if (editor.privateReplay) editor.leaveReplay();
@@ -372,11 +423,14 @@ function openMap(s: string, follow?: () => boolean) {
     cancelPeerRequest();
     room.stopFollow();
   }
-  if (s && s === loadingSlug && mapRequest && !mapRequest.controller.signal.aborted && !!follow === !!mapRequest.follow) {
+  const table = store.table;
+  const packId = table?.activity?.map === s ? table.activity.packId : undefined;
+  if (s && s === loadingSlug && mapRequest && mapRequest.table === table && packId === mapRequest.packId
+    && !mapRequest.controller.signal.aborted && !!follow === !!mapRequest.follow) {
     mapRequest.follow = follow;
     return loadingMap;
   }
-  const request = { controller: new AbortController(), follow };
+  const request = { controller: new AbortController(), follow, table, packId };
   mapRequest?.controller.abort();
   mapRequest = request;
   loadingSlug = s;
@@ -385,21 +439,37 @@ function openMap(s: string, follow?: () => boolean) {
     if (readySlug) $("loading").hidden = true;
     mapRequest = undefined;
     loadingSlug = "";
+    freezeMismatch();
   });
   return loadingMap;
 }
 
 async function loadScene(s: string, request: MapRequest) {
   const { signal } = request.controller;
-  const entry = maps.find((m) => m.slug === s) ?? (request.follow ? undefined : maps[0]);
-  if (!entry) return;
+  const builtIn = maps.find(m => m.slug === s);
+  const local = !builtIn && packRevision(s);
+  if (!builtIn && !local) {
+    if (!request.follow) packUI.message("未找到所选地图");
+    return;
+  }
   $("loading").hidden = false;
-  $("loading").textContent = `加载 ${entry.nameZh}…`;
+  $("loading").textContent = builtIn ? "加载 " + builtIn.nameZh + "…" : "正在打开地图包…";
   try {
-    const stage = await prepareScene(entry.slug, site, signal);
+    let pack: VerifiedMapPack | undefined;
+    if (local) {
+      if (request.table && !request.packId) throw new Error("房间尚未共享这张地图");
+      const source = request.packId ? {
+        id: request.packId, download: () => downloadRoomMapPack(store, s, signal),
+      } : undefined;
+      pack = (await mapPacks.open(s, signal, source)).pack;
+      signal.throwIfAborted();
+      packUI.refresh(mapPacks.maps, slug);
+    }
+    const stage = await prepareScene(s, planningEnvironment(pack), signal, pack);
     try {
       signal.throwIfAborted();
       if (request.follow && !request.follow()) return;
+      if (request.table !== store.table || (request.packId && request.table?.activity?.packId !== request.packId)) return;
       stage.activate();
     } finally {
       stage.release();
@@ -409,18 +479,28 @@ async function loadScene(s: string, request: MapRequest) {
     room.mapChanged();
     tools.clearMeasure();
     redrawMarks();
+    if (pack) clearRoomMapFailure(store, s);
+    freezeMismatch();
     savePrefs({ map: slug });
     writeHash();
   } catch (err) {
     if (signal.aborted || (request.follow && !request.follow())) return;
     console.error(err);
     const message = `加载失败：${(err as Error).message}`;
+    if (local && request.table === store.table && request.table) {
+      reportRoomMapFailure(store, s);
+      packUI.message("地图同步失败，可在成员面板重试");
+      $<HTMLSelectElement>("mapSel").value = slug;
+      if (!readySlug) $("loading").textContent = message;
+      return;
+    }
     if (!readySlug) {
       $("loading").textContent = message;
       return;
     }
     $<HTMLSelectElement>("mapSel").value = slug;
-    alert(message);
+    if (local) packUI.message(message);
+    else alert(message);
   }
 }
 
@@ -453,19 +533,69 @@ function readHash(): { map?: string; view?: ViewMode; room?: string | null } {
 }
 
 // ---------- 顶栏 ----------
-$<HTMLSelectElement>("mapSel").onchange = (e) => {
-  if (replay.locked) return;
-  const target = (e.target as HTMLSelectElement).value;
-  if (store.room) {
-    (e.target as HTMLSelectElement).value = slug;
-    if (!replay.active) void store.table?.change({ action: "map", map: target })
-      .catch(error => replay.roomError(error.message));
+function newMapChoice() {
+  mapChoice?.abort();
+  mapChoice = new AbortController();
+  return mapChoice.signal;
+}
+
+async function importMapPack(file: File) {
+  if (!planningReady || exitPreview) return packUI.message("请先返回规划");
+  const signal = newMapChoice();
+  const local = !store.room && !replay.active && !replay.loading;
+  try {
+    const { pack } = await mapPacks.importFile(file);
+    packUI.refresh(mapPacks.maps, slug);
+    if (signal.aborted) return;
+    if (!local || store.room || replay.active || replay.loading || exitPreview)
+      return packUI.message("已保存到本机，可在地图列表中选择");
+    await openMap(pack.slug);
+  } catch (error) {
+    if (!signal.aborted) packUI.message("导入失败 · " + (error as Error).message);
+  }
+}
+
+async function removeMapPack(target: string) {
+  const signal = newMapChoice();
+  if (target === store.table?.activity?.map || (target === scenes.planningMap && (store.room || replay.active)))
+    throw new Error("这张地图正在使用，请先切换地图");
+  if (target === slug || target === loadingSlug) await openMap(maps[0].slug);
+  signal.throwIfAborted();
+  if (target === scenes.planningMap || target === loadingSlug) throw new Error("请先切换地图");
+  await mapPacks.remove(target);
+  packUI.refresh(mapPacks.maps, slug);
+}
+
+async function chooseMap(target: string) {
+  $<HTMLSelectElement>("mapSel").value = slug;
+  if (!planningReady || replay.locked || exitPreview || packUI.choose(target)) return;
+  const signal = newMapChoice();
+  const table = store.table;
+  if (table) {
+    const activity = table.activity;
+    if (replay.active || !activity || activity.replay || store.watchingLecture || store.readOnly) return;
+    try {
+      let packId: string | undefined;
+      if (packRevision(target)) {
+        const selected = mapPacks.maps.find(m => m.slug === target);
+        if (!selected || !await packUI.share(selected.nameZh)) return;
+        const { pack, bytes } = await mapPacks.open(target, signal);
+        if (table !== store.table || activity.revision !== table.activity?.revision) return;
+        packId = await uploadRoomMapPack(store, target, bytes, signal);
+        if (pack.id !== packId) throw new Error("上传的地图与本机不一致");
+      } else if (!maps.some(m => m.slug === target)) return;
+      if (!signal.aborted && table === store.table)
+        await table.change({ action: "map", map: target, packId }, activity.revision);
+    } catch (error) {
+      if (!signal.aborted && table === store.table) packUI.message((error as Error).message);
+    }
     return;
   }
   replay.cancelLoad();
   if (replay.active && !replay.exit()) return;
-  if (!store.watchingLecture) openMap(target);
-};
+  if (!store.watchingLecture) await openMap(target);
+}
+$<HTMLSelectElement>("mapSel").onchange = e => void chooseMap((e.target as HTMLSelectElement).value);
 for (const b of $("viewSeg").querySelectorAll<HTMLButtonElement>("button")) b.onclick = () => setMode(b.dataset.v as ViewMode);
 $("northBtn").onclick = () => { room.stopFollow(); view.resetNorth(); };
 $("fitBtn").onclick = () => {
@@ -485,6 +615,8 @@ async function start() {
   if (prefs.iconPalette) setIconPalette(prefs.iconPalette);
   site = initial;
   maps = site.maps;
+  mapPacks = new MapPackLibrary(maps);
+  await mapPacks.restore().catch(() => packUI.message("暂时无法读取本机地图"));
   setupReleaseNotes(site.catalog);
   unitUI.init(site.catalog);
   route.init(site.catalog);
@@ -492,7 +624,7 @@ async function start() {
   bindScene(site);
   const h = readHash();
   await store.initialize(site, !h.room);
-  plans = setupPlans(store, site, () => replay.active, closePopovers);
+  plans = setupPlans(store, site, () => replay.active, closePopovers, mapPacks);
   // 有游戏标牌（自己部署的版本）才显示切换；公开版本只有军标
   const iconSel = $<HTMLSelectElement>("iconSel");
   iconSel.hidden = !hasLabels;
@@ -522,8 +654,17 @@ async function start() {
     o.textContent = `${m.nameZh}　${m.name}${suffix}`;
     sel.appendChild(o);
   }
+  packUI.refresh(mapPacks.maps, "");
   if (h.room) await room.join(h.room);
-  await openMap(store.table?.activity?.map ?? h.map ?? prefs.map ?? "black-coast");
+  const requested = h.map ?? prefs.map;
+  const initialMap = store.table?.activity?.map ?? requested;
+  const fallback = maps.find(m => m.slug === "black-coast") ?? maps[0];
+  if (initialMap && (maps.some(m => m.slug === initialMap) || (!store.room && mapPacks.has(initialMap))))
+    await openMap(initialMap);
+  if (!readySlug && initialMap !== fallback.slug) {
+    if (!store.room && initialMap && packRevision(initialMap)) packUI.message("未能打开本机地图，请重新导入地图包");
+    await openMap(fallback.slug);
+  }
   planningReady = true;
   void syncTable();
   applyLayers();
@@ -605,7 +746,7 @@ ready.catch((err) => {
 // 本机预览只借用当前地图和兵模层。原始标注、房间和撤销栈仍由编辑器持有。
 export const localBoard = (import.meta.env.DEV || import.meta.env.VITE_ENABLE_COMBAT === "1") ? {
   scenery,
-  get environment() { return site; },
+  get environment() { return planningEnvironment(hf?.data.pack); },
   get local() { return !store.room && !replay.active && !replay.loading && !loadingSlug; },
   capture: () => editor.capture(),
   snapshot: () => editor.planning.observe(),
@@ -648,8 +789,7 @@ export const localBoard = (import.meta.env.DEV || import.meta.env.VITE_ENABLE_CO
       clearSight: () => overlay.clearSelection(),
       garrisonAt: (p: [number, number]) => scenery.garrisonAt(...p),
       pickBuilding(x: number, y: number) {
-        const hit = scenery.pickBuilding(view.camera, x * 2 / view.canvas.clientWidth - 1,
-          1 - y * 2 / view.canvas.clientHeight);
+        const hit = pickBuilding(x, y);
         if (hit) return hit;
         const p = view.pick(x, y);
         return p && scenery.findBuilding(...p, 1, { includeNonEnterable: true, includeDestroyed: true });

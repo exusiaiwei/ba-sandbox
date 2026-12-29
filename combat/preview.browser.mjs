@@ -30,6 +30,7 @@ try {
   await page.waitForFunction(() => window.sb?.view.renderer);
   if (!process.env.TEST_WEBGL) await page.evaluate(() => { sb.view.renderer.render = () => {}; });
   await page.waitForSelector("#combatEntry");
+  await reinforcementDrill(page);
   const plan = () => page.evaluate(() => ({ marks: sb.editor.planning.observe().marks, selected: sb.overlay.selectedIds,
     undo: sb.store.undo.undoStack.length, camera: sb.view.getCam(), map: sb.view.hf.data.info.slug }));
   const id = await page.evaluate(() => {
@@ -117,4 +118,72 @@ try {
 } finally {
   await browser?.close();
   await vite.close();
+}
+
+// An empty deployment opens the reserve picker. Issue every order through the
+// UI and advance just the clock, so a clicked plate must actually be selectable.
+async function reinforcementDrill(page) {
+  await page.evaluate(() => sb.view.flyTo({ ...sb.view.getCam(), t: [5400, 465], o: [0, 550, 450] }, true));
+  await page.click("#combatEntry");
+  const step = seconds => page.evaluate(dt => sb.combat.step(dt), seconds);
+  const unit = card => page.evaluate(id => {
+    const u = sb.combat.current.session.sim.units.find(u => u.card.id === id);
+    return { id: u.id, name: u.card.name, pos: u.pos, carrier: u.carrierId };
+  }, card);
+  async function select({ id, name }) {
+    const icon = page.locator('.battle-unit[data-unit="' + id + '"] .ms');
+    await icon.waitFor();
+    const r = await icon.boundingBox();
+    await page.mouse.click(r.x + r.width / 2, r.y + r.height / 2);
+    assert.equal(await page.locator("#baUnitDock .ud-name").innerText(), name);
+  }
+  async function dispatch(kind, x, y) {
+    await page.mouse.click(x, y);
+    await page.waitForFunction(() => sb.combat.current.session.reinforcements.pending.size === 1);
+    const { start, spawn, rally, clicked } = await page.evaluate(([kind, x, y]) => {
+      const [ticket] = sb.combat.current.session.reinforcements.pending.values();
+      const spawn = sb.view.hf.data.info.spawns.find(s => s.unit === kind && s.team === 0);
+      return { start: ticket.path[0], spawn: spawn.p, rally: ticket.rally, clicked: sb.view.pick(x, y) };
+    }, [kind, x, y]);
+    assert.deepEqual(start, spawn);
+    assert.deepEqual(rally, clicked);
+    return rally;
+  }
+
+  await page.click('#unitList [data-id="235"]');
+  const goal = await dispatch("ground", 708, 444);
+  await step(90);
+  assert.deepEqual((await unit(235)).pos, goal, "地面增援应驶至集结点");
+
+  await page.keyboard.press("n");
+  await page.click('#unitList [data-id="81"]');
+  await page.click('#reserve-queue [data-add="57"]');
+  const landing = await dispatch("helicopter", 840, 470);
+  await step(60);
+  const heli = await unit(81);
+  assert.deepEqual(heli.pos, landing);
+  assert.equal((await unit(57)).carrier, heli.id);
+  await select(heli);
+  await page.keyboard.press("u");
+  await page.mouse.click(700, 570);
+  await step(20);
+  const squad = await unit(57), drop = (await unit(81)).pos;
+  assert.equal(squad.carrier, undefined);
+  assert.deepEqual(drop, await page.evaluate(() => sb.view.pick(700, 570)));
+
+  // The squad's silhouette now overlaps the Blackhawk's label.
+  await select(squad);
+  await page.mouse.click(570, 440, { button: "right" });
+  await step(35);
+  const target = await page.evaluate(() => sb.view.pick(570, 440));
+  assert.deepEqual((await unit(57)).pos, target);
+  assert.deepEqual((await unit(81)).pos, drop);
+  await select(heli);
+  await page.mouse.click(840, 470, { button: "right" });
+  await step(15);
+  assert.deepEqual((await unit(81)).pos, landing);
+  assert.deepEqual((await unit(57)).pos, target);
+  await page.click('#battle-hud [data-key="exit"]');
+  await page.waitForFunction(() => !sb.combat.current && sb.editor.writable);
+  console.log("地面与空中增援从原生入口抵达，重叠时点选下机步兵，步兵与直升机各自右键移动通过");
 }

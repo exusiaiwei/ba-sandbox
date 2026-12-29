@@ -30,7 +30,7 @@ function build() {
   assert.deepEqual(previous, next);
   execFileSync("git", ["archive", "-o", archive, base, "--", ...files], { cwd: root });
   execFileSync("tar", ["-xf", archive, "-C", old]);
-  for (const file of [...files, "combat"]) cpSync(join(root, file), join(current, file), { recursive: true });
+  for (const file of [...files, "combat", "server/map-pack.mjs"]) cpSync(join(root, file), join(current, file), { recursive: true });
   cpSync(join(root, "node_modules"), join(tmp, "node_modules"), { recursive: true, verbatimSymlinks: true });
   for (const cwd of [old, current]) {
     execFileSync(process.execPath, [join(tmp, "node_modules/vite/bin/vite.js"), "build", "--logLevel", "warn"],
@@ -64,7 +64,7 @@ async function open(context, room = "") {
       dialogs.push(d.message());
       return d.dismiss();
     }
-    if (d.type() === "confirm" && d.message().includes("待确认条目")) {
+    if (d.type() === "confirm" && (d.message().includes("待确认条目") || d.message().startsWith("合并导入"))) {
       dialogs.push(d.message());
       return d.accept();
     }
@@ -324,6 +324,39 @@ try {
   assert.deepEqual((await download(await open(clean))).data, readBack);
   assert.deepEqual(errors, []);
   console.log("空白浏览器存储重新导入两版真实下载文件，核对改装、来源、待确认项及重启恢复通过");
+
+  const countContext = await browser.newContext({ viewport, deviceScaleFactor: 0.5 });
+  const counts = await open(countContext);
+  const blank = (await download(counts)).data;
+  const mixed = [smoke, { ...smoke, id: "missing", pts: undefined }];
+  const send = async data => {
+    await counts.click("#planBtn");
+    await chooseFile(counts, "#importBtn", {
+      name: "mixed.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(data)),
+    });
+  };
+  const reported = text => counts.locator("#planImportResult").filter({ hasText: text }).waitFor();
+  for (const summary of ["新增 1 · 覆盖 0 · 跳过 1", "新增 0 · 覆盖 1 · 跳过 1"]) {
+    await send({ ...blank, marks: mixed });
+    await reported(summary);
+    assert.match(dialogs.at(-1), /跳过 1/);
+    assert.deepEqual((await download(counts)).data.marks, [smoke]);
+  }
+  assert.match(dialogs.at(-1), /覆盖已有标注/);
+  await send({ ...blank, marks: [mixed[1]] });
+  await reported("新增 0 · 覆盖 0 · 跳过 1");
+  assert.deepEqual((await download(counts)).data.marks, [smoke]);
+  await send(mixed);
+  await counts.check(".pm-coords input");
+  assert.match(await counts.textContent(".pm-note"), /跳过 1/);
+  await counts.click(".pm-save");
+  await reported("已另存副本 · 新增 1 · 覆盖 0 · 跳过 1");
+  const migrated = (await download(counts)).data;
+  assert.notEqual(migrated.documentId, blank.documentId);
+  assert.deepEqual(migrated.marks, [smoke]);
+  await countContext.close();
+  assert.deepEqual(errors, []);
+  console.log("重复导入、全部跳过、旧数组迁移到副本的标注数与提示一致");
 } finally {
   await browser?.close();
   server.close();

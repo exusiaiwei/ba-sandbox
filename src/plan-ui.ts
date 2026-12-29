@@ -1,7 +1,8 @@
 import type { Environment } from "./environment";
 import { recoverLocalDraft, supportsLocalRecovery } from "./legacy-plan";
+import type { MapPackLibrary } from "./map-pack";
 import type { Store } from "./store";
-import { assertPlanCompatible, makePlan, parsePlan, serializePlan, type PlanDocument } from "./plan-document";
+import { assertPlanCompatible, makePlan, parsePlan, parsePlanImport, serializePlan, type PlanDocument } from "./plan-document";
 
 const el = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -13,18 +14,21 @@ function download(text: string) {
   URL.revokeObjectURL(link.href);
 }
 
-export function setupPlans(store: Store, site: Environment, replaying: () => boolean, close: () => void) {
+export function setupPlans(store: Store, site: Environment, replaying: () => boolean, close: () => void,
+  mapPacks: MapPackLibrary) {
   const input = el<HTMLInputElement>("importFile");
   const select = el<HTMLSelectElement>("planSelect");
   const open = el<HTMLButtonElement>("openPlan");
   const hint = el("planHint");
   const pending = el<HTMLDetailsElement>("planPending");
   const notice = el("legacyNotice");
+  const result = el("planImportResult");
   const action = notice.querySelector<HTMLButtonElement>(".primary")!;
   const quick = supportsLocalRecovery(site);
   let ready = false;
   let dismissed = false;
   let timer: number | undefined;
+  let resultTimer: number | undefined;
   let operation: AbortController | undefined;
   let revision = 0;
   let active: string | undefined;
@@ -41,6 +45,18 @@ export function setupPlans(store: Store, site: Environment, replaying: () => boo
     dismissed = true;
     notice.hidden = true;
     clearTimeout(timer);
+  }
+  function clearResult() {
+    clearTimeout(resultTimer);
+    result.hidden = true;
+  }
+  function report(title: string, counts: ReturnType<Store["mergePlan"]>, pending = 0) {
+    clearResult();
+    const { added, overwritten, skipped } = counts;
+    result.textContent = title + " · 新增 " + added + " · 覆盖 " + overwritten + " · 跳过 " + skipped
+      + (pending ? " · 待核对 " + pending : "");
+    result.hidden = false;
+    resultTimer = window.setTimeout(clearResult, 6500);
   }
   notice.querySelector<HTMLButtonElement>(".icon")!.onclick = dismiss;
   function message(text: string, label = "", onClick: (() => void) | null = null) {
@@ -129,7 +145,7 @@ export function setupPlans(store: Store, site: Environment, replaying: () => boo
       pending.querySelector("summary")!.textContent = count + " 条待核对";
       pending.querySelector("ol")!.replaceChildren(...items.map(({ mark, reason }) => {
         const row = document.createElement("li");
-        const map = site.maps.find(m => m.slug === mark.map)?.nameZh ?? mark.map;
+        const map = site.maps.find(m => m.slug === mark.map)?.nameZh ?? mapPacks.name(mark.map) ?? mark.map;
         const name = mark.label || (mark.unitId !== undefined ? site.catalog.unitDef(mark.unitId)?.name : undefined);
         row.textContent = [map, name, mark.pts[0].map(v => Math.round(v)).join(", "), reason].filter(Boolean).join(" · ");
         return row;
@@ -155,8 +171,13 @@ export function setupPlans(store: Store, site: Environment, replaying: () => boo
     }).finally(() => { if (operation === owner) operation = undefined; });
   }
 
-  async function use(plan: PlanDocument, signal: AbortSignal, importing: boolean) {
+  async function use(plan: PlanDocument, signal: AbortSignal, importing: boolean, skipped = 0) {
     signal.throwIfAborted();
+    if (importing && !plan.marks.length && !plan.unresolved?.length) {
+      report("没有可导入的标注", { added: 0, overwritten: 0, skipped });
+      return;
+    }
+    const skipNote = skipped ? "\n将跳过 " + skipped + " 条格式有误的标注，原文件不变。" : "";
     let compatible = true;
     try { assertPlanCompatible(plan, site); } catch { compatible = false; }
     if (compatible && !importing) {
@@ -165,23 +186,27 @@ export function setupPlans(store: Store, site: Environment, replaying: () => boo
     }
     if (compatible && !plan.unresolved?.length) {
       const collisions = plan.marks.filter(m => store.marks.has(m.id)).length;
-      const warning = collisions ? "其中 " + collisions + " 条同号标记将被覆盖。" : "";
-      if (confirm("合并导入 " + plan.marks.length + " 条标记？" + warning)) store.mergePlan(plan);
+      const warning = collisions ? "\n其中 " + collisions + " 条将覆盖已有标注。" : "";
+      if (confirm("合并导入 " + plan.marks.length + " 条标注？" + warning + skipNote)) {
+        report("已合并", store.mergePlan(plan, skipped));
+      }
       return;
     }
     if (store.room) throw new Error("此档需要另存为本机副本，请退出房间后导入");
     if (compatible) {
-      if (confirm("此档含待确认条目，是否保留全部信息并另存副本？")) {
+      if (confirm("此档含待确认条目，是否保留这些条目并另存副本？" + skipNote)) {
         await store.changeLocal(() => store.plans.createCopy(plan, undefined, signal));
+        report("已另存副本", { added: plan.marks.length, overwritten: 0, skipped }, plan.unresolved?.length);
       }
       return;
     }
     const { previewMigration } = await import("./plan-migration-ui");
     signal.throwIfAborted();
-    const migrated = await previewMigration(plan, site, signal);
+    const migrated = await previewMigration(plan, site, mapPacks, signal, skipped);
     if (!migrated || signal.aborted) return;
     const copy = { ...makePlan(site, migrated.marks), source: migrated.source, unresolved: migrated.unresolved };
     await store.changeLocal(() => store.plans.createCopy(copy, (plan.title || "导入方案") + " · 迁移副本", signal));
+    if (importing) report("已另存副本", { added: copy.marks.length, overwritten: 0, skipped }, copy.unresolved.length);
   }
 
   function restoreOriginal(automatic: boolean) {
@@ -245,9 +270,13 @@ export function setupPlans(store: Store, site: Environment, replaying: () => boo
     const file = input.files?.[0];
     input.value = "";
     if (!file || replaying() || store.readOnly) return;
-    run(async signal => use(parsePlan(await file.text()), signal, true));
+    clearResult();
+    run(async signal => {
+      const { plan, skipped } = parsePlanImport(await file.text());
+      await use(plan, signal, true, skipped);
+    });
   };
-  store.onDocChange(() => { operation?.abort(); refresh(); });
+  store.onDocChange(() => { operation?.abort(); clearResult(); refresh(); });
   store.onStatus(refresh);
   el("planBtn").addEventListener("click", refresh);
   refresh();

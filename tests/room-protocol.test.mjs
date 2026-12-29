@@ -13,6 +13,10 @@ import { WebsocketProvider } from "y-websocket";
 import * as Y from "yjs";
 import { negotiateRoom, RoomProtocolError } from "../src/room-protocol.ts";
 
+import { RoomTable } from "../src/room-table.ts";
+import { downloadRoomMapPack, roomMapTransfer, uploadRoomMapPack } from "../src/room-map-pack.ts";
+import { verifyMapPack } from "../server/map-pack.mjs";
+
 const envA = "ba-0000000000000001", envB = "ba-0000000000000002";
 const timeout = { timeout: 20000 };
 const conflict = error => error instanceof RoomProtocolError && error.status === 409;
@@ -29,7 +33,7 @@ async function until(f) {
 }
 
 // 每个用例独立进程和端口。测试只在临时目录落盘，绝不访问用户的本地房间。
-async function fixture(t) {
+async function fixture(t, limits = {}) {
   const data = await mkdtemp(join(tmpdir(), "sandbox-rooms-"));
   const key = randomBytes(16).toString("hex");
   const room = { key, id: createHash("sha256").update(key).digest("hex").slice(0, 32) };
@@ -38,7 +42,7 @@ async function fixture(t) {
 
   async function start() {
     server = spawn(process.execPath, ["server/server.mjs"], {
-      env: { ...process.env, PORT: "0", SYNC_HOST: "127.0.0.1", DEFAULT_ROOMS: "", DATA_DIR: data },
+      env: { ...process.env, ...limits, PORT: "0", SYNC_HOST: "127.0.0.1", DEFAULT_ROOMS: "", DATA_DIR: data },
       stdio: ["ignore", "pipe", "inherit"],
     });
     // 启动时可能先打印过期清理报告。
@@ -398,4 +402,156 @@ test("归档超过保留期后撤掉配置切回默认代次，重启也保留�
   assert.equal((await f.disk(a)).marks.plan, "A");
   assert.equal((await f.disk(b)).marks.annotation, "A");
   assert.equal(await (await fetch(f.origin + url + "/" + fileId, { headers: headers(room) })).text(), body);
+});
+
+async function mapFixture(t, limits) {
+  const f = await fixture(t, limits);
+  const bytes = await readFile(new URL("fixtures/flat.synthetic.bamap", import.meta.url));
+  const { id, slug } = await verifyMapPack(bytes);
+  const signal = AbortSignal.timeout(timeout.timeout);
+  const file = join(f.data, "scenes", "maps", id + ".bamap");
+  globalThis.window = globalThis;
+  const tables = [];
+  t.after(() => {
+    for (const table of tables) table.disconnect();
+    delete globalThis.window;
+  });
+  async function member(room = f.room) {
+    const binding = await negotiateRoom(room, envA);
+    const client = await f.connect(binding);
+    const table = new RoomTable(client.provider);
+    tables.push(table);
+    client.provider.on("sync", ready => ready ? table.connected() : table.disconnect());
+    table.connected();
+    await until(() => table.ready);
+    return Object.assign(client, { table, room, binding });
+  }
+  const upload = (member, body = bytes) => uploadRoomMapPack(member, slug, body, signal);
+  const select = member => member.table.change({ action: "map", map: slug, packId: id });
+  const download = member => downloadRoomMapPack(member, slug, signal);
+  const get = (member, ticket = member.table.mapTicket, room = member.room) =>
+    fetch(f.origin + "/ws/maps/" + room.id + "/" + id, {
+      headers: { ...headers(room), "x-map-ticket": ticket, "if-none-match": '"' + id + '"' },
+    });
+  return { ...f, origin: () => f.origin, member, upload, download, select, get, bytes, slug, id, file };
+}
+
+test("地图要先验签并由原连接切图，密钥、讲解师、只读权限和版本均受检查", timeout, async t => {
+  const f = await mapFixture(t);
+  const host = await f.member(), guest = await f.member();
+  await host.table.change({ action: "map", map: "black-coast" });
+  await until(() => guest.table.activity.map === "black-coast");
+  await assert.rejects(f.select(host), /重新上传/);
+  await assert.rejects(host.table.change({ action: "map", map: f.slug }), /重新上传/);
+  const bad = Buffer.from(f.bytes);
+  bad[100] ^= 1;
+  await assert.rejects(f.upload(host, bad), /签名/);
+  await assert.rejects(readFile(f.file), { code: "ENOENT" });
+  assert.equal(await f.upload(host), f.id);
+  assert.equal((await f.get(guest)).status, 404);
+  assert.equal(host.table.activity.map, "black-coast");
+  await assert.rejects(f.select(guest), /重新上传/);
+  await guest.table.change({ action: "map", map: "east" });
+  await until(() => host.table.activity.map === "east");
+  await assert.rejects(f.select(host), /重新上传/);
+  host.command(1);
+  await until(() => guest.lecture >= 0);
+  await assert.rejects(f.upload(guest), /更换房间地图/);
+  await f.upload(host);
+  await f.select(host);
+  await until(() => guest.table.activity.packId === f.id);
+  assert.deepEqual(Buffer.from(await f.download(guest)), f.bytes);
+  assert.equal(roomMapTransfer(guest), undefined);
+  assert.equal((await f.get(guest)).status, 304);
+  assert.equal((await f.get(guest, "bad")).status, 403);
+  assert.equal((await f.get(guest, guest.table.mapTicket, { id: f.room.id, key: "0".repeat(32) })).status, 403);
+  const key = randomBytes(16).toString("hex");
+  const other = await f.member({ key, id: createHash("sha256").update(key).digest("hex").slice(0, 32) });
+  assert.equal((await f.get(guest, guest.table.mapTicket, other.room)).status, 403);
+  assert.equal((await f.get(other)).status, 404);
+  await f.upload(other);
+  await f.select(other);
+  assert.deepEqual(await readdir(join(f.data, "scenes", "maps")), [f.id + ".bamap"]);
+  assert.equal(Y.encodeStateAsUpdate(host.doc).length, 2);
+  await f.policy({ readOnly: true });
+  const reader = await f.member();
+  assert.equal(reader.binding.permission, "read");
+  assert.deepEqual(Buffer.from(await f.download(reader)), f.bytes);
+  await assert.rejects(f.upload(reader), /更换房间地图/);
+});
+
+test("共享复盘保留规划底图，中途加入和重连后按快照取图，撤走后释放", timeout, async t => {
+  const f = await mapFixture(t);
+  const host = await f.member();
+  await f.upload(host);
+  await f.select(host);
+  const replayUpload = await fetch(f.origin() + "/ws/replays/" + f.room.id, {
+    method: "POST", headers: headers(f.room), body: "PK" + "0".repeat(64),
+  });
+  const { fileId } = await replayUpload.json();
+  const replay = { replayId: randomUUID(), fileId, envId: envB, mapSlug: "black-coast", mapRevision: "a".repeat(16) };
+  await f.connect(await negotiateRoom(f.room, envA, { instanceId: host.binding.instanceId, replay, create: true }));
+  await host.table.change({ action: "start", replayId: replay.replayId, fileName: "room.zip" });
+  const late = await f.member();
+  assert.equal(late.table.activity.map, f.slug);
+  assert.equal(late.table.activity.replay.mapSlug, replay.mapSlug);
+  assert.deepEqual(Buffer.from(await f.download(late)), f.bytes);
+  await assert.rejects(f.upload(host), /无法更换/);
+  await assert.rejects(host.table.change({ action: "map", map: "east" }), /无法切换/);
+  await host.table.change({ action: "end", replayId: replay.replayId });
+  await until(() => !late.table.activity.replay);
+  assert.equal(late.table.activity.packId, f.id);
+  const old = late.table.mapTicket;
+  late.provider.disconnect();
+  await until(() => !late.table.ready);
+  late.provider.connect();
+  await until(() => late.table.ready);
+  assert.notEqual(old, late.table.mapTicket);
+  assert.equal((await f.get(late, old)).status, 403);
+  assert.deepEqual(Buffer.from(await f.download(late)), f.bytes);
+  await f.stop();
+  const past = new Date(Date.now() - 3 * 86400_000);
+  await utimes(f.file, past, past);
+  await f.start();
+  const restored = await f.member();
+  assert.deepEqual(Buffer.from(await f.download(restored)), f.bytes);
+  await restored.table.change({ action: "map", map: "black-coast" });
+  assert.equal(restored.table.activity.packId, undefined);
+  assert.equal((await f.get(restored)).status, 404);
+  await f.stop();
+  await f.start();
+  await assert.rejects(readFile(f.file), { code: "ENOENT" });
+});
+
+test("房间地图存储满时不发布条目也不改变规划底图", timeout, async t => {
+  const f = await mapFixture(t, { MAX_ROOM_MAP_STORAGE_BYTES: "100" });
+  const host = await f.member();
+  await assert.rejects(f.upload(host), /存储已满/);
+  assert.equal(host.table.activity.revision, 0);
+  assert.deepEqual(await readdir(join(f.data, "scenes", "maps")), []);
+});
+
+test("旧版成员可留在内置图，自制图拒绝不兼容的旧页面和旧连接重入", timeout, async t => {
+  const f = await mapFixture(t);
+  const host = await f.member();
+  await host.table.change({ action: "map", map: "black-coast" });
+  const old = { ...host.binding, protocols: host.binding.protocols.slice(0, 3) };
+  const oldMember = await f.connect(old);
+  await assert.rejects(f.upload(host), /刷新/);
+  oldMember.provider.disconnect();
+  await until(() => host.provider.awareness.getStates().size === 1);
+  await f.upload(host);
+  await f.select(host);
+  await refused(old);
+  const incompatible = await fetch(f.origin() + "/ws/v2/" + f.room.id, {
+    method: "POST", headers: headers(f.room),
+    body: JSON.stringify({ protocol: 2, format: 2, scope: "plan", envId: envA }),
+  });
+  assert.equal(incompatible.status, 409);
+  assert.match((await incompatible.json()).error, /刷新/);
+  const persisted = JSON.parse(await readFile(join(f.data, "scenes", f.room.id + ".initial.json"), "utf8"));
+  assert.equal(persisted.activity.map, "black-coast");
+  assert.deepEqual(persisted.activity.board, { slug: f.slug, id: f.id });
+  await host.table.change({ action: "map", map: "black-coast" });
+  await f.connect(old);
 });

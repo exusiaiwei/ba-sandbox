@@ -1,6 +1,7 @@
 // 实景层：建筑体块（含油罐/气罐/冷却塔/集装箱等不可进人构筑物与可交互废墟）和低多边形树。
 // 数据来自游戏的摆放表，外形只用包围盒和简单几何体，不用游戏模型。
 import * as THREE from "three";
+import { PackArt } from "./scene-art/pack";
 import { getAppearance } from "./appearance";
 import type { HeightField } from "./heightfield";
 import { scenicStructures, siteStructures } from "./scene-art/structures";
@@ -158,8 +159,10 @@ export class Scenery {
   private showTrees = true;
   private castShadows = true;
   private pending?: AbortController;
+  private art?: PackArt;
+  private details?: readonly Pick<ShapeBucket, "mesh" | "bIdx">[];
 
-  constructor(scene: THREE.Scene) {
+  constructor(scene: THREE.Scene, private refresh = () => {}) {
     scene.add(this.group);
   }
 
@@ -167,6 +170,9 @@ export class Scenery {
     this.pending?.abort();
     this.pending = undefined;
     this.hf = null;
+    this.details = undefined;
+    this.art?.dispose();
+    this.art = undefined;
     this.ruins.clear();
     const materials = new Set<THREE.Material>();
     for (const { mesh } of this.buildings?.buckets ?? []) {
@@ -208,6 +214,13 @@ export class Scenery {
     this.exag = exag;
     if (data.buildings) this.makeBuildings(new BuildingIndex(readBuildings(info, data.buildings), hf), data.structures);
     if (data.trees) this.makeTrees(data.trees, info, info.trees!.types);
+    if (hf.data?.pack?.decor) {
+      this.art = new PackArt(hf.data.pack.decor, this.refresh);
+      this.art.layout(exag, i => this.isDestroyed(i));
+      this.art.layers(this.showBuildings, this.showTrees, this.castShadows);
+      this.setBuildingDetails(this.art.details);
+      this.group.add(this.art.root);
+    }
   }
 
   setVisible(buildings: boolean, trees: boolean, base: Layers["base"]) {
@@ -216,11 +229,13 @@ export class Scenery {
     this.showBuildings = buildings;
     if (this.buildings) for (const b of this.buildings.buckets) b.mesh.visible = buildings;
     this.showTrees = trees;
+    this.art?.layers(buildings, trees, this.castShadows);
     if (this.trees) for (const m of this.trees.meshes) m.visible = trees;
   }
 
   /** 按距离剔除树木区块：3D 看离相机的距离，2D 看缩放程度（每像素多少米） */
   update(cam: THREE.Vector3, mode: "2d" | "3d", mpp: number) {
+    if (this.art) this.art.root.visible = mode === "3d" && this.terrain.value;
     if (!this.trees) return;
     for (const m of this.trees.meshes) {
       if (!this.showTrees) { m.visible = false; continue; }
@@ -242,6 +257,7 @@ export class Scenery {
 
   setShadows(on: boolean) {
     this.castShadows = on;
+    this.art?.layers(this.showBuildings, this.showTrees, on);
     if (this.buildings) {
       for (const b of this.buildings.buckets) {
         b.mesh.castShadow = on;
@@ -253,21 +269,36 @@ export class Scenery {
 
   setExag(v: number) {
     this.exag = v;
+    this.art?.layout(v, i => this.isDestroyed(i));
     if (this.buildings) this.layoutBuildings();
     if (this.trees) this.layoutTrees();
   }
 
-  /** 斜视下点屋顶或外墙，先确定可见实例，再用与摆放相同的楼体、残骸和观察点数据。 */
+  /** 地图包中的屋面和立面沿用楼体编号。显隐和资源释放由挂载方管理。 */
+  setBuildingDetails(details?: readonly Pick<ShapeBucket, "mesh" | "bIdx">[]) {
+    this.details = details;
+  }
+
+  get hasBuildingDetails() {
+    return this.showBuildings && this.terrain.value && !!this.details?.length;
+  }
+
+  isDestroyed(idx: number) {
+    return this.buildings?.index.isDestroyed(idx) ?? false;
+  }
+
+  /** 装饰与楼体共用同一条射线、同一次按距离排序，避免点穿前景楼体。 */
   pickBuilding(camera: THREE.Camera, ndcX: number, ndcY: number): BuildingHit | null {
     if (!this.buildings || !this.showBuildings) return null;
     const ray = new THREE.Raycaster();
     ray.setFromCamera(new THREE.Vector2(ndcX, ndcY), camera);
-    const buckets = this.buildings.buckets;
-    const hit = ray.intersectObjects(buckets.map(b => b.mesh), false)[0];
+    const { buckets, index } = this.buildings;
+    const surfaces = this.hasBuildingDetails && camera instanceof THREE.PerspectiveCamera
+      ? [...buckets, ...this.details!] : buckets;
+    const hit = ray.intersectObjects(surfaces.map(b => b.mesh), false)[0];
     if (hit?.instanceId === undefined) return null;
-    const bucket = buckets.find(b => b.mesh === hit.object)!;
-    const idx = bucket.bIdx[hit.instanceId];
-    return this.buildings.index.building(idx);
+    const bucket = surfaces.find(b => b.mesh === hit.object)!;
+    return index.building(bucket.bIdx[hit.instanceId]);
   }
 
   /** 供历史帧创建独立的废墟索引，不触碰当前画面。 */
@@ -279,7 +310,10 @@ export class Scenery {
 
   setDestroyed(indices: Iterable<number>) {
     const result = this.buildings?.index.setDestroyed(indices) ?? { changed: false, footprints: [], sig: "" };
-    if (result.changed) this.layoutBuildings();
+    if (result.changed) {
+      this.layoutBuildings();
+      this.art?.layout(this.exag, i => this.isDestroyed(i), true);
+    }
     return result;
   }
 

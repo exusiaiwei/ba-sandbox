@@ -6,3 +6,10 @@ dist/
 assets_src/
 public/game/
 release/
+
+# 只跟踪合成测试地图。本机成品和私钥不随代码提交。
+*.bamap
+!tests/fixtures/*.synthetic.bamap
+*.pem
+*.pk8
+*.key

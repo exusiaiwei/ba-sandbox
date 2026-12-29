@@ -99,7 +99,7 @@ export function setupEditorControls({ store, editor, tools, unitUI, overlay, rou
     if (showBanner && def) {
       $("toolBannerName").textContent = `${def.name}（${def.key}）`;
       $("toolBannerHint").textContent = replay.active && t === "unit"
-        ? "手摆单位仅在本次复盘中保留" : replay.active && t === "smoke"
+        ? (editor.privateReplay ? "手摆单位仅在本次复盘中保留" : "全房可见，不计入战报") : replay.active && t === "smoke"
         ? "烟幕仅作批注，不改变录像中的视野判定" : def.hint;
     }
   }

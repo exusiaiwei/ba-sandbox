@@ -12,6 +12,7 @@ import http from "node:http";
 import path from "node:path";
 import { WebSocketServer } from "ws";
 import { RoomDirectory, storageId } from "./room-directory.mjs";
+import { RoomMaps, sendRoomFile } from "./room-files.mjs";
 import * as Y from "yjs";
 import * as syncProtocol from "y-protocols/sync";
 import * as awarenessProtocol from "y-protocols/awareness";
@@ -37,6 +38,11 @@ const DEFAULT_ROOM_TITLES = (process.env.DEFAULT_ROOMS ?? "战术复盘室 1,战
 // y-websocket 扩展帧 4。客户端请求 0 查询、1 开始、2 结束。服务端返回 0 或讲解师 clientID + 1。
 const MSG_SYNC = 0, MSG_AWARENESS = 1, MSG_LECTURE = 4, MSG_CHAT = 5, MSG_TABLE = 6;
 
+// 存盘保留上一张内置底图，旧服务回滚时仍能打开规划。仅向支持签名包的会话投影新底图。
+function tableState({ board, ...activity }) {
+  return board ? { ...activity, map: board.slug, packId: board.id } : activity;
+}
+
 function jsonFrame(event, type = MSG_CHAT) {
   const enc = encoding.createEncoder();
   encoding.writeVarUint(enc, type);
@@ -46,6 +52,7 @@ function jsonFrame(event, type = MSG_CHAT) {
 const ROOM_RE = /^\/ws\/([0-9a-f]{32})$/;
 const NEGOTIATE_RE = /^\/ws\/v2\/([0-9a-f]{32})$/;
 const SCENE_RE = /^\/ws\/v2\/([0-9a-f]{32})\/([0-9a-f]{32})\/([0-9a-f]{32})$/;
+const MAP_RE = /^\/ws\/maps\/([0-9a-f]{32})(?:\/([0-9a-f]{64}))?$/;
 const REPLAY_POST_RE = /^\/ws\/replays\/([0-9a-f]{32})$/;
 const REPLAY_GET_RE = /^\/ws\/replays\/([0-9a-f]{32})\/([0-9a-f]{32})$/;
 const REPLAY_DIR = path.join(DATA_DIR, "replays");
@@ -109,6 +116,8 @@ const roomFile = (id) => path.join(DATA_DIR, id.startsWith("v2-") ? "scenes" : "
 const storedRooms = () => directory.count + fs.readdirSync(DATA_DIR).filter((f) => f.endsWith(".ydoc")).length;
 const directory = new RoomDirectory(DATA_DIR, () => storedRooms() < MAX_ROOMS, (id) =>
   rooms.get(id)?.readonly ?? (fs.statSync(roomFile(id), { throwIfNoEntry: false })?.size > MAX_ROOM_BYTES));
+
+const roomMaps = new RoomMaps(directory, rooms, env("MAX_ROOM_MAP_STORAGE_BYTES", 2 * 1024 ** 3));
 
 class Room {
   constructor(id, replay, roomId) {
@@ -262,16 +271,24 @@ class Room {
     const current = record.activity ?? { revision: 0 };
     if (action === "state") {
       ws.tableClient = true;
-      return reply({ activity: current });
+      ws.mapTicket ??= crypto.randomBytes(16).toString("hex");
+      return reply({ activity: tableState(current), mapTicket: ws.mapTicket });
     }
-    const reject = error => reply({ error, activity: current });
+    const reject = error => reply({ error, activity: tableState(current) });
     if (!ws.tableClient || !this.writable(ws)) return reject("房间只读");
     if (this.lecturer && this.lecturer.ws !== ws) return reject("讲解师正在控制沙盘");
     if (revision !== current.revision) return reject("房间已切换，已跟随最新进度");
-    const activity = { revision: revision + 1, map: current.map };
+    const activity = { revision: revision + 1, map: current.map, board: current.board };
     if (action === "map") {
       if (current.replay || typeof map !== "string" || !/^[a-z0-9_-]{1,96}$/.test(map)) return reject("无法切换地图");
-      activity.map = map;
+      if (!roomMaps.canSelect(ws, map, request.packId, revision)) return reject("请重新上传所选地图");
+      if (request.packId) {
+        if ([...this.conns.keys()].some(peer => !peer.mapPacks)) return reject("请让房间内的队友刷新沙盘后再换图");
+        activity.board = { slug: map, id: request.packId };
+      } else {
+        activity.map = map;
+        delete activity.board;
+      }
     } else if (action === "end") {
       if (!current.replay || replayId !== current.replay.replayId) return reject("复盘已结束");
     } else if (action === "start" || action === "progress") {
@@ -279,7 +296,7 @@ class Room {
       const review = doc && rooms.get(storageId(record, doc));
       if (!review?.conns.size || review.readonly) return reject("复盘连接不可用");
       const starting = action === "start";
-      if (starting && (!current.map || review.managed || typeof request.fileName !== "string")) return reject("无法打开录像");
+      if (starting && ((!current.map && !current.board) || review.managed || typeof request.fileName !== "string")) return reject("无法打开录像");
       if (!starting && replayId !== current.replay?.replayId) return reject("录像已切换");
       const { playing, baseTMs, speed } = starting ? { playing: false, baseTMs: 0, speed: 1 } : request;
       if (typeof playing !== "boolean" || !Number.isFinite(baseTMs) || baseTMs < 0 ||
@@ -304,7 +321,7 @@ class Room {
     } else return reject("未知的房间操作");
     directory.save({ ...record, activity });
     for (const peer of this.conns.keys()) {
-      if (peer.tableClient) send(peer, jsonFrame({ activity, id: peer === ws ? id : undefined }, MSG_TABLE));
+      if (peer.tableClient) send(peer, jsonFrame({ activity: tableState(activity), id: peer === ws ? id : undefined }, MSG_TABLE));
     }
   }
 
@@ -402,6 +419,7 @@ function send(ws, msg) {
 function cleanup(starting = false) {
   const cutoff = Date.now() - ROOM_TTL_DAYS * 86400_000;
   const { retainedFiles, retainedRooms } = directory.expire(cutoff, rooms, BUILTIN_IDS);
+  roomMaps.expire();
   if (starting) {
     loadLobby(LOBBY_SNAPSHOT, retainedRooms);
     if (publicLobby.size || fs.existsSync(LOBBY_SNAPSHOT)) writeLobby(LOBBY_SNAPSHOT);
@@ -547,6 +565,20 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  const map = MAP_RE.exec(urlPath);
+  if (map && (req.method === "GET" ? map[2] : req.method === "POST" && !map[2])) {
+    const [, roomId, packId] = map;
+    if (!verifyRoomKey(roomId, req.headers["x-room-key"])) return sendJson(res, 403, { error: "房间密钥无效" });
+    try {
+      if (packId) return roomMaps.download(req, res, roomId, packId);
+      return sendJson(res, 200, await roomMaps.upload(req, roomId));
+    } catch (error) {
+      req.resume();
+      if (res.headersSent) return res.destroy();
+      return sendJson(res, error.status ?? 500, { error: error.status ? error.message : "房间地图处理失败" });
+    }
+  }
+
   // 上传房间共享回放 .replay.zip（校验 X-Room-Key，按内容哈希去重存盘）
   const pm = REPLAY_POST_RE.exec(urlPath);
   if (pm && req.method === "POST") {
@@ -611,19 +643,10 @@ const server = http.createServer(async (req, res) => {
     const key = String(req.headers["x-room-key"] || "").trim().toLowerCase();
     if (!verifyRoomKey(id, key)) return sendJson(res, 403, { error: "Forbidden" });
     const fp = path.join(REPLAY_DIR, `${fileId}.replay.zip`);
-    if (!fs.existsSync(fp)) return sendJson(res, 404, { error: "回放文件不存在或已过期" });
+    if (!sendRoomFile(req, res, fp, fileId, "application/zip")) {
+      return sendJson(res, 404, { error: "回放文件不存在或已过期" });
+    }
     try { fs.utimesSync(fp, new Date(), new Date()); } catch { /* ignore */ }
-    // 每次先校验房间密钥和文件是否还在，再按内容哈希复用浏览器中的 ZIP。
-    const etag = `"${fileId}"`;
-    res.setHeader("Cache-Control", "private, no-cache");
-    res.setHeader("ETag", etag);
-    if (req.headers["if-none-match"] === etag) return res.writeHead(304).end();
-    const st = fs.statSync(fp);
-    res.writeHead(200, {
-      "content-type": "application/zip",
-      "content-length": String(st.size),
-    });
-    fs.createReadStream(fp).pipe(res);
     return;
   }
 
@@ -651,11 +674,12 @@ server.on("upgrade", (req, socket, head) => {
   const key = protos.find((p) => p.startsWith("k"))?.slice(1) || "";
   req.sandboxProtocol = scoped ? "ba-sandbox-v2" : "ba-sandbox";
   if (!verifyRoomKey(roomId, key) || !protos.includes(req.sandboxProtocol)) return reject(403, "Forbidden");
+  const mapPacks = protos.includes("map-pack-v1");
   let grant;
   if (scoped) {
     try {
       const ticket = protos.find(p => /^b[0-9a-f]{32}$/.test(p))?.slice(1);
-      grant = directory.authorize(roomId, scoped[2], scoped[3], ticket);
+      grant = directory.authorize(roomId, scoped[2], scoped[3], ticket, mapPacks);
     } catch (e) {
       return reject(e.status ?? 503, "Binding Rejected");
     }
@@ -673,6 +697,7 @@ server.on("upgrade", (req, socket, head) => {
     const pub = publicLobby.get(roomId);
     if (pub) { pub.updatedAt = Date.now(); saveLobby(); }
     connections++;
+    ws.mapPacks = mapPacks;
     ws.readOnly = grant?.readOnly ?? false;
     ws.binaryType = "arraybuffer";
     let alive = true;

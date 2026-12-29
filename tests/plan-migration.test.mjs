@@ -118,3 +118,18 @@ test("无效烟幕与车速在迁移预览中保留原件，不能直接带入�
   assert.deepEqual(report.marks, []);
   assert.deepEqual(report.unresolved.map(m => m.mark), marks);
 });
+
+test("单位版本已知时，内置图与已核对的地图包都不需要重选单位版本", () => {
+  const rev = "0".repeat(24), slug = "pack-" + rev;
+  const packs = { names: new Map([[slug, "平地测试"]]), rejected: new Map() };
+  const base = { ...doc, envId: target.envId, unitsRevision: target.unitsRevision,
+    mapRevisions: { delta: "D", [slug]: rev }, marks: [mark, { ...mark, map: slug, id: "n" }] };
+  const report = previewPlan(base, target, { mode: "preserve", packs });
+  assert.equal(report.marks.length, 2);
+  assert.deepEqual(report.rows.map(row => row.status), ["same", "same"]);
+  const unknown = previewPlan({ ...base, envId: null, unitsRevision: undefined }, target, {
+    mode: "preserve", packs, source: target,
+  });
+  assert.equal(unknown.marks.length, 2);
+  for (const row of unknown.rows) assert.match(row.detail, /按所选版本核对/);
+});

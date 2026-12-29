@@ -4,7 +4,7 @@ import { IndexeddbPersistence } from "y-indexeddb";
 import { recoverLocalDraft, supportsLocalRecovery } from "./legacy-plan.ts";
 import type { Environment } from "./environment.ts";
 import type { Mark } from "./scene-contract.ts";
-import { assertPlanCompatible, makePlan, parsePlan, serializePlan, validatePlan, type PlanDocument } from "./plan-document.ts";
+import { assertPlanCompatible, includePackRevisions, makePlan, parsePlan, serializePlan, validatePlan, type PlanDocument } from "./plan-document.ts";
 
 const INDEX = "ba-sandbox:plans:v2";
 const LEGACY = "ba-sandbox:local-default";
@@ -180,7 +180,8 @@ export class LocalPlans {
     if (!entry) throw new Error("方案不在本机目录中");
     const plan = await readOnly(planKey(id), doc => snapshot(doc, id));
     if (!plan || plan.envId !== entry.envId) throw new Error("本机方案缺失或环境不符");
-    return validatePlan(plan);
+    // 本机 Y.Doc 的头早于后来加入的地图。先拒绝矛盾的声明，再读取标注自身记录的修订。
+    return includePackRevisions(validatePlan(plan));
   }
 
   private async load(id: string) {

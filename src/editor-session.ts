@@ -1,10 +1,11 @@
 // 工具事件转换为场景命令。编辑器不拥有标记、事务或撤销栈。
 import { createPlanningSession, validateUnit } from "./planning-session.ts";
 import { createScenario } from "./scenario.ts";
+import { matchesReplayVersion } from "./room-protocol.ts";
 import type { HeightField } from "./heightfield.ts";
 import type { Environment } from "./environment.ts";
 import type { MapData } from "./maps.ts";
-import type { Mark, MarkPatch, MarkUpdate, PlanningSession, Scenario, ScenarioCommand } from "./scene-contract.ts";
+import type { Mark, MarkPatch, MarkUpdate, PlanningSession, Scenario, ScenarioCommand, SceneStorage } from "./scene-contract.ts";
 import type { Store } from "./store.ts";
 import type { UnitCatalog } from "./units.ts";
 
@@ -38,8 +39,17 @@ export class EditorSession {
   }
 
   get privateReplay() { return !!this.privateNotes; }
-  get unitToolsEnabled() { return !this.inReplay || (this.privateReplay && !!this.replayCatalog); }
-  get writable() { return this.privateReplay || this.documents.sceneStorage.writable; }
+  private get matchesSharedMap() {
+    const scope = this.documents.shared;
+    return !!scope && !!this.site && scope.mapSlug === this.site.map.info.slug
+      && matchesReplayVersion(scope, this.site.environment);
+  }
+  get unitToolsEnabled() {
+    return !this.inReplay || (this.privateReplay ? !!this.replayCatalog : this.writable);
+  }
+  get writable() {
+    return this.privateReplay || ((!this.documents.shared || this.matchesSharedMap) && this.documents.sceneStorage.writable);
+  }
   get inReplay() { return this.privateReplay || !!this.documents.shared; }
 
   /** 和 Node 规划入口使用同一实现。fork 返回与编辑器生命周期无关的内存副本。 */
@@ -59,19 +69,19 @@ export class EditorSession {
     if (this.privateNotes) return this.privateNotes;
     if (!this.site) return;
     if (this.documents.shared) {
-      return this.sharedNotes ??= createScenario({
-        id: this.documents.sceneId, map: this.site.map.info.slug,
-        storage: this.documents.sceneStorage, annotations: true,
-      });
+      // 共享文档与场景可能分两步切换。底图、录像环境都匹配才显示和编辑。
+      if (!this.matchesSharedMap) return;
+      const { map, environment } = this.site;
+      return this.sharedNotes ??= this.notes(this.documents.sceneId, map.info.slug,
+        () => environment.catalog, this.documents.sceneStorage);
     }
     return this.planning;
   }
 
-  enterReplay(map: string, id: string = crypto.randomUUID()) {
-    // 仅本机试摆。手摆单位与画笔共用内存批注和撤销栈，不修改录像、规划或房间文档。
-    const catalog = this.replayCatalog;
-    this.privateNotes = createScenario({
-      id, map, annotations: !catalog,
+  // 手摆棋子只进批注。私看允许换表，共享固定使用房间协商的站点目录。
+  private notes(id: string, map: string, catalog?: () => UnitCatalog, storage?: SceneStorage) {
+    return createScenario({
+      id, map, storage, annotations: !catalog,
       validate: catalog ? (mark, placing) => {
         if (mark.route || mark.type === "rubble") throw new Error("回放批注不能改变地形或规划机动路线");
         if (mark.type !== "unit") return;
@@ -82,6 +92,10 @@ export class EditorSession {
         }
       } : undefined,
     });
+  }
+
+  enterReplay(map: string, id: string = crypto.randomUUID()) {
+    this.privateNotes = this.notes(id, map, this.replayCatalog);
     this.documents.setSceneFrozen(true);
     this.invalidate();
     this.changed();

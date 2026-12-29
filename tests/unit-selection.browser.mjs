@@ -4,6 +4,11 @@ import assert from "node:assert/strict";
 export async function checkUnitSelection(page) {
   const pointer = page.mouse, key = page.keyboard;
   const selected = () => page.evaluate(() => sb.overlay.selectedIds.sort());
+  const historySize = () => page.evaluate(() => sb.store.undo.undoStack.length);
+  const remoteDelete = id => page.evaluate(async id => {
+    const { removeFromPeer } = await import("/tests/unit-selection-peer.mjs");
+    removeFromPeer(sb.store.doc, id);
+  }, id);
   const marks = () => page.evaluate(() => sb.editor.planning.observe().marks);
   const center = async id => {
     const selector = '#labels [data-id="' + id + '"]';
@@ -70,10 +75,12 @@ export async function checkUnitSelection(page) {
     assert.equal(await page.locator("#labels .unit.sel").count(), 2);
     await dragBox(["c"], true);
     assert.deepEqual(await selected(), ["a", "b", "c"]);
+    assert.equal(await page.locator("#stSelection").innerText(), "已选 3");
     await key.down("Shift");
     await pointer.click(...await center("c"));
     await key.up("Shift");
     assert.deepEqual(await selected(), ["a", "b"]);
+    assert.equal(await page.locator("#stSelection").innerText(), "已选 2");
     await key.press("Escape");
     assert.deepEqual(await selected(), []);
     await pointer.dblclick(...await center("a"));
@@ -102,14 +109,25 @@ export async function checkUnitSelection(page) {
     await page.waitForFunction(() => !document.querySelector("#labels .piece-moving"));
     assert.equal(await page.evaluate(() => sb.overlay.motion.active), false);
     assert.deepEqual(await marks(), original);
+    // 从框选直接拖动。跨过常见的 500ms 撤销合并窗口，松手前不应产生任何写入。
+    await key.press("Escape");
+    await dragBox(["a", "b"]);
+    const before = await historySize();
     await pointer.move(x, y);
     await pointer.down();
+    await pointer.move(x + 40, y + 55, { steps: 3 });
+    await page.waitForFunction(() => sb.overlay.dragMark("a") && sb.overlay.dragMark("b"));
+    await page.waitForTimeout(600);
+    assert.deepEqual(await marks(), original);
+    assert.equal(await historySize(), before);
     await pointer.move(x + 85, y + 100, { steps: 4 });
     await pointer.up();
     const moved = await marks();
+    assert.equal(await historySize(), before + 1);
+    assert.deepEqual(await selected(), ["a", "b"]);
     await page.waitForFunction(() => !sb.overlay.motion.active);
     assert.equal(await page.locator("#labels .piece-moving").count(), 0);
-    assert.notDeepEqual(moved[0].pts, original[0].pts);
+    for (const i of [0, 1]) assert.notDeepEqual(moved[i].pts, original[i].pts);
     assert.deepEqual(moved.slice(2), original.slice(2));
     for (const axis of [0, 1]) {
       const gap = list => list[1].pts[0][axis] - list[0].pts[0][axis];
@@ -137,8 +155,38 @@ export async function checkUnitSelection(page) {
     await key.press("x");
     await key.press("Delete");
     assert.deepEqual(await marks(), original);
-    await page.evaluate(() => { sb.store.status = "local"; sb.editor.remove(["b"]); });
+    await page.evaluate(() => { sb.store.status = "local"; });
+
+    // 第一趟移动已提交，第二趟还在预览。队友删除 b 后，正在预览的整组失效；
+    // 松手不写回旧坐标，撤销与重做也只能移动仍在队伍中的 a。
+    await pointer.move(...await center("a"));
+    await pointer.down();
+    await pointer.move(x + 65, y + 75, { steps: 3 });
+    await pointer.up();
+    await page.waitForFunction(() => !sb.overlay.motion.active);
+    const convoy = await marks();
+    assert.notDeepEqual(convoy[0].pts, original[0].pts);
+    assert.notDeepEqual(convoy[1].pts, original[1].pts);
+    const committed = await historySize();
+    await pointer.move(...await center("a"));
+    await pointer.down();
+    await pointer.move(x + 115, y + 135, { steps: 3 });
+    await page.waitForFunction(() => sb.overlay.dragMark("a") && sb.overlay.dragMark("b"));
+    await remoteDelete("b");
+    assert.ok(await page.evaluate(() => !sb.overlay.dragMark("a") && !sb.overlay.dragMark("b") && !sb.overlay.motion.active));
+    await pointer.move(x + 140, y + 145);
+    await pointer.up();
+    const survivors = list => list.filter(m => m.id !== "b");
+    assert.deepEqual(await marks(), survivors(convoy));
+    assert.equal(await historySize(), committed);
+    await key.press("Control+z");
+    assert.deepEqual(await marks(), survivors(original));
+    await key.press("Control+y");
+    assert.deepEqual(await marks(), survivors(convoy));
+    await key.press("Control+z");
+    assert.deepEqual(await marks(), survivors(original));
     assert.deepEqual(await selected(), ["a"]);
+    assert.equal(await page.locator("#stSelection").textContent(), "");
     assert.ok(await page.locator("#unitCard").isVisible());
     await key.press("Escape");
     assert.deepEqual(await selected(), []);
@@ -159,7 +207,7 @@ export async function checkUnitSelection(page) {
     await pointer.move(x + 60, y + 100, { steps: 3 });
     await page.waitForFunction(() => sb.overlay.motion.lift("a") === 1, undefined, { timeout: 5000 });
     // 协作时另一端在拖动期间删掉该单位。无需等到下一次鼠标移动才清预览。
-    await page.evaluate(() => sb.editor.remove(["a"]));
+    await remoteDelete("a");
     assert.ok(await page.evaluate(() => !sb.overlay.dragMark("a") && !sb.overlay.motion.active));
     await pointer.up();
     assert.deepEqual(await selected(), []);

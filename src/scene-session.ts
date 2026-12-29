@@ -11,9 +11,9 @@ export interface SceneBinding extends MapSource {
 
 const site: SceneBinding = Object.freeze({ mapRevision: "site", rulesRevision: "site", rules: DEFAULT_VISION_RULES });
 
-function snapshot({ mapRevision, mapRoot, rulesRevision, rules }: SceneBinding): SceneBinding {
+function snapshot({ mapRevision, mapRoot, pack, rulesRevision, rules }: SceneBinding): SceneBinding {
   if (!mapRevision?.trim() || !rulesRevision?.trim() || !rules) throw new Error("缺少地图或视野规则修订");
-  return Object.freeze({ mapRevision, mapRoot, rulesRevision, rules: createVisionRules(rules) });
+  return Object.freeze({ mapRevision, mapRoot, ...(pack ? { pack } : {}), rulesRevision, rules: createVisionRules(rules) });
 }
 
 type SceneryData = Awaited<ReturnType<typeof loadScenery>>;
@@ -59,7 +59,8 @@ export class SceneSession {
     const signal = AbortSignal.any([cancel, request.signal]);
     // 单位表和规则不改变底图原始数据。即使 slug 相同，也不能复用另一修订的建筑与占点。
     const cached = [this.current, this.saved?.assets].find(a => a?.data.info.slug === slug
-      && a.binding.mapRevision === binding.mapRevision && a.binding.mapRoot === binding.mapRoot);
+      && a.binding.mapRevision === binding.mapRevision && a.binding.mapRoot === binding.mapRoot
+      && a.binding.pack?.id === binding.pack?.id);
     let unclaimed: MapData | undefined;
     const release = () => {
       signal.removeEventListener("abort", release);

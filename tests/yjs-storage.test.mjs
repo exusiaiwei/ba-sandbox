@@ -208,6 +208,27 @@ test("只合并同一单位的连续拖动，切换单位、普通编辑和冻�
   assert.deepEqual(store.marks.get("a").pts, [[7, 2]]);
 });
 
+test("手动导入按 ID 统计新增、覆盖和跳过，再次导入同一文件只保留一条", t => {
+  const store = fixture(t);
+  const valid = mark("a"), bad = { ...mark("b"), pts: undefined };
+  const file = (...marks) => JSON.stringify({ ...makePlan(site, []), marks });
+  const text = file(valid, bad);
+  assert.deepEqual(store.importJSON(text), { added: 1, overwritten: 0, skipped: 1 });
+  assert.deepEqual(store.importJSON(text), { added: 0, overwritten: 1, skipped: 1 });
+  assert.deepEqual(store.forMap("coast"), [valid]);
+  const changed = { ...valid, label: "修订" }, other = mark("b", 2, "city");
+  assert.deepEqual(store.importJSON(file(changed, other, null)), { added: 1, overwritten: 1, skipped: 1 });
+  assert.deepEqual(store.forMap("coast"), [changed]);
+  assert.deepEqual(store.forMap("city"), [other]);
+  const n = store.undo.undoStack.length;
+  assert.deepEqual(store.importJSON(file(bad)), { added: 0, overwritten: 0, skipped: 1 });
+  assert.equal(store.undo.undoStack.length, n);
+  assert.deepEqual(store.forMap("city"), [other]);
+  scenario(store).execute({ type: "undo" });
+  assert.deepEqual(store.forMap("city"), []);
+  assert.deepEqual(store.forMap("coast"), [valid]);
+});
+
 test("同一文档跨图共用历史，整份导入只撤销一步，单图清空不越界", t => {
   const store = fixture(t);
   const coast = scenario(store);
@@ -238,7 +259,9 @@ test("本机、房间、共享复盘隔离，后台继续同步，切回原文�
   const room = session("plan-id");
   room.doc.getMap("marks").set("keep", mark("keep"));
   t.mock.method(RoomSession, "connect", async () => room);
-  await store.joinRoom("key", [{ ...mark("keep"), label: "不可覆盖" }, mark("carried", 2)]);
+  await store.joinRoom("key", [{ ...mark("keep"), label: "不可覆盖" }, mark("carried", 2),
+    mark("local-only", 3, "pack-" + "0".repeat(24))]);
+  assert.ok(!store.marks.has("local-only"));
   assert.equal(store.sceneId, "plan-id");
   assert.deepEqual(store.forMap("coast"), [mark("keep"), mark("carried", 2)]);
   blocked(local);

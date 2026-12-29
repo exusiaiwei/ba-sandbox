@@ -5,8 +5,8 @@ import type { ReplayScope } from "./room-protocol.ts";
 import type { ReplayProgress } from "./replay-controller.ts";
 
 export type RoomRecording = ReplayScope & { fileName: string };
-export type Activity = { revision: number; map?: string; replay?: RoomRecording };
-type Action = { action: "map"; map: string } | { action: "end"; replayId: string }
+export type Activity = { revision: number; map?: string; packId?: string; replay?: RoomRecording };
+type Action = { action: "map"; map: string; packId?: string } | { action: "end"; replayId: string }
   | { action: "start"; replayId: string; fileName: string; fightId?: number }
   | ({ action: "progress" } & ReplayProgress);
 
@@ -20,6 +20,8 @@ export class RoomTable {
   private timer?: number;
   private ping?: { id: number; at: number };
   activity?: Activity;
+  // 仅本次规划连接有效，断线即失效。不能写入 Y.Doc、缓存或成员状态。
+  mapTicket?: string;
   ready = false;
   latency?: number;
   readonly samples: number[] = [];
@@ -29,7 +31,7 @@ export class RoomTable {
   constructor(provider: WebsocketProvider) {
     this.provider = provider;
     provider.messageHandlers[MSG_TABLE] = (_, decoder) => {
-      const { id, pong, activity, error } = JSON.parse(readVarString(decoder));
+      const { id, pong, activity, error, mapTicket } = JSON.parse(readVarString(decoder));
       if (pong && this.ping && this.ping.id === id) {
         this.latency = Math.round(performance.now() - this.ping.at);
         this.samples.push(this.latency);
@@ -39,6 +41,7 @@ export class RoomTable {
         return;
       }
       if (activity) {
+        if (typeof mapTicket === "string") this.mapTicket = mapTicket;
         const changed = !this.ready || this.activity?.revision !== activity.revision;
         this.activity = activity;
         this.ready = true;
@@ -70,6 +73,7 @@ export class RoomTable {
   disconnect() {
     const notify = this.ready;
     this.ready = false;
+    this.mapTicket = undefined;
     this.samples.length = 0;
     this.latency = this.ping = undefined;
     window.clearInterval(this.timer);

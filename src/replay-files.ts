@@ -3,7 +3,7 @@ import type { Store } from "./store";
 import type { ReplayPlayer } from "./replay-view";
 import { closePopovers, element as $ } from "./shell-ui";
 
-export function setupReplayFiles(store: Store, replay: ReplayPlayer) {
+export function setupReplayFiles(store: Store, replay: ReplayPlayer, onMapPack?: (file: File) => void) {
   const picker = $<HTMLInputElement>("replayFile");
   function describe() {
     const shared = !!store.room;
@@ -14,8 +14,8 @@ export function setupReplayFiles(store: Store, replay: ReplayPlayer) {
     $("replayBtn").querySelector("span")!.textContent = replacing ? "换录像" : shared ? "全房复盘" : "回放";
     $("replayBtn").title = action + "（.replay.zip）";
     $("roomContext").textContent = replacing ? "一起复盘" : "一起规划";
-    $("dropTitle").textContent = "松开即可" + action;
-    $("dropHint").textContent = shared ? (replacing ? "新录像会替换当前复盘" : "成员会自动进入复盘") : "录像仅在本机读取";
+    $("dropTitle").textContent = onMapPack ? "松开以打开录像或导入地图包" : "松开即可" + action;
+    $("dropHint").textContent = shared ? (replacing ? "新录像会替换当前复盘" : "录像会全房播放") + (onMapPack ? " · 地图包只保存到本机" : "") : "文件仅在本机读取";
   }
   describe();
   store.onActivity(describe);
@@ -64,6 +64,7 @@ export function setupReplayFiles(store: Store, replay: ReplayPlayer) {
     const files = e.dataTransfer?.files;
     if (!files || !files.length) return;
     e.preventDefault();
+    if (onMapPack && files.length === 1 && /\.bamap$/i.test(files[0].name)) return onMapPack(files[0]);
     chooseReplay(files);
   });
 

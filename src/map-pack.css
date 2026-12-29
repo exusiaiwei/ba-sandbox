@@ -1,0 +1,39 @@
+#mapPackDialog, #mapPackStatus {
+  box-sizing: border-box;
+  width: min(360px, calc(100vw - 32px));
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  background: #171d1b;
+  color: var(--text);
+  box-shadow: 0 12px 40px #0005, inset 0 1px #f0c78630;
+  padding: 16px;
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+#mapPackDialog { margin: auto; max-height: 80vh; }
+#mapPackDialog::backdrop { background: #090c0c77; }
+#mapPackTitle { font-size: 15px; }
+#mapPackHint { margin: 8px 0 12px; color: var(--muted); }
+#mapPackRows > div, #mapPackDialog form {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 0;
+  border-top: 1px solid var(--line);
+}
+#mapPackRows small { display: block; color: var(--muted); }
+#mapPackRows button { flex-shrink: 0; }
+#mapPackDialog form { justify-content: end; padding-bottom: 0; }
+#mapPackConfirm { color: var(--accent); }
+#mapPackStatus {
+  position: fixed;
+  top: 70px;
+  left: 50%;
+  z-index: 100;
+  pointer-events: none;
+  transform: translateX(-50%);
+  text-align: center;
+  padding: 10px 14px;
+}

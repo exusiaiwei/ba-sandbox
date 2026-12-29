@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { assertPlanCompatible, makePlan, parsePlan, serializePlan } from "../src/plan-document.ts";
+import { assertPlanCompatible, makePlan, parsePlan, parsePlanImport, serializePlan } from "../src/plan-document.ts";
 
 const site = {
   envId: "active", unitsRevision: "units1", mapRevisions: { city: "c1", field: "f2" },
@@ -13,6 +13,42 @@ const marks = [
     route: { mode: "move", speed: [50, 25], legs: [{ roadFraction: 0.3, check: false }] } },
 ];
 const parse = data => parsePlan(JSON.stringify(data));
+
+test("手动导入可跳过坏标注，旧数组和第一版文件仍然需要核对来源", () => {
+  const rows = [{ ...marks[0], id: undefined, at: undefined }, { ...marks[1], pts: undefined }];
+  for (const data of [rows, { marks: rows }, { format: "ba-sandbox", version: 1, marks: rows }]) {
+    const text = JSON.stringify(data);
+    const {plan, skipped} = parsePlanImport(text);
+    assert.equal(skipped, 1);
+    assert.equal(plan.marks.length, 1);
+    assert.ok(plan.marks[0].id && Number.isFinite(plan.marks[0].at));
+    assert.equal(plan.envId, null);
+    assert.throws(() => assertPlanCompatible(plan, site), /环境/);
+    assert.throws(() => parsePlan(text), /坐标/);
+  }
+});
+
+test("导入不放宽文档校验，跨版本、缺地图和待核对项不能当成坏标注丢弃", () => {
+  const base = makePlan(site, marks);
+  for (const change of [
+    { version: 99 }, { marks: {} }, { marks: [marks[0], marks[0]] },
+    { mapRevisions: { city: "c1" } }, { unresolved: [{}] },
+  ]) assert.throws(() => parsePlanImport(JSON.stringify({ ...base, ...change })), /方案/);
+  // 签名地图的标识已包含修订，冲突应当在解析时拒绝，不能计为可跳过的坏行。
+  const pack = { ...marks[0], map: "pack-" + "0".repeat(24) };
+  assert.throws(() => parsePlanImport(JSON.stringify({
+    ...base, marks: [pack, null], mapRevisions: { ...base.mapRevisions, [pack.map]: "other" },
+  })), /地图包修订不匹配/);
+  const extra = { ...marks[0], map: "another-map" };
+  const unresolved = [{ mark: marks[1], reason: "需核对", envId: null, mapRevision: null }];
+  const {plan, skipped} = parsePlanImport(JSON.stringify({
+    ...base, marks: [extra, null], mapRevisions: { ...base.mapRevisions, [extra.map]: "other" }, unresolved,
+  }));
+  assert.equal(skipped, 1);
+  assert.deepEqual(plan.unresolved, unresolved);
+  assert.deepEqual(plan.marks, [extra]);
+  assert.throws(() => assertPlanCompatible(plan, site), /地图修订/);
+});
 
 test("旧数组、首版方案和缺失 ID 的标记都保留未知来源及扩展字段", () => {
   const legacy = [{ ...marks[0], id: undefined, at: undefined, transportId: "v" }, marks[1]];

@@ -1,10 +1,13 @@
 import { bindLocalUnits, type Environment } from "./environment.ts";
-import { previewPlan, type MigrationCopy, type MigrationDocument, type MigrationReport } from "./plan-migration.ts";
+import type { MapPackLibrary } from "./map-pack.ts";
+import { checkMigrationPacks, previewPlan, type MigrationCopy, type MigrationDocument, type MigrationReport } from "./plan-migration.ts";
 import "./plan-migration.css";
 
 /** 本机预览。确认只返回副本内容，调用者决定何时写入与打开。 */
-export async function previewMigration(doc: MigrationDocument, site: Environment, signal?: AbortSignal): Promise<MigrationCopy | null> {
-  if (signal?.aborted) return null;
+export async function previewMigration(doc: MigrationDocument, site: Environment, mapPacks: MapPackLibrary,
+  signal: AbortSignal, skipped = 0): Promise<MigrationCopy | null> {
+  const packs = await checkMigrationPacks(doc, site, mapPacks, signal);
+  signal.throwIfAborted();
   const dialog = document.createElement("dialog");
   dialog.id = "planMigration";
   dialog.setAttribute("aria-labelledby", "migrationHeading");
@@ -39,6 +42,7 @@ export async function previewMigration(doc: MigrationDocument, site: Environment
   const known = revision === site.unitsRevision;
   const hasUnits = doc.marks.some(m => m.type === "unit");
   const maps = new Map(site.maps.map(m => [m.slug, m.nameZh]));
+  for (const [slug, name] of packs.names) maps.set(slug, name);
   let table = known ? site : undefined;
   let report: MigrationReport;
   let pending: AbortController | undefined;
@@ -58,7 +62,7 @@ export async function previewMigration(doc: MigrationDocument, site: Environment
       ? (table === site ? "按当前版本核对" : "已载入旧版数据") + (table.gameVersion ? " · " + table.gameVersion : "")
       : revision ? "需要这份方案原来使用的单位数据" : "旧方案没有记录游戏版本";
     report = previewPlan(doc, site, {
-      mode: preserve ? "preserve" : "defaults", source: table,
+      mode: preserve ? "preserve" : "defaults", source: table, packs,
       trustLegacyCoordinates: el<HTMLInputElement>('[type="checkbox"]').checked,
     });
     list.replaceChildren();
@@ -92,6 +96,7 @@ export async function previewMigration(doc: MigrationDocument, site: Environment
       ? "暂无可复制的标记。请核对上方信息。"
       : n ? n + " 条未确认记录随副本保存，不会放上地图。" + (doc.unresolved?.length ? "含之前保留的 " + doc.unresolved.length + " 条。" : "")
         : "保留原方案。新副本仅保存在本机。";
+    if (skipped) el(".pm-note").textContent += " 将跳过 " + skipped + " 条格式有误的标注，原文件不变。";
     el("footer span").textContent = "复制 " + report.marks.length + " 条";
     save.disabled = !!pending || !!error.textContent || !report.marks.length;
   }
@@ -100,7 +105,7 @@ export async function previewMigration(doc: MigrationDocument, site: Environment
     const abort = () => finish(null);
     const finish = (result: MigrationCopy | null) => {
       pending?.abort();
-      signal?.removeEventListener("abort", abort);
+      signal.removeEventListener("abort", abort);
       dialog.close();
       dialog.remove();
       resolve(result);
@@ -148,6 +153,6 @@ export async function previewMigration(doc: MigrationDocument, site: Environment
     render();
     document.body.append(dialog);
     dialog.showModal();
-    signal?.addEventListener("abort", abort, { once: true });
+    signal.addEventListener("abort", abort, { once: true });
   });
 }

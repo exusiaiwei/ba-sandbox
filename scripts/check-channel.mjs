@@ -10,6 +10,10 @@ const assets = join(root, "assets");
 const files = readdirSync(assets);
 const html = readFileSync(join(root, "index.html"), "utf8");
 const sources = files.filter(path => path.endsWith(".js")).map(path => readFileSync(join(assets, path), "utf8"));
+// 两个发布渠道都应能打开签名地图。成品地图与签发密钥不能随站点分发。
+assert(html.includes('id="mapPackFile"') && sources.some(js => js.includes("Ed25519")), "缺少地图导入入口或验签模块");
+assert(!readdirSync(root, { recursive: true }).some(path => /\.(bamap|pem|pk8|key)$/i.test(path)),
+  "构建不应包含地图包或密钥文件");
 const cards = files.filter(path => /^cards-.*\.json$/.test(path));
 assert.equal(cards.length, Number(enabled), "战斗卡与发布渠道不一致");
 assert.equal(sources.some(js => js.includes("combatEntry")), enabled, "战斗入口与发布渠道不一致");

@@ -144,6 +144,7 @@ export class RoomDirectory {
     let record = this.current(roomId, policy);
     if (instanceId !== undefined && instanceId !== record?.instanceId) reject(409, "房间实例已切换，请重新加入");
     if ((record?.envId ?? policy.envId ?? envId) !== envId) reject(409, "房间与本机的游戏环境不同，未同步");
+    if (record?.activity?.board && request.mapPacks !== 1) reject(409, "房间正在使用自制地图，请刷新沙盘后再加入");
     const reserve = () => {
       if (policy.readOnly) reject(403, "服务端已暂停新写入");
       if (!this.canCreate()) reject(503, "房间文档数已达上限");
@@ -182,10 +183,11 @@ export class RoomDirectory {
 
   // 每个 WebSocket（含自动重连）都必须在 Room.join 和 Yjs 首帧前重查实例、文档及权限。
   // 两类凭据只在密钥验证后下发，绝不经 URL、公开大厅或 Yjs 元数据传输。
-  authorize(roomId, instanceId, documentId, ticket) {
+  authorize(roomId, instanceId, documentId, ticket, mapPacks) {
     const policy = this.policy();
     const record = this.current(roomId, policy);
     if (!record || record.instanceId !== instanceId) reject(409, "房间实例已切换");
+    if (record.activity?.board && !mapPacks) reject(409, "房间正在使用自制地图，请刷新沙盘后再加入");
     const doc = record.docs.find(d => d.documentId === documentId);
     if (!doc || (ticket !== doc.read && ticket !== doc.write)) reject(403, "缺少匹配的协商凭据");
     const key = storageId(record, doc);
@@ -217,7 +219,7 @@ export class RoomDirectory {
         if (docs.length !== record.docs.length) {
           let activity = record.activity;
           if (activity?.replay && !docs.some(d => d.replay?.replayId === activity.replay.replayId)) {
-            activity = { revision: activity.revision + 1, map: activity.map };
+            activity = { revision: activity.revision + 1, map: activity.map, board: activity.board };
           }
           this.save({ ...record, docs, activity });
         }

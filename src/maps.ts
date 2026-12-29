@@ -1,5 +1,7 @@
 // 地图清单与资源加载。格式说明见 scripts/build_maps.py。
 import { assetUrl, hasAssetManifest, loadSiteBytes } from "./assets.ts";
+import { packRevision } from "./map-pack-id.ts";
+import type { VerifiedMapPack } from "./map-pack.ts";
 import type { BuildingType } from "./buildings.ts";
 
 export interface TreeType {
@@ -49,10 +51,12 @@ export interface MapInfo {
 export interface MapSource {
   readonly mapRevision: string;
   readonly mapRoot?: string;
+  readonly pack?: VerifiedMapPack;
 }
 
 export interface MapData {
   info: MapInfo;
+  readonly pack?: VerifiedMapPack;
   /** 视线高度（米），行优先，行 0 = 北 */
   height: Float32Array;
   /** 建筑高出地面的高度（米） */
@@ -87,6 +91,7 @@ function mapPath(slug: string, file: string) {
 }
 
 export function mapAsset(slug: string, file: string, source?: MapSource): string {
+  if (source?.pack || packRevision(slug)) throw new Error("地图包资源没有站点地址");
   return mapUrl(mapPath(slug, file), source);
 }
 
@@ -95,10 +100,21 @@ function siteMaps(source?: MapSource) {
   return source?.mapRoot === undefined && (hasAssetManifest || import.meta.env?.SSR === false);
 }
 
+function packFile(path: string, source?: MapSource) {
+  const [slug, file] = path.split("/");
+  if (!source?.pack || source.mapRoot !== undefined || slug !== source.pack.slug || source.mapRevision !== packRevision(slug))
+    throw new Error("地图包与场景不匹配");
+  const bytes = source.pack.files.get(file);
+  if (!bytes || path !== slug + "/" + file) throw new Error("地图包缺少资源");
+  // 数组可能是同一文件的不同视图，交给 Worker 的缓冲区不能包含其他资源。
+  return bytes.slice().buffer;
+}
+
 async function mapFile(path: string, signal?: AbortSignal, source?: MapSource) {
   signal?.throwIfAborted();
-  if (siteMaps(source)) {
-    const data = await loadSiteBytes(`maps/${path}`, signal);
+  const packed = source?.pack || packRevision(path.split("/")[0]);
+  if (packed || siteMaps(source)) {
+    const data = packed ? packFile(path, source) : await loadSiteBytes(`maps/${path}`, signal);
     // 直接返回已校验的缓冲区，避免给大型实例表再构造一份 Response。
     return {
       arrayBuffer: async () => data,
@@ -156,16 +172,17 @@ export async function loadMap(slug: string, cancel?: AbortSignal, source?: MapSo
       info.tactical ? read("tactical.png") : null,
       loadMapBuffer(slug, "roads.bin", signal, source).then(bytes => new Uint32Array(bytes)).catch(err => {
         signal.throwIfAborted();
-        if (siteMaps(source)) throw err;
+        if (source?.pack || siteMaps(source)) throw err;
         console.warn(err);
         return new Uint32Array();
       }),
-      siteMaps(source) ? mapFile(mapPath(slug, "navigation.bin"), signal, source).then(r => r.blob()) : undefined,
+      source?.pack || siteMaps(source) ? mapFile(mapPath(slug, "navigation.bin"), signal, source).then(r => r.blob()) : undefined,
     ]);
     signal.throwIfAborted();
     const grids = decodeMapGrids(info, pixels(hImg), pixels(lcImg));
     if (tac) opened.delete(tac);
-    return { info, ...grids, roadPatches, navigation, navigationUrl: mapAsset(slug, "navigation.bin", source), tactical: tac };
+    return { info, ...grids, roadPatches, navigation, tactical: tac,
+      ...(source?.pack ? { pack: source.pack } : { navigationUrl: mapAsset(slug, "navigation.bin", source) }) };
   } finally {
     pending.abort();
     for (const img of opened) img.close();

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { setImmediate } from "node:timers/promises";
-import { Group, Scene } from "three";
+import { BoxGeometry, Group, InstancedMesh, Matrix4, MeshBasicMaterial, PerspectiveCamera, Scene } from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { createServer, resolveConfig } from "vite";
 
@@ -300,4 +300,73 @@ test("列宁号厂房和圆塔作为纯外观绘制，不扩展拆楼索引", as
   assert.equal(matrices[5], finalHeight);
   assert.equal(buildings.byteLength, 32);
   scenery.dispose();
+});
+
+test("地图包建筑外立面命中所属楼号，近处楼体优先，空地和未绑定的装饰不驻楼", () => {
+  const info = { slug: "demo", buildings: { count: 2, types: [{ cls: "misc", boxes: [[0, 3, 0, 2, 3, 2]] }] } };
+  const buildings = Float32Array.of(10, 10, 0, 0, 1, 1, 1, 0, 20, 20, 0, 0, 1, 1, 1, 0).buffer;
+  const scenery = new Scenery(new Scene());
+  scenery.install(info, hf, 1, { buildings, trees: null });
+  const camera = new PerspectiveCamera(45, 1, 0.1, 100);
+  const pick = x => {
+    camera.position.set(x, 3, 40);
+    camera.updateMatrixWorld();
+    return scenery.pickBuilding(camera, 0, 0)?.idx;
+  };
+  const mesh = new InstancedMesh(new BoxGeometry(2, 2, 2), new MeshBasicMaterial(), 3);
+  mesh.setMatrixAt(0, new Matrix4().makeTranslation(13, 3, 10));
+  mesh.setMatrixAt(1, new Matrix4().makeTranslation(20, 3, 10));
+  mesh.setMatrixAt(2, new Matrix4().makeTranslation(25, 3, 10));
+  assert.equal(pick(13), undefined);
+  scenery.setBuildingDetails([{ mesh, bIdx: Int32Array.of(0, 0, -1) }]);
+  assert.equal(pick(13), 0);
+  assert.equal(pick(14.1), undefined);
+  assert.equal(pick(20), 1);
+  assert.equal(pick(25), undefined);
+  scenery.setVisible(false, true, "terrain");
+  assert.equal(pick(13), undefined);
+  scenery.setVisible(true, true, "tactical");
+  assert.equal(pick(13), undefined);
+  scenery.setVisible(true, true, "terrain");
+  assert.equal(pick(13), 0);
+  scenery.setBuildingDetails();
+  assert.equal(pick(13), undefined);
+  assert.equal(pick(10), 0);
+  scenery.dispose();
+  mesh.dispose();
+  mesh.geometry.dispose();
+  mesh.material.dispose();
+});
+
+test("静态外观跟随地基、楼体损坏和图层切换，切图时释放实例", async () => {
+  const { PackArt } = await vite.ssrLoadModule("/src/scene-art/pack.ts");
+  const row = (y, owner) => [1,0,0, 0,1,0, 0,0,1, 25,y,50, 1,1,1, 7,owner];
+  const art = new PackArt({ textures: [], batches: [{
+    layer: 0, positions: [0,0,0, 0,1,0, 1,0,0], normals: [0,0,1, 0,0,1, 0,0,1], uv: [], index: [],
+    material: [1,1,1,-1,1,1,1,1,0,1,0], instances: [row(11, 0), row(23, 1)],
+  }] }, () => {});
+  const [{ mesh, bIdx }] = art.details;
+  const matrix = new Matrix4();
+  art.layout(1, () => false);
+  assert.equal(mesh.count, 2);
+  art.layout(2, () => false);
+  mesh.getMatrixAt(0, matrix);
+  assert.deepEqual(matrix.elements.slice(12, 15), [25, 18, 50]);
+  art.layout(2, id => id === 0, true);
+  assert.equal(mesh.count, 1);
+  assert.equal(bIdx[0], 1);
+  mesh.getMatrixAt(0, matrix);
+  assert.equal(matrix.elements[13], 30);
+  art.layout(1, () => false, true);
+  assert.equal(mesh.count, 2);
+  assert.deepEqual([...bIdx], [0, 1]);
+  art.layers(false, true, false);
+  assert.ok(!mesh.visible && !mesh.castShadow && !mesh.receiveShadow);
+  art.layers(true, false, true);
+  assert.ok(mesh.visible && mesh.castShadow && mesh.receiveShadow);
+  let disposed = 0;
+  for (const resource of [mesh, mesh.material, mesh.geometry]) resource.addEventListener("dispose", () => disposed++);
+  art.dispose();
+  assert.equal(disposed, 3);
+  assert.equal(art.root.children.length, 0);
 });

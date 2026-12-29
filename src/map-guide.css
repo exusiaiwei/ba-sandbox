@@ -1,0 +1,44 @@
+#mapGuide:not([hidden]) {
+  position: fixed;
+  bottom: calc(var(--sp-3) + 38px);
+  left: var(--sp-3);
+  z-index: 17;
+  display: flex;
+  align-items: center;
+  max-width: calc(100vw - 32px);
+  padding: 3px 8px;
+  border-radius: var(--r-sm);
+  background: var(--panel-bg);
+  color: var(--muted);
+  font-size: 11px;
+}
+#mapGuide select {
+  max-width: 130px;
+  border: none;
+  background-color: transparent;
+  color: var(--accent);
+  font-size: 12px;
+}
+#mapGuide details { min-width: 0; }
+#mapGuide summary {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+#mapGuide details div {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 0;
+  width: min(335px, calc(100vw - 48px));
+  max-height: 36vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  padding: 4px 12px;
+  background: var(--panel-bg);
+  border: 1px solid var(--line-brass);
+  border-radius: var(--r-md);
+  color: var(--text);
+  user-select: text;
+}
+body.combat-open #mapGuide select, body.replay-mode #mapGuide { display: none; }

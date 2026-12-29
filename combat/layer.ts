@@ -457,8 +457,8 @@ export function createLayer(view: View, preview: Preview, session: Session, cata
       const base = view.project(...item.mark.pts[0], (item.mark.liveAltitude ?? item.mark.roof ?? 0) / view.exag);
       return onPlate(u, b.x, b.y) || Math.hypot(b.x - base.x, b.y - base.y) <= 16;
     });
-    if (click && found.length > 1 && found.every(u=>u.flight)) {
-      // Overlapping hit boxes must not always select the first aircraft spawned.
+    if (found.length > 1) {
+      // Prefer the closest silhouette when plates overlap, e.g. after unloading.
       const distance = (u: Unit) => {
         const r = items.get(u.id)!.el.querySelector(".ms")!.getBoundingClientRect();
         return Math.hypot(r.left + r.width/2 - b.x, r.top + r.height/2 - b.y);

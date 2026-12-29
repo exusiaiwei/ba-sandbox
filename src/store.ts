@@ -1,12 +1,13 @@
 // 标注存储（本地方案 / 房间），见 Store 注释。
 import * as Y from "yjs";
+import { packRevision } from "./map-pack-id.ts";
 import type { WebsocketProvider } from "y-websocket";
 import type { Environment } from "./environment.ts";
 import { matchesReplayVersion } from "./room-protocol.ts";
 import { RoomSession } from "./room-session.ts";
 import type { RoomRecording } from "./room-table.ts";
 import { LocalPlans, type LocalPlan } from "./local-plans.ts";
-import { assertPlanCompatible, makePlan, parsePlan, serializePlan, type PlanDocument } from "./plan-document.ts";
+import { assertPlanCompatible, makePlan, parsePlanImport, serializePlan, type PlanDocument } from "./plan-document.ts";
 
 import type { Mark, SceneStorage } from "./scene-contract.ts";
 import { YjsSceneStorage } from "./yjs-storage.ts";
@@ -181,7 +182,9 @@ export class Store {
         link.close();
         throw new DOMException("保留当前复盘", "AbortError");
       }
-      if (carry.length) next.storage.merge(carry, false);
+      // 加入房间不表示同意分享本机地图或其上的标注。
+      const seed = carry.filter(mark => !packRevision(mark.map));
+      if (seed.length) next.storage.merge(seed, false);
     } finally { if (this.joining === request) this.joining = undefined; }
   }
 
@@ -260,7 +263,7 @@ export class Store {
     return serializePlan(makePlan(this.site, Array.from(this.marks.values()), this.plan.connection?.binding.documentId));
   }
 
-  /** 仅导出批注。复盘没有规划单位，按站点同版底图恢复，并保留复盘来源。 */
+  /** 导出批注和手摆单位，按站点同版底图恢复，并保留复盘来源。 */
   exportAnnotations() {
     const replay = this.shared;
     if (!replay || this.status !== "obsolete") throw new Error("当前没有待导出的失效复盘");
@@ -270,13 +273,18 @@ export class Store {
     return serializePlan(plan);
   }
 
-  importJSON(text: string) { return this.mergePlan(parsePlan(text)); }
+  importJSON(text: string) {
+    const { plan, skipped } = parsePlanImport(text);
+    return this.mergePlan(plan, skipped);
+  }
 
-  mergePlan(plan: PlanDocument) {
+  mergePlan(plan: PlanDocument, skipped = 0) {
     if (!this.sceneStorage.writable || this.shared) throw new Error("当前文档不能合并规划");
     assertPlanCompatible(plan, this.site);
     if (plan.unresolved?.length) throw new Error("此档仍含未确认条目，请另存副本");
-    this.active.storage.merge(plan.marks, true);
-    return plan.marks.length;
+    // 以确认后、同步事务写入前的实际文档为准，跨地图按相同 ID 覆盖。
+    const overwritten = plan.marks.filter(mark => this.marks.has(mark.id)).length;
+    if (plan.marks.length) this.active.storage.merge(plan.marks, true);
+    return { added: plan.marks.length - overwritten, overwritten, skipped };
   }
 }

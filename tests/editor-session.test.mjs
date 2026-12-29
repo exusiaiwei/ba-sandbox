@@ -335,3 +335,66 @@ test("本机复盘可选择开启手摆单位，时间轴外的批注和规划�
   assert.deepEqual(editor.forMap(map), []);
   assert.equal(editor.undo.canUndo(), false);
 });
+
+test("共享手摆固定站点目录，错图、错版、失效、只读均不可写；离开恢复规划", t => {
+  const { plan, editor, grid } = fixture(t, () => ({ unitDef: () => undefined }));
+  const site = { ...env, replayEnvId: "review" };
+  editor.bindMap(grid, site);
+  const piece = { ...mark("unit"), unitId: 57, mods: { 814: 3346 } };
+  const old = editor.add(piece);
+  const original = Y.encodeStateAsUpdate(plan.doc);
+  editor.enterReplay(map);
+  assert.throws(() => editor.add(piece), /没有单位/);
+  editor.leaveReplay();
+
+  function open(documentId, permission = "write", patch = {}) {
+    const doc = new Y.Doc();
+    const replay = { replayId: documentId, mapSlug: map, mapRevision: "v1", envId: "review", ...patch };
+    plan.enterShared({
+      doc, binding: { permission, documentId, replay }, status: "connected",
+      provider: { synced: true }, close: () => doc.destroy(),
+    });
+  }
+  open("shared");
+  assert.ok(editor.unitToolsEnabled && editor.writable);
+  const entry = editor.add(piece);
+  assert.equal(plan.forMap(map).length, 1);
+  assert.deepEqual(editor.get(entry.id), entry);
+  assert.throws(() => editor.add({ ...piece, unitId: -7 }), /没有单位/);
+  assert.throws(() => editor.update(entry.id, { mods: { 814: -1 } }), /无效改装/);
+  assert.throws(() => editor.update(entry.id, { pts: [[601, 2]] }), /超出地图/);
+  assert.throws(() => editor.add({ ...piece, map: "other" }), /地图不一致/);
+  assert.throws(() => editor.add(mark("rubble")), /地形/);
+  assert.throws(() => editor.add({ ...mark("arrow"), route: {} }), /路线/);
+  assert.equal(plan.undo.undoStack.length, 1);
+  const before = Y.encodeStateAsUpdate(plan.doc);
+  const current = editor.capture();
+  editor.bindMap(terrain("other"), site);
+  assert.ok(!current() && !editor.writable && !editor.unitToolsEnabled);
+  assert.deepEqual(editor.forMap(map), []);
+  assert.throws(() => editor.add(piece), /无法新增/);
+  editor.bindMap(grid, site);
+  assert.deepEqual(editor.get(entry.id), entry);
+  assert.deepEqual(Y.encodeStateAsUpdate(plan.doc), before);
+  const previous = plan.sceneStorage;
+  open("different-revision", "write", { mapRevision: "old" });
+  assert.equal(previous.writable, false);
+  assert.equal(previous.undo(), false);
+  assert.equal(editor.writable, false);
+  assert.throws(() => editor.add(piece), /无法新增/);
+  open("different-environment", "write", { envId: "old" });
+  assert.equal(editor.writable, false);
+  assert.throws(() => editor.add(piece), /无法新增/);
+  open("read-only", "read");
+  Y.applyUpdate(plan.doc, before);
+  assert.deepEqual(editor.forMap(map), [entry]);
+  assert.equal(editor.writable, false);
+  assert.equal(editor.unitToolsEnabled, false);
+  assert.throws(() => editor.add(piece), /无法新增/);
+  assert.equal(editor.update(entry.id, { pts: [[34, 20]] }), false);
+  assert.equal(editor.undo.undo(), false);
+  plan.leaveShared();
+  assert.deepEqual(editor.forMap(map), [old]);
+  assert.deepEqual(Y.encodeStateAsUpdate(plan.doc), original);
+  assert.equal(plan.undo.undoStack.length, 1);
+});

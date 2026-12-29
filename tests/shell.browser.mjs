@@ -64,6 +64,7 @@ try {
   assert.deepEqual(await colors(), classic);
   assert.equal(await page.textContent("#memberSummary"), "4 / 5 已同步");
   const release = page.locator("#releaseBtn");
+  const feedback = page.getByRole("link", { name: "反馈问题", exact: true });
   assert.ok(await release.evaluate(el => el.classList.contains("unread")));
   assert.ok(await page.locator("#releasePanel").isHidden());
   assert.ok(!(await page.textContent("#releaseChanges")).includes("珐琅剪影"));
@@ -108,7 +109,39 @@ try {
     assert.ok(await page.locator("#releasePanel").isHidden());
     assert.ok(await input.evaluate(el => el === document.activeElement));
     assert.equal(await input.inputValue(), "保留这段草稿");
+    await page.locator("#hintBtn").click();
+    await transitions();
+    assert.ok(await page.locator("#hintPanel").evaluate(el => {
+      const { left, top, right, bottom } = el.getBoundingClientRect();
+      return left >= 0 && top >= 0 && right <= innerWidth && bottom <= innerHeight;
+    }), width + " 帮助面板越界");
+    assert.ok(await feedback.isVisible());
+    assert.match(await page.textContent("#feedbackScope"), /公开可见/);
+    await page.keyboard.press("Escape");
   }
+  // 拦截外部请求，用临时响应验证新标签页和实际发出的请求。
+  const issues = "https://github.com/exusiaiwei/ba-sandbox/issues";
+  await page.evaluate(() => history.replaceState(null, "", "?player=sample#room=private"));
+  const requests = [];
+  await page.context().route("https://**/*", route => {
+    const request = route.request();
+    if (request.isNavigationRequest()) requests.push(request);
+    return route.fulfill({ contentType: "text/html", body: "<title>Issues</title>" });
+  });
+  await page.locator("#hintBtn").click();
+  assert.equal(await feedback.getAttribute("href"), issues);
+  const [external] = await Promise.all([page.waitForEvent("popup"), feedback.click()]);
+  await external.waitForLoadState();
+  assert.equal(external.url(), issues);
+  assert.deepEqual(await external.evaluate(() => [window.opener === null, document.referrer]), [true, ""]);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url(), issues);
+  assert.equal(requests[0].method(), "GET");
+  assert.equal(requests[0].postData(), null);
+  assert.equal(requests[0].headers().referer, undefined);
+  await external.close();
+  await page.keyboard.press("Escape");
+  console.log("帮助菜单中的反馈入口仅打开公开问题列表，不带来源和页面数据");
   await page.locator("#memberBtn").click();
   await page.locator("#planBtn").click();
   assert.ok(await page.locator("#memberPanel").isHidden());

@@ -311,3 +311,22 @@ test("回放绘制按图层和点亮结果更新实例，退出清空烟幕、�
   assert.ok(pools.every(m => m.count === 0));
   assert.equal(lines.geometry.drawRange.count, 0);
 });
+
+test("进入房间时，未共享的本机地图不广播位置、镜头或临时草稿", () => {
+  const local = "pack-" + "0".repeat(24), writes = [];
+  const activity = { map: "coast" };
+  const awareness = { setLocalStateField: (k, v) => writes.push([k, v]), getStates: () => new Map() };
+  const room = Object.assign(Object.create(Room.prototype), {
+    store: { roomProvider: { awareness }, table: { activity } },
+    slug: () => local, privateReplay: false,
+  });
+  room.mapChanged();
+  room.cursor([1, 2]);
+  room.camera({ mode: "2d", t: [50, 50] });
+  room.draft({ type: "arrow" });
+  room.summon();
+  assert.deepEqual(writes, []);
+  activity.map = local;
+  room.mapChanged();
+  assert.deepEqual(writes, [["scene", null], ["map", local], ["cursor", null]]);
+});

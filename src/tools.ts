@@ -53,6 +53,8 @@ export interface ToolHost {
   askLabel(sx: number, sy: number, initial: string): Promise<string | null>;
   /** 单位工具当前要放置的单位 id */
   pendingUnit(): number | null;
+  /** 有额外建筑外观时，按可见表面找楼；省略单位编号表示拆楼。 */
+  buildingPoint?(x: number, y: number, uid?: number): P | undefined;
   /** 放置单位前吸附（步兵进楼），保证撤销是单步操作 */
   snapUnit(uid: number, p: P): { p: P; roof?: number };
   /** 放置单位后回调：keep = 按住 Alt 临时连放 */
@@ -148,7 +150,15 @@ export class Tools {
 
   private at(e: PointerEvent | MouseEvent): P | null {
     const r = this.view.canvas.getBoundingClientRect();
-    const point = this.view.pick(e.clientX - r.left, e.clientY - r.top);
+    const x = e.clientX - r.left, y = e.clientY - r.top;
+    if (this.view.mode === "3d" && !this.shiftPan && !this.space) {
+      const uid = this.tool === "unit" ? this.host.pendingUnit() : null;
+      if (this.tool === "demolish" || uid !== null) {
+        const point = this.host.buildingPoint?.(x, y, uid ?? undefined);
+        if (point) return point;
+      }
+    }
+    const point = this.view.pick(x, y);
     return point && this.view.hf && !this.view.hf.inside(...point) ? null : point;
   }
 

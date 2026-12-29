@@ -1,4 +1,5 @@
 // 房间：创建 / 加入 / 离开、分享链接、在线成员，以及光标和正在画的线的广播（y-websocket 的 awareness）。
+import { packRevision } from "./map-pack-id";
 import { newRoomKey, type Store } from "./store";
 import type { Mark } from "./scene-contract.ts";
 import type { CamState } from "./view";
@@ -139,7 +140,7 @@ export class Room {
       return;
     }
     aw.setLocalState({ user: { name: this.name, color: this.color } });
-    if (!this.privateReplay) aw.setLocalStateField("map", this.slug());
+    if (this.canBroadcast()) aw.setLocalStateField("map", this.slug());
     this.summonSeen.clear();
     const provider = this.store.roomProvider!;
     const sync = () => this.renderLecture();
@@ -157,9 +158,14 @@ export class Room {
     update();
   }
 
+  private canBroadcast() {
+    const current = this.slug();
+    return !this.privateReplay && (!packRevision(current) || this.store.table?.activity?.map === current);
+  }
+
   /** 地图切换后告诉别人自己在哪张图 */
   mapChanged() {
-    if (this.privateReplay) return;
+    if (!this.canBroadcast()) return;
     this.awareness?.setLocalStateField("scene", this.store.shared?.replayId ?? null);
     this.awareness?.setLocalStateField("map", this.slug());
     this.awareness?.setLocalStateField("cursor", null);
@@ -168,14 +174,14 @@ export class Room {
 
   /** 光标广播：最多每 60 ms 一次 */
   cursor(p: [number, number] | null) {
-    if (this.privateReplay) return;
+    if (!this.canBroadcast()) return;
     const aw = this.awareness;
     if (!aw) return;
     this.pendingCursor = p;
     const now = performance.now();
     const flush = () => {
       this.cursorTimer = null;
-      if (this.privateReplay || aw !== this.awareness) return;
+      if (!this.canBroadcast() || aw !== this.awareness) return;
       this.lastCursor = performance.now();
       aw.setLocalStateField("cursor", this.pendingCursor ? [Math.round(this.pendingCursor[0]), Math.round(this.pendingCursor[1])] : null);
     };
@@ -185,7 +191,7 @@ export class Room {
 
   /** 镜头广播：有变化才发，最多每 120 ms 一次 */
   camera(c: CamState) {
-    if (this.privateReplay) return;
+    if (!this.canBroadcast()) return;
     const aw = this.awareness;
     // 听众无需回传跟随中的镜头，避免整间房重复广播相同画面。
     if (!aw || !this.slug() || this.store.watchingLecture) return;
@@ -196,7 +202,7 @@ export class Room {
     if (str === this.lastCam) return;
     const flush = () => {
       this.camTimer = null;
-      if (this.privateReplay || aw !== this.awareness || !this.pendingCam || this.pendingCam === this.lastCam) return;
+      if (!this.canBroadcast() || aw !== this.awareness || !this.pendingCam || this.pendingCam === this.lastCam) return;
       this.lastCam = this.pendingCam;
       aw.setLocalStateField("view", JSON.parse(this.pendingCam));
     };
@@ -208,7 +214,7 @@ export class Room {
 
   /** 召集：让房间里其他人收到"过来看"的提示 */
   summon() {
-    if (this.privateReplay) return;
+    if (!this.canBroadcast()) return;
     this.awareness?.setLocalStateField("summon", { n: ++this.summonN, map: this.slug() });
   }
 
@@ -270,7 +276,7 @@ export class Room {
 
   /** 正在画的线（草稿）广播；画完或取消时传 null */
   draft(m: Mark | null) {
-    if (this.privateReplay) return;
+    if (!this.canBroadcast()) return;
     this.awareness?.setLocalStateField("draft", m);
   }
 
@@ -306,12 +312,12 @@ export class Room {
   }
 
   async create(carry: boolean) {
-    const marks = carry ? this.store.forMap(this.slug()) : [];
+    const marks = carry && !packRevision(this.slug()) ? this.store.forMap(this.slug()) : [];
     await this.connect(newRoomKey(), "私密房间", marks);
   }
 
   async createPublic(title: string, carry: boolean) {
-    const marks = carry ? this.store.forMap(this.slug()) : [];
+    const marks = carry && !packRevision(this.slug()) ? this.store.forMap(this.slug()) : [];
     try {
       const r = await fetch(new URL("ws/lobby", location.href), {
         method: "POST",

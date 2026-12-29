@@ -1,4 +1,9 @@
 // 预览不操作 Store。只有经确认的 marks 才能写入新文档。无法确认的标记保留原始值。
+import { readBuildings } from "./buildings.ts";
+import type { MapPackLibrary } from "./map-pack.ts";
+import { packRevision } from "./map-pack-id.ts";
+import { loadMapBuffer, type MapInfo } from "./maps.ts";
+import { checkBuildings, locationProblem, usesBuilding } from "./plan-geometry.ts";
 import type { Environment } from "./environment.ts";
 import { markProblem } from "./mark-validation.ts";
 import type { Mark } from "./scene-contract.ts";
@@ -122,10 +127,51 @@ function copyUnit(mark: Mark, from: UnitDef, to: UnitDef, mode: MigrationMode) {
   return { mods: Object.keys(mods).length ? mods : undefined, notes };
 }
 
+// 仅从本机读取方案实际引用、且已记录同一修订的包。逐图验签，切换配装时只复用本次核对结果。
+export async function checkMigrationPacks(doc: MigrationDocument, target: Environment,
+  library: Pick<MapPackLibrary, "has" | "open">, signal: AbortSignal) {
+  signal.throwIfAborted();
+  const names = new Map<string, string>();
+  const rejected = new Map<Mark, string>();
+  const groups = new Map<string, Mark[]>();
+  for (const mark of doc.marks) {
+    const slug = mark.map, revision = packRevision(slug);
+    if (!revision || doc.mapRevisions[slug] !== revision || !library.has(slug)) continue;
+    const group = groups.get(slug) ?? [];
+    group.push(mark);
+    groups.set(slug, group);
+  }
+  for (const [slug, marks] of groups) {
+    try {
+      const { pack } = await library.open(slug, signal);
+      signal.throwIfAborted();
+      if (pack.slug !== slug) continue;
+      const buildings: Mark[] = [];
+      for (const mark of marks) {
+        const reason = locationProblem(mark, pack.entry.size, target);
+        if (reason) rejected.set(mark, reason);
+        else if (usesBuilding(mark)) buildings.push(mark);
+      }
+      if (buildings.length) {
+        const source = { pack, mapRevision: doc.mapRevisions[slug] };
+        const info: MapInfo = JSON.parse(new TextDecoder().decode(pack.files.get("map.json")));
+        const buffer = await loadMapBuffer(slug, "buildings.bin", signal, source);
+        checkBuildings(readBuildings(info, buffer), buildings, rejected);
+      }
+      names.set(slug, pack.entry.nameZh);
+    } catch {
+      signal.throwIfAborted();
+      // 本机副本不可用时，其标注单独待核对，不阻止其他地图迁移。
+    }
+  }
+  return { names, rejected };
+}
+
 export function previewPlan(doc: MigrationDocument, target: Environment, options: {
   mode: MigrationMode;
   source?: SourceTable;
   trustLegacyCoordinates?: boolean;
+  packs?: Awaited<ReturnType<typeof checkMigrationPacks>>;
 }): MigrationReport {
   const revision = doc.unitsRevision ?? (doc.envId === target.envId ? target.unitsRevision : undefined);
   const table = options.source ?? (revision === target.unitsRevision ? target : undefined);
@@ -148,12 +194,16 @@ export function previewPlan(doc: MigrationDocument, target: Environment, options
       report.rows.push({ status: "unresolved", map, label, detail: reason });
       report.unresolved.push({ mark: structuredClone(mark), envId: doc.envId, mapRevision: oldRevision, reason });
     };
-    if (!entry || !target.mapRevisions[map]) { reject("当前版本没有这张地图"); continue; }
-    const reason = markProblem(mark);
+    const packRev = packRevision(map);
+    if (packRev) {
+      if (oldRevision !== packRev) { reject("无法核对原地图包版本"); continue; }
+      if (!options.packs?.names.has(map)) { reject("请先在本机导入同一份地图包"); continue; }
+    } else if (!entry || !target.mapRevisions[map]) { reject("当前版本没有这张地图"); continue; }
+    const reason = markProblem(mark) ?? options.packs?.rejected.get(mark);
     if (reason) { reject(reason); continue; }
     const notes: string[] = [];
-    if (oldRevision !== target.mapRevisions[map]) {
-      if (mark.type === "rubble" || mark.bldIdx !== undefined || mark.roof !== undefined || mark.garrison) {
+    if (!packRev && oldRevision !== target.mapRevisions[map]) {
+      if (usesBuilding(mark)) {
         reject("地图版本无法核对，不能沿用旧建筑或驻楼位置"); continue;
       }
       if (mark.route) { reject("地形与道路未核实，需重新规划路线"); continue; }

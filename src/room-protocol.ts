@@ -70,7 +70,7 @@ export async function negotiateRoom(
   const response = await fetch(url.href + "/" + room.id, {
     method: "POST", cache: "no-store", signal, redirect: "error",
     headers: { "content-type": "application/json", "x-room-key": room.key },
-    body: JSON.stringify({ protocol: 2, format: 2, envId, instanceId, scope, replay, create }),
+    body: JSON.stringify({ protocol: 2, format: 2, mapPacks: 1, envId, instanceId, scope, replay, create }),
   });
   const result = await response.json().catch(() => null);
   signal?.throwIfAborted();
@@ -94,6 +94,6 @@ export async function negotiateRoom(
     protocol: 2, format: 2, roomId: room.id, instanceId: result.instanceId,
     documentId: result.documentId, envId, scope, replay: result.replay,
     permission: result.permission, serverUrl: url.href, roomName, cacheKey,
-    protocols: ["ba-sandbox-v2", "k" + room.key, "b" + result.ticket],
+    protocols: ["ba-sandbox-v2", "k" + room.key, "b" + result.ticket, "map-pack-v1"],
   };
 }

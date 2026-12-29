@@ -7,6 +7,7 @@ import sharp from "sharp";
 import { HeightField } from "../src/heightfield.ts";
 import { makeGrid, snapPoint } from "../src/navigation.ts";
 import { decodeGraphs, GraphNavigator } from "../src/game-navigation.ts";
+import { entryCosts } from "./spawns.ts";
 import { command } from "./engine/engagement.ts";
 import { Planner } from "./engine/drill-orders.ts";
 import { ability, assault, doubleClick, dragFacing, fireGate, groundGuns, modes } from "./commands.ts";
@@ -28,8 +29,8 @@ test("deployment uses a detached pair of positions and preserves ids, sides and 
   assert.equal(start[1].pos[0], 20);
 });
 
-test("peninsula exercise supports live intervention, deterministic reset and fixed steps", async () => {
-  const file = name => readFileSync(new URL(`../public/maps/${sampleMap}/${name}`, import.meta.url));
+async function loadMap(slug) {
+  const file = name => readFileSync(new URL(`../public/maps/${slug}/${name}`, import.meta.url));
   const info = JSON.parse(file("map.json"));
   const rgb = await sharp(file("height.png")).removeAlpha().raw().toBuffer();
   const landcover = await sharp(file("landcover.png")).extractChannel(0).raw().toBuffer();
@@ -41,8 +42,28 @@ test("peninsula exercise supports live intervention, deterministic reset and fix
   const roadPatches = new Uint32Array(Uint8Array.from(file("roads.bin")).buffer);
   const grid = makeGrid(info.landcover, landcover, building, roadPatches);
   const hf = new HeightField({ info, height, building, landcover, roadPatches });
-  const graphs = decodeGraphs(Uint8Array.from(gunzipSync(file("navigation.bin"))).buffer, sampleMap, grid);
-  const nav = new GraphNavigator(grid, graphs);
+  const graphs = decodeGraphs(Uint8Array.from(gunzipSync(file("navigation.bin"))).buffer, slug, grid);
+  return { info, grid, hf, main: graphs.main, nav: new GraphNavigator(grid, graphs) };
+}
+
+test("冷港 B 方远端增援按原生路网选入口，不能把未搜完的路线判成不可达", async () => {
+  const { info, hf, main, nav } = await loadMap("cold-harbor");
+  const starts = info.spawns.filter(s => s.team === 1 && s.unit === "ground").map(s => s.p);
+  for (const [label, expected] of [["Bravo", 0], ["Echo", 1]]) {
+    const goal = info.caps.find(cap => cap.label === label).c;
+    const costs = entryCosts(main, starts, goal);
+    assert.ok(costs.every(Number.isFinite), label);
+    assert.equal(costs.indexOf(Math.min(...costs)), expected, label);
+    const start = starts[expected], height = hf.ground(...start);
+    const route = nav.route(start, goal, "fast", cards.get(235).speed, undefined, height - hf.ground(...goal), height);
+    assert.equal(route.source, "roads");
+    assert.deepEqual(route.path[0], start);
+    assert.deepEqual(route.path.at(-1), goal);
+  }
+});
+
+test("peninsula exercise supports live intervention, deterministic reset and fixed steps", async () => {
+  const { grid, hf, nav } = await loadMap(sampleMap);
   const start = await example(cards, grid, async (u, a, end) => {
     const b = snapPoint(end, grid, 18), ground = hf.ground(...a);
     return nav.route(a, b, "move", u.card.speed, undefined, ground - hf.ground(...b), ground);

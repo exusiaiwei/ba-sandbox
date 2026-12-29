@@ -29,12 +29,13 @@ export function entryCosts(graph: Graph, origins: Point[], destination: Point) {
   const nodes = origins.map(nearest), pending = new Set(nodes.filter(i => i >= 0));
   const cost = new Float64Array(x.length).fill(Infinity);
   const closed = new Uint8Array(x.length), q = new Frontier();
+  // A fixed visit budget treated distant entries as disconnected on large maps.
+  // Each node closes at most once, so the graph itself bounds this search.
   cost[goal] = 0;
   q.push(goal, 0);
-  for (let n = 0; pending.size && q.size && n < 80000;) {
+  while (pending.size && q.size) {
     const u = q.pop();
     if (closed[u]) continue;
-    n++;
     closed[u] = 1;
     pending.delete(u);
     for (let e = start[u]; e < start[u+1]; e++) {

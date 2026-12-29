@@ -3,6 +3,7 @@ import type { Room } from "./room";
 import type { Store } from "./store";
 import type { View } from "./view";
 import { element as $ } from "./shell-ui";
+import { retryRoomMap, roomMapTransfer } from "./room-map-pack";
 import "./room-monitor.css";
 
 interface Health {
@@ -41,7 +42,8 @@ export function setupRoomMonitor(store: Store, room: Room, replay: ReplayPlayer,
     const target = scene?.replay;
     const matched = scene?.map && (target ? store.shared?.replayId === target.replayId
       : !store.shared && slug() === scene.map);
-    const transfer = replay.transfer;
+    const mapTransfer = roomMapTransfer(store);
+    const transfer = mapTransfer ?? replay.transfer;
     const phase = !table.ready || store.status !== "connected" ? "connecting"
       : transfer?.step ?? (matched ? "ready" : "loading");
     let drift;
@@ -116,10 +118,11 @@ export function setupRoomMonitor(store: Store, room: Room, replay: ReplayPlayer,
     $("memberScene").textContent = stage + " · " + room.mapName(recording?.mapSlug ?? activity?.map ?? slug());
     $("memberScene").title = recording?.fileName ?? "";
     $("memberSummary").textContent = !store.table.ready ? "等待连接" : synced + " / " + count + " 已同步";
-    retry.hidden = !recording;
+    const mapFailed = roomMapTransfer(store)?.step === "error";
+    retry.hidden = !recording && !mapFailed;
     const mismatch = store.replayVersionMismatch;
-    retry.textContent = mismatch ? "版本不同" : "重新同步";
-    retry.disabled = mismatch || !store.table.ready || !!(replay.transfer && replay.transfer.step !== "error");
+    retry.textContent = mapFailed ? "重试地图" : mismatch ? "版本不同" : "重新同步";
+    retry.disabled = !store.table.ready || (!mapFailed && (mismatch || !!(replay.transfer && replay.transfer.step !== "error")));
     end.hidden = !recording || store.watchingLecture || store.readOnly;
     end.disabled = !store.table.ready;
   }
@@ -158,6 +161,9 @@ export function setupRoomMonitor(store: Store, room: Room, replay: ReplayPlayer,
   document.addEventListener("visibilitychange", sample);
   button.addEventListener("click", sample);
   $("memberRoom").onclick = () => $("roomBtn").click();
-  retry.onclick = () => void replay.followRoom(true);
+  retry.onclick = () => {
+    if (roomMapTransfer(store)?.step === "error") retryRoomMap(store);
+    else void replay.followRoom(true);
+  };
   end.onclick = () => void replay.endRoomReplay();
 }
