@@ -68,6 +68,29 @@ try {
   });
   await page.setViewportSize({ width: 1370, height: 900 });
   await page.waitForFunction(() => sb.view.viewportWidth === 1370 && sb.view.viewportHeight === 900);
+  // 旧版在地平线附近拖几像素就能跨越整张地图，从天空开始拖动还会复用上次的交点。
+  const original = await page.evaluate(() => sb.view.mode);
+  for (const [mode, distance, polar] of [["3d", 30, 1.45], ["3d", 8200, 0.7], ["2d", 24, 0]]) {
+    const { x, y, scale } = await page.evaluate(([mode, distance, polar]) => {
+      const v = sb.view;
+      v.setMode(mode);
+      v.flyTo({ mode, t: [4500, 3000], h: distance, o: [0, distance * Math.cos(polar), distance * Math.sin(polar)] }, true);
+      const half = v.viewportHeight / 2;
+      const horizon = polar ? half * (1 - 1 / (Math.tan(polar) * Math.tan(v.persp.fov * Math.PI / 360))) : 0;
+      return { x: v.viewportWidth / 2, y: horizon > 0 ? Math.ceil(horizon) : half, scale: v.metersPerPixel() };
+    }, [mode, distance, polar]);
+    for (const [button, from, dx, dy] of [["left", y + 3, 0, -3], ["middle", y - 5, 12, 8]]) {
+      const [tx, tz] = await page.evaluate(() => sb.view.getCam().t);
+      await page.mouse.move(x, from);
+      await page.mouse.down({ button });
+      await page.mouse.move(x + dx, from + dy);
+      await page.mouse.up({ button });
+      const [nx, nz] = await page.evaluate(() => sb.view.getCam().t);
+      assert.ok(Math.hypot((nx - tx) / scale + dx, (nz - tz) / scale + dy) < 0.01, mode + " " + button);
+    }
+  }
+  await page.evaluate(mode => { sb.view.setMode(mode); sb.view.fit(); }, original);
+  console.log("低角度近景地平线两侧、远景及 2D 平移通过");
   // 在可交互的地图中心选择一栋可驻守、可摧毁的建筑，避开单位面板。
   const candidates = Array.from({ length: info.buildings.count }, (_, i) => buildings.building(i))
     .filter(b => b?.canEnterNow && b.gameDestructible && buildings.garrisonAt(b.x, b.y)?.idx === b.idx)

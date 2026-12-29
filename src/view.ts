@@ -1,7 +1,7 @@
 // 渲染：一个场景两台相机。世界坐标 X = 地图 x（东），Z = 地图 y（南），Y = 高度。
 // 2D 是正交相机从正上方看（屏幕上方 = 北），3D 是透视相机绕目标点旋转。
 import * as THREE from "three";
-import { MapControls } from "three/examples/jsm/controls/MapControls.js";
+import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 import { renderBuildingShadows, updateSun } from "./sun";
 import { grassTexture, GRASS_FRAG } from "./grass";
@@ -225,7 +225,7 @@ export class View {
   readonly persp = new THREE.PerspectiveCamera(45, 1, 1, 200000);
   /** 标注、占领点等叠加物；scale.y = 垂直夸张 */
   readonly overlay = new THREE.Group();
-  controls!: MapControls;
+  controls!: OrbitControls;
   mode: ViewMode = "2d";
   exag = 1;
   hf: HeightField | null = null;
@@ -330,7 +330,9 @@ export class View {
   private makeControls() {
     const target = this.controls?.target.clone();
     this.controls?.dispose();
-    const c = new MapControls(this.camera, this.canvas);
+    // MapControls 在低俯角用光标射线求水平面交点，拖到地平线时位移会发散。
+    // OrbitControls 按视距把像素增量换算为平移距离，和触控、WASD 同尺度。
+    const c = new OrbitControls(this.camera, this.canvas);
     c.enableDamping = false;
     c.zoomToCursor = true;
     if (this.mode === "2d") {
