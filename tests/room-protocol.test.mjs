@@ -9,6 +9,7 @@ import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { readVarUint } from "lib0/decoding";
+import { createEncoder, toUint8Array, writeVarString, writeVarUint } from "lib0/encoding";
 import { WebsocketProvider } from "y-websocket";
 import * as Y from "yjs";
 import { negotiateRoom, RoomProtocolError } from "../src/room-protocol.ts";
@@ -404,12 +405,8 @@ test("归档超过保留期后撤掉配置切回默认代次，重启也保留�
   assert.equal(await (await fetch(f.origin + url + "/" + fileId, { headers: headers(room) })).text(), body);
 });
 
-async function mapFixture(t, limits) {
+async function tableFixture(t, limits) {
   const f = await fixture(t, limits);
-  const bytes = await readFile(new URL("fixtures/flat.synthetic.bamap", import.meta.url));
-  const { id, slug } = await verifyMapPack(bytes);
-  const signal = AbortSignal.timeout(timeout.timeout);
-  const file = join(f.data, "scenes", "maps", id + ".bamap");
   globalThis.window = globalThis;
   const tables = [];
   t.after(() => {
@@ -426,14 +423,23 @@ async function mapFixture(t, limits) {
     await until(() => table.ready);
     return Object.assign(client, { table, room, binding });
   }
+  return { ...f, origin: () => f.origin, member };
+}
+
+async function mapFixture(t, limits) {
+  const f = await tableFixture(t, limits);
+  const bytes = await readFile(new URL("fixtures/flat.synthetic.bamap", import.meta.url));
+  const { id, slug } = await verifyMapPack(bytes);
+  const signal = AbortSignal.timeout(timeout.timeout);
+  const file = join(f.data, "scenes", "maps", id + ".bamap");
   const upload = (member, body = bytes) => uploadRoomMapPack(member, slug, body, signal);
   const select = member => member.table.change({ action: "map", map: slug, packId: id });
   const download = member => downloadRoomMapPack(member, slug, signal);
   const get = (member, ticket = member.table.mapTicket, room = member.room) =>
-    fetch(f.origin + "/ws/maps/" + room.id + "/" + id, {
+    fetch(f.origin() + "/ws/maps/" + room.id + "/" + id, {
       headers: { ...headers(room), "x-map-ticket": ticket, "if-none-match": '"' + id + '"' },
     });
-  return { ...f, origin: () => f.origin, member, upload, download, select, get, bytes, slug, id, file };
+  return { ...f, upload, download, select, get, bytes, slug, id, file };
 }
 
 test("地图要先验签并由原连接切图，密钥、讲解师、只读权限和版本均受检查", timeout, async t => {
@@ -554,4 +560,157 @@ test("旧版成员可留在内置图，自制图拒绝不兼容的旧页面和�
   assert.deepEqual(persisted.activity.board, { slug: f.slug, id: f.id });
   await host.table.change({ action: "map", map: "black-coast" });
   await f.connect(old);
+});
+
+test("棋局按连接占座、拒绝抢座与过期请求，旧连接和其他房间不接收棋局", timeout, async t => {
+  const f = await tableFixture(t);
+  const a = await f.member(), b = await f.member();
+  const key = randomBytes(16).toString("hex");
+  const other = await f.member({ key, id: createHash("sha256").update(key).digest("hex").slice(0, 32) });
+  const old = await f.connect(a.binding);
+  const legacy = new RoomTable(old.provider);
+  // 旧版 state 不声明棋局能力，返回的旧格式快照对新客户端同样可用。
+  const enc = createEncoder();
+  writeVarUint(enc, 6);
+  writeVarString(enc, JSON.stringify({ action: "state" }));
+  old.provider.ws.send(toUint8Array(enc));
+  await until(() => legacy.ready);
+  await assert.rejects(legacy.chess.act("white", "旧客户端"), /暂不支持/);
+  const players = [a.table.chess, b.table.chess];
+  const result = await Promise.allSettled(players.map(c => c.act("white", "棋手", 0)));
+  assert.equal(result.filter(r => r.status === "fulfilled").length, 1);
+  assert.match(result.find(r => r.status === "rejected").reason.message, /棋局已变化/);
+  const w = players.find(c => c.state.you), spectator = players.find(c => !c.state.you);
+  assert.equal(w.state.you, "w");
+  assert.equal(spectator.state.white, "棋手");
+  await assert.rejects(spectator.act("white", "棋手"), /已有棋手/);
+  await assert.rejects(spectator.act("move", "e2e4"), /执白/);
+  await assert.rejects(spectator.act("restart"), /执白/);
+  await assert.rejects(w.act("black", "重复"), /先离座/);
+  await w.act("move", "e2e4");
+  await until(() => spectator.state.moves.length === 1);
+  await assert.rejects(w.act("restart", undefined, 1), /棋局已变化/);
+  await w.act("restart");
+  assert.deepEqual(w.state.moves, []);
+  await legacy.change({ action: "map", map: "north" });
+  await until(() => a.table.activity.map === "north");
+  assert.equal(legacy.chess.state, undefined);
+  assert.deepEqual(other.table.chess.state, { revision: 0, moves: [] });
+});
+
+async function seatedPair(f) {
+  const white = await f.member(), black = await f.member();
+  const w = white.table.chess, b = black.table.chess;
+  await w.act("white", "小白");
+  await until(() => b.state.white);
+  await b.act("black", "小黑");
+  await until(() => w.state.black);
+  const sync = () => until(() => w.state.revision === b.state.revision);
+  async function play(moves) {
+    for (const move of moves.split(" ")) {
+      await (w.state.moves.length % 2 ? b : w).act("move", move);
+      await sync();
+      assert.equal(w.state.moves.at(-1), move);
+    }
+  }
+  return { white, black, w, b, sync, play };
+}
+
+test("服务端按棋谱校验轮次、王车易位、吃过路兵、升变、将死与重复和棋", timeout, async t => {
+  const f = await tableFixture(t);
+  const { w, b, sync, play } = await seatedPair(f);
+  await assert.rejects(b.act("move", "e7e5"), /等待对方/);
+  for (const move of ["e1g1", "e2e4q", "e2e5", "e4", "0000", "e2e4 "])
+    await assert.rejects(w.act("move", move), /规则|格式/);
+  assert.deepEqual(w.state.moves, []);
+  await play("e2e4 e7e5 g1f3 b8c6 f1c4 g8f6 e1g1");
+  await w.act("restart");
+  await sync();
+  assert.equal(b.state.restart, "w");
+  assert.equal(b.state.moves.length, 7);
+  await assert.rejects(w.act("restart"), /等待对方/);
+  await b.act("restart");
+  await sync();
+  assert.equal(w.state.restart, undefined);
+  assert.deepEqual(w.state.moves, []);
+  await play("e2e4 a7a6 e4e5 d7d5");
+  await b.act("restart");
+  await sync();
+  await play("e5d6");
+  assert.equal(w.state.restart, undefined);
+  await w.act("restart");
+  await sync();
+  await b.act("restart");
+  await sync();
+  await play("a2a4 h7h5 a4a5 h5h4 a5a6 h4h3 a6b7 h3g2");
+  await assert.rejects(w.act("move", "b7a8"), /规则/);
+  await play("b7a8n");
+  await b.act("restart");
+  await sync();
+  await w.act("restart");
+  await sync();
+  await play("f2f3 e7e5 g2g4 d8h4");
+  await assert.rejects(w.act("move", "h2h3"), /结束/);
+  await b.act("restart");
+  await sync();
+  await play("g1f3 g8f6 f3g1 f6g8 g1f3 g8f6 f3g1 f6g8");
+  await assert.rejects(w.act("move", "e2e4"), /结束/);
+  await w.act("restart");
+  await sync();
+  assert.equal(b.state.moves.length, 0);
+});
+
+test("切图与复盘共享同一棋局，走子不动沙盘和时钟，迟到、离座、重连续下及只读", timeout, async t => {
+  const f = await tableFixture(t);
+  const { white, black, w, b, sync, play } = await seatedPair(f);
+  await play("e2e4");
+  await white.table.change({ action: "map", map: "black-coast" });
+  const upload = await fetch(f.origin() + "/ws/replays/" + f.room.id, {
+    method: "POST", headers: headers(f.room), body: "PK" + "0".repeat(64),
+  });
+  const { fileId } = await upload.json();
+  const replay = { replayId: randomUUID(), fileId, envId: envB, mapSlug: "black-coast", mapRevision: "a".repeat(16) };
+  const review = await f.connect(await negotiateRoom(f.room, envA, { instanceId: white.binding.instanceId, replay, create: true }));
+  await white.table.change({ action: "start", replayId: replay.replayId, fileName: "review.zip" });
+  await until(() => review.replay.has("updatedAt"));
+  const late = await f.member(), watch = late.table.chess;
+  assert.deepEqual(watch.state.moves, ["e2e4"]);
+  assert.equal(watch.state.you, undefined);
+  const activity = white.table.activity, undo = new Y.UndoManager(white.marks);
+  const plan = Y.encodeStateAsUpdate(white.doc), timeline = Y.encodeStateAsUpdate(review.doc);
+  let updates = 0, moves = 0;
+  white.table.onChange = () => updates++;
+  w.onChange = () => moves++;
+  white.command(1);
+  await until(() => black.lecture >= 0);
+  await play("e7e5 g1f3");
+  assert.equal(updates, 0);
+  assert.equal(moves, 2);
+  assert.equal(white.table.activity, activity);
+  assert.equal(undo.undoStack.length, 0);
+  assert.deepEqual(Y.encodeStateAsUpdate(white.doc), plan);
+  assert.deepEqual(Y.encodeStateAsUpdate(review.doc), timeline);
+  await white.table.change({ action: "end", replayId: replay.replayId });
+  await until(() => !late.table.activity.replay);
+  await w.act("restart");
+  await sync();
+  await b.act("leave");
+  await until(() => !watch.state.black);
+  assert.equal(watch.state.restart, undefined);
+  await watch.act("black", "替补");
+  await watch.act("move", "b8c6");
+  await until(() => w.state.moves.length === 4);
+  white.provider.disconnect();
+  await until(() => !watch.state.white && !w.state);
+  await assert.rejects(w.act("move", "f1b5"), /未连接/);
+  white.provider.connect();
+  await until(() => w.state?.moves.length === 4);
+  assert.equal(w.state.you, undefined);
+  await w.act("white", "小白");
+  await play("f1b5");
+  await f.policy({ readOnly: true });
+  const reader = await f.member();
+  assert.equal(reader.binding.permission, "read");
+  assert.deepEqual(reader.table.chess.state.moves, ["e2e4", "e7e5", "g1f3", "b8c6", "f1b5"]);
+  await assert.rejects(reader.table.chess.act("black", "只读"), /房间只读/);
 });

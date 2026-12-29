@@ -198,6 +198,7 @@ export class Backdrop {
   private textures: THREE.Texture[] = [];
   private tableY = 0;
   private buildSeq = 0;
+  onChessSet?: (model: THREE.Object3D | null) => void;
 
   constructor(scene: THREE.Scene) {
     scene.add(this.group, this.props);
@@ -212,6 +213,7 @@ export class Backdrop {
     for (const t of this.textures) t.dispose();
     this.textures = [];
     this.group.clear();
+    this.onChessSet?.(null);
     this.props.clear(); // 摆件是共享模板的克隆，不单独释放
   }
 
@@ -350,6 +352,7 @@ export class Backdrop {
         holder.rotation.y = p.rot;
         holder.position.set(p.at[0] * W, 0, p.at[1] * H);
         this.props.add(holder);
+        if (p.key === "chess_set") this.onChessSet?.(o);
       });
     }
   }

@@ -31,6 +31,7 @@ import { Tools } from "./tools";
 import { GridUI } from "./grid-ui";
 import { View, type ViewMode } from "./view";
 import { prefs, savePrefs } from "./preferences";
+import { setupChess } from "./chess/entry";
 import { askLabel, closePopovers, element as $, setupPopovers } from "./shell-ui";
 import { setupEditorControls } from "./editor-controls";
 import { syncFieldColors } from "./mark-colors";
@@ -318,6 +319,9 @@ const { setTool, cancelAction, updateEditingControls, updateUndoButtons } = setu
   store, editor, tools, unitUI, overlay, route, view, replay, chat, room, grid, setMode,
 });
 
+const chess = setupChess(view, backdrop, store, room, reducedMotion, () =>
+  !!hf && !loadingSlug && !replay.active && !replay.loading && !store.watchingLecture
+  && !document.body.classList.contains("combat-open"));
 view.onFrame(() => store.room && room.camera(view.getCam()));
 view.onUserMove(() => {
   room.stopFollow();
@@ -604,7 +608,7 @@ $("fitBtn").onclick = () => {
 };
 
 // 开发模式下暴露给控制台和测试脚本
-if (import.meta.env.DEV) Object.assign(window, { sb: { view, store, editor, minis, tools, overlay, scenery, unitUI, room, replay, setMode, openMap } });
+if (import.meta.env.DEV) Object.assign(window, { sb: { view, chess, store, editor, minis, tools, overlay, scenery, unitUI, room, replay, setMode, openMap } });
 
 // ---------- 启动 ----------
 async function start() {

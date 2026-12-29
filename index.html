@@ -589,6 +589,7 @@
     <section id="hintPanel" class="popover" hidden aria-label="快捷键与操作说明">
       <div class="pop-head">
         <b>快捷键与操作</b>
+        <button id="chessBtn" type="button" class="pill-btn" hidden title="桌角的国际象棋">♞ 下棋</button>
         <button type="button" class="icon pop-close" data-close="hintPanel" aria-label="关闭">×</button>
       </div>
       <div class="hint-grid">
@@ -616,6 +617,28 @@
       </footer>
     </section>
 
+    <dialog id="chessTable" aria-label="国际象棋">
+      <div id="chessSurface"></div>
+      <header class="hud-cluster">
+        <button id="chessWhite" type="button" class="pill-btn"></button>
+        <div class="chess-score" role="status"><b id="chessTurn"></b><small id="chessCaption"></small></div>
+        <button id="chessBlack" type="button" class="pill-btn"></button>
+      </header>
+      <div id="chessPromotion" class="hud-cluster" hidden>
+        <b>升变</b>
+        <button type="button" data-choice="q">后</button><button type="button" data-choice="r">车</button>
+        <button type="button" data-choice="b">象</button><button type="button" data-choice="n">马</button>
+        <button type="button" data-choice="" aria-label="取消">×</button>
+      </div>
+      <footer class="hud-cluster">
+        <button id="chessFlip" type="button" class="pill-btn">翻转</button>
+        <button id="chessUndo" type="button" class="pill-btn">悔棋</button>
+        <button id="chessRestart" type="button" class="pill-btn">重新开局</button>
+        <button id="chessLeave" type="button" class="pill-btn" hidden>离座</button>
+        <i class="sep"></i>
+        <button id="chessBack" type="button" class="pill-btn" autofocus>返回沙盘</button>
+      </footer>
+    </dialog>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

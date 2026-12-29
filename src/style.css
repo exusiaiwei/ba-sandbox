@@ -2409,3 +2409,7 @@ body.replay-mode #gridNotice { bottom: calc(var(--dock-top) + 8px); }
 #planLibrary button { flex: 1 0 auto; }
 #planLibrary div { flex-wrap: wrap; }
 #roomBtn[data-status="obsolete"]::before { background: var(--danger); opacity: 1; }
+
+#stage canvas.chess-near[data-tool="pan"] { cursor: pointer; }
+#chessBtn { margin-left: auto; font-size: 12px; color: var(--accent); }
+body:is(.combat-open, .brief, .replay-mode) #chessBtn { display: none; }

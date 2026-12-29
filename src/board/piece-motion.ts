@@ -12,7 +12,7 @@ const smooth = (t: number) => t * t * (3 - 2 * t);
 const mix = (a: number, b: number, t: number) => a + (b - a) * t;
 
 /** 0 为静止，1 为提起，负值只用来表现轻压。快拖松手时从已显示的高度接续。 */
-function sample(g: Gesture, ms: number) {
+export function samplePieceMotion(g: Pick<Gesture, "phase" | "from">, ms: number) {
   if (g.phase === "pick") {
     if (ms < 36) return mix(g.from, -.16, smooth(ms / 36));
     if (ms < 150) return mix(-.16, 1, 1 - ((150 - ms) / 114) ** 3);
@@ -57,7 +57,7 @@ export class PieceMotion {
     for (const [id, g] of this.gestures) {
       g.start ??= now;
       const age = now - g.start;
-      g.lift = sample(g, age);
+      g.lift = samplePieceMotion(g, age);
       if (g.phase === "land" && age >= 222) this.gestures.delete(id);
       else if (g.phase === "land" || age < 150) moving = true;
     }

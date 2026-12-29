@@ -2,6 +2,7 @@
 // 需要 git、tar、已安装的前端依赖及 Chromium。两版均用临时目录内的生产构建。
 // 一套浏览器存储、同一个回环地址，切换静态目录模拟升级与回退，不启动同步服务。
 import assert from "node:assert/strict";
+import { withChess } from "./upgrade-dependencies.mjs";
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { cpSync, createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -22,12 +23,12 @@ function build() {
   mkdirSync(old);
   mkdirSync(current);
   const archive = join(tmp, "old.tar");
-  // 两版共用依赖。仅允许项目自身的版本号变化，仍逐项核对所有依赖。
+  // 两版共用依赖。保留项目版本号差异，只允许新版新增固定版本的棋局库。
   const previous = JSON.parse(execFileSync("git", ["show", base + ":package-lock.json"]));
   const next = JSON.parse(readFileSync("package-lock.json"));
   previous.version = next.version;
   previous.packages[""].version = next.packages[""].version;
-  assert.deepEqual(previous, next);
+  assert.deepEqual(withChess(previous), next);
   execFileSync("git", ["archive", "-o", archive, base, "--", ...files], { cwd: root });
   execFileSync("tar", ["-xf", archive, "-C", old]);
   for (const file of [...files, "combat", "server/map-pack.mjs"]) cpSync(join(root, file), join(current, file), { recursive: true });

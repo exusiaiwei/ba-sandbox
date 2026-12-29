@@ -1,6 +1,7 @@
 import { readVarString } from "lib0/decoding";
 import { createEncoder, toUint8Array, writeVarString, writeVarUint } from "lib0/encoding";
 import type { WebsocketProvider } from "y-websocket";
+import { RoomChess } from "./room-chess.ts";
 import type { ReplayScope } from "./room-protocol.ts";
 import type { ReplayProgress } from "./replay-controller.ts";
 
@@ -19,6 +20,7 @@ export class RoomTable {
   private pending = new Map<number, (error?: string) => void>();
   private timer?: number;
   private ping?: { id: number; at: number };
+  readonly chess = new RoomChess((op, value, revision) => this.request({ action: "chess", op, value, revision }));
   activity?: Activity;
   // 仅本次规划连接有效，断线即失效。不能写入 Y.Doc、缓存或成员状态。
   mapTicket?: string;
@@ -31,7 +33,7 @@ export class RoomTable {
   constructor(provider: WebsocketProvider) {
     this.provider = provider;
     provider.messageHandlers[MSG_TABLE] = (_, decoder) => {
-      const { id, pong, activity, error, mapTicket } = JSON.parse(readVarString(decoder));
+      const { id, pong, activity, error, mapTicket, chess } = JSON.parse(readVarString(decoder));
       if (pong && this.ping && this.ping.id === id) {
         this.latency = Math.round(performance.now() - this.ping.at);
         this.samples.push(this.latency);
@@ -40,13 +42,15 @@ export class RoomTable {
         this.ping = undefined;
         return;
       }
+      let changed = false;
       if (activity) {
         if (typeof mapTicket === "string") this.mapTicket = mapTicket;
-        const changed = !this.ready || this.activity?.revision !== activity.revision;
+        changed = !this.ready || this.activity?.revision !== activity.revision;
         this.activity = activity;
         this.ready = true;
-        if (changed) this.onChange?.();
       }
+      if (chess) this.chess.receive(chess);
+      if (changed) this.onChange?.();
       this.pending.get(id)?.(error);
     };
   }
@@ -59,7 +63,7 @@ export class RoomTable {
   }
 
   connected() {
-    this.send({ action: "state" });
+    this.send({ action: "state", chess: 1 });
     const check = () => {
       const id = ++this.seq;
       this.ping = { id, at: performance.now() };
@@ -73,6 +77,7 @@ export class RoomTable {
   disconnect() {
     const notify = this.ready;
     this.ready = false;
+    this.chess.receive();
     this.mapTicket = undefined;
     this.samples.length = 0;
     this.latency = this.ping = undefined;
@@ -81,13 +86,17 @@ export class RoomTable {
     if (notify) this.onChange?.();
   }
 
-  async change(action: Action, revision = this.activity?.revision) {
+  change(action: Action, revision = this.activity?.revision) {
+    return this.request({ ...action, revision });
+  }
+
+  private async request(action: object) {
     if (!this.ready || !this.provider.synced || !this.provider.wsconnected) throw new Error("正在连接房间");
     const id = ++this.seq;
     await new Promise<void>((resolve, reject) => {
       const timer = window.setTimeout(() => {
         this.pending.get(id)?.("房间未响应，请重试");
-        if (this.provider.wsconnected) this.send({ action: "state" });
+        if (this.provider.wsconnected) this.send({ action: "state", chess: 1 });
       }, 8000);
       this.pending.set(id, error => {
         window.clearTimeout(timer);
@@ -95,7 +104,7 @@ export class RoomTable {
         if (error) reject(new Error(error));
         else resolve();
       });
-      this.send({ ...action, id, revision });
+      this.send({ ...action, id });
     });
   }
 }

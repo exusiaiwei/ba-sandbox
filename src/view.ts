@@ -284,17 +284,29 @@ export class View {
       this.dirty = false;
       this.updateClipping();
       const day = this.mode === "3d" && this.uniforms?.uBase.value === 0;
-      updateSun(this.sun, this.controls.target, this.viewSpan(), this.shadows, day, this.shadowCenter, this.shadowRadius);
-      for (const f of this.beforeHooks) f();
-      const shadow = this.sun.shadow;
-      if (!shadow.autoUpdate && shadow.needsUpdate) {
-        renderBuildingShadows(this.scene, () => this.renderer.render(this.scene, this.camera));
+      if (this.detail) {
+        for (const f of this.beforeHooks) f();
+        this.renderer.render(this.detail.scene, this.detail.camera);
       } else {
-        this.renderer.render(this.scene, this.camera);
+        updateSun(this.sun, this.controls.target, this.viewSpan(), this.shadows, day, this.shadowCenter, this.shadowRadius);
+        for (const f of this.beforeHooks) f();
+        const shadow = this.sun.shadow;
+        if (!shadow.autoUpdate && shadow.needsUpdate) {
+          renderBuildingShadows(this.scene, () => this.renderer.render(this.scene, this.camera));
+        } else {
+          this.renderer.render(this.scene, this.camera);
+        }
       }
       for (const f of this.frameHooks) f();
     };
     loop();
+  }
+
+  // 桌边特写只替换本机渲染镜头，规划视角和房间广播不受影响。
+  private detail?: { camera: THREE.Camera; scene: THREE.Scene };
+  setDetail(detail?: View["detail"]) {
+    this.detail = detail;
+    this.invalidateShadows();
   }
 
   get camera(): THREE.Camera {

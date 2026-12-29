@@ -1,0 +1,66 @@
+body.chess-open > :not(#stage, #chessTable),
+body.chess-open #stage > :not(canvas) { visibility: hidden !important; }
+#chessTable {
+  position: fixed;
+  inset: 0;
+  width: 100%; height: 100%;
+  max-width: none; max-height: none;
+  padding: 0; margin: 0; border: 0;
+  background: transparent;
+  color: var(--text);
+  overflow: hidden;
+  user-select: none;
+}
+#chessTable::backdrop {
+  background: radial-gradient(ellipse at center, transparent 47%, rgba(12, 14, 12, .48));
+}
+#chessSurface {
+  position: absolute;
+  inset: 0;
+  touch-action: none;
+}
+#chessTable .hud-cluster {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  white-space: nowrap;
+  max-width: calc(100vw - 8px);
+}
+#chessTable header { top: 14px; padding: 6px 10px; }
+#chessTable footer { bottom: 14px; }
+#chessTable .chess-score {
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  min-width: 154px;
+  padding-inline: 8px;
+}
+#chessTurn { color: var(--accent); font-size: 14px; }
+#chessCaption { display: block; font-size: 11px; color: var(--muted); line-height: 16px; }
+#chessBack, #chessTable header .turn { color: var(--accent); }
+#chessTable header button { max-width: 20vw; display: block; overflow: hidden; text-overflow: ellipsis; }
+#chessTable header button:disabled { opacity: 1; background: transparent; border-color: transparent; }
+#chessTable header button::before {
+  content: "";
+  display: inline-block;
+  vertical-align: middle;
+  width: 11px; height: 11px;
+  margin-right: 7px;
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 1px #ffffff38;
+}
+#chessTable header button.turn::before { outline: 1px solid var(--accent); outline-offset: 2px; }
+#chessWhite::before { background: #f0dfc4; }
+#chessBlack::before { background: #271d19; }
+#chessPromotion { top: 48%; padding: 10px; gap: 7px; color: var(--accent); }
+#chessPromotion button { min-width: 34px; }
+@media (max-width: 510px) {
+  #chessTable header { padding-inline: 4px; }
+  #chessTable header button { max-width: 24vw; }
+  #chessTable .chess-score { min-width: 120px; padding: 0; }
+  #chessTable .hud-cluster button { padding-inline: 5px; font-size: 12px; }
+  #chessTable footer { gap: 2px; }
+}
+@media (max-height: 530px) {
+  #chessTable header { top: 3px; padding-block: 2px; }
+  #chessTable footer { bottom: 3px; padding-block: 2px; }
+}

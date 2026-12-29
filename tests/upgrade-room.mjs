@@ -3,6 +3,7 @@
 // 需本地有 a76279c 历史，不加入浅克隆 CI。使用合成录像、独立数据目录和系统分配的回环端口。
 // 用与两代网页相同的 y-websocket 客户端模拟标签页断线和积压更新。网页与 IndexedDB 另测。
 import assert from "node:assert/strict";
+import { withChess } from "./upgrade-dependencies.mjs";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
@@ -75,9 +76,9 @@ test("同一房间链接及 DATA_DIR 经旧版、升级、回退、再升级与�
     await rm(tmp, { recursive: true, force: true });
   });
 
-  // 旧进程直接运行历史源码。仅当锁文件相同才共用已安装的服务端依赖。
+  // 旧进程直接运行历史源码。除新版新增的棋局库外，服务端锁文件必须保持一致。
   const previous = file => execFileSync("git", ["show", baseline + ":server/" + file]);
-  assert.deepEqual(previous("package-lock.json"), await readFile("server/package-lock.json"));
+  assert.deepEqual(withChess(JSON.parse(previous("package-lock.json"))), JSON.parse(await readFile("server/package-lock.json")));
   await writeFile(old, previous("server.mjs"));
   await symlink(resolve("server/node_modules"), join(tmp, "node_modules"), "junction");
 

@@ -9,6 +9,7 @@
     "start": "node server.mjs"
   },
   "dependencies": {
+    "chess.js": "1.4.0",
     "lib0": "^0.2.119",
     "ws": "^8.22.0",
     "y-protocols": "^1.0.7",

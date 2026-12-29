@@ -13,6 +13,7 @@ import path from "node:path";
 import { WebSocketServer } from "ws";
 import { RoomDirectory, storageId } from "./room-directory.mjs";
 import { RoomMaps, sendRoomFile } from "./room-files.mjs";
+import { RoomChess } from "./room-chess.mjs";
 import * as Y from "yjs";
 import * as syncProtocol from "y-protocols/sync";
 import * as awarenessProtocol from "y-protocols/awareness";
@@ -261,6 +262,14 @@ class Room {
     for (const peer of this.conns.keys()) if (peer.chatTimes) send(peer, frame);
   }
 
+  sendChess(sender, id) {
+    for (const peer of this.conns.keys()) {
+      if (peer.chessClient) send(peer, jsonFrame({
+        chess: this.chess.state(peer), id: peer === sender ? id : undefined,
+      }, MSG_TABLE));
+    }
+  }
+
   // 桌面变更走常驻的规划连接。不能让旧缓存、迟到的上传或批注文档抢走当前桌面。
   receiveTable(ws, request) {
     const { action, id, revision, replayId, map } = request;
@@ -272,7 +281,19 @@ class Room {
     if (action === "state") {
       ws.tableClient = true;
       ws.mapTicket ??= crypto.randomBytes(16).toString("hex");
-      return reply({ activity: tableState(current), mapTicket: ws.mapTicket });
+      // 只向主动订阅的规划客户端发送棋局。旧服务会忽略 state 请求里的新字段。
+      if (request.chess === 1) {
+        this.chess ??= new RoomChess();
+        ws.chessClient = true;
+      }
+      return reply({ activity: tableState(current), mapTicket: ws.mapTicket,
+        chess: ws.chessClient ? this.chess.state(ws) : undefined });
+    }
+    if (action === "chess") {
+      if (!ws.chessClient) return reply({ error: "请先连接棋局" });
+      const error = this.writable(ws) ? this.chess.act(ws, request) : "房间只读";
+      if (error) return reply({ error, chess: this.chess.state(ws) });
+      return this.sendChess(ws, id);
     }
     const reject = error => reply({ error, activity: tableState(current) });
     if (!ws.tableClient || !this.writable(ws)) return reject("房间只读");
@@ -394,6 +415,7 @@ class Room {
   leave(ws) {
     const ids = this.conns.get(ws);
     this.conns.delete(ws);
+    if (this.chess?.leave(ws)) this.sendChess();
     if (this.lecturer?.ws === ws) {
       this.lecturer = null;
       this.sendLectureState();

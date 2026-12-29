@@ -16,6 +16,7 @@
     "package": "scripts/package.sh"
   },
   "dependencies": {
+    "chess.js": "1.4.0",
     "lib0": "^0.2.119",
     "milsymbol": "^3.0.4",
     "three": "^0.186.1",

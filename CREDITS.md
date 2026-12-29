@@ -36,3 +36,5 @@
 
 北约军标由 [milsymbol](https://github.com/spatialillusions/milsymbol)（MIT）生成。
 游戏单位标牌（public/game/）从本机游戏提取，只用于自己部署的版本，不在仓库里分发。
+
+国际象棋走法校验使用 [chess.js](https://github.com/jhlywa/chess.js)，[BSD-2-Clause](public/licenses/chess.js.txt)。
