@@ -30,7 +30,13 @@ jobs:
       - run: npm ci
       - run: npm ci --prefix server
       - run: npm test
+      - run: npm run test:combat
       - run: npm run build
+      - name: Verify the stable and Beta entry points
+        run: |
+          node scripts/check-channel.mjs stable
+          VITE_ENABLE_COMBAT=1 npm run build
+          node scripts/check-channel.mjs beta
       - name: Validate nginx configuration
         run: docker run --rm --add-host=sync:127.0.0.1 -v "$PWD/deploy/nginx.conf:/etc/nginx/conf.d/default.conf:ro" nginx:1.27-alpine nginx -t
 
@@ -76,6 +82,8 @@ jobs:
         with:
           context: .
           file: Dockerfile.web
+          build-args: |
+            VITE_ENABLE_COMBAT=${{ github.ref == 'refs/heads/beta' && '1' || '0' }}
           platforms: linux/amd64,linux/arm64
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}

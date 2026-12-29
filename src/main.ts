@@ -1,3 +1,4 @@
+import { orderIconSvg } from "./game-icons";
 import { setupReleaseNotes } from "./shell/release-notes";
 import { setupPlans } from "./plan-ui";
 import "./style.css";
@@ -10,7 +11,7 @@ import { loadSiteEnvironment, type Environment } from "./environment";
 import { Scenery, loadScenery } from "./scenery";
 import { Backdrop } from "./backdrop";
 import { UnitUI } from "./unitui";
-import { Minis } from "./minis";
+import { Minis, type MiniMark } from "./minis";
 import { parseRoomKey, Room } from "./room";
 import { RoomChat } from "./chat";
 import { iconMode, iconPalette, initIcons, setIconMode, setIconPalette, supportsIcons, type IconMode, type IconPalette } from "./icons";
@@ -68,7 +69,7 @@ const tools = new Tools(view, overlay, editor, {
     grid.updatePoint(p);
     room.cursor(p);
   },
-  askLabel: (x, y, text) => askLabel(view, x, y, text),
+  askLabel: (x, y, text) => exitPreview ? Promise.resolve(null) : askLabel(view, x, y, text),
   pendingUnit: () => unitUI.pendingUnit(),
   snapUnit: (uid, p) => unitUI.snapById(uid, p),
   placedUnit: (id, keep) => unitUI.placed(id, keep),
@@ -312,7 +313,10 @@ room.onRoomChange = () => {
   view.requestRender(); // 渲染一帧，把自己的镜头广播出去，别人才能跟随
 };
 
+let exitPreview: (() => void) | undefined;
+let refreshPreview: ((what: "view" | "icons") => void) | undefined;
 function redrawMarks() {
+  if (exitPreview) return;
   if (slug) {
     const list = editor.forMap(slug);
     if (hf && !replay.active) {
@@ -329,6 +333,7 @@ function redrawMarks() {
 editor.onChange(redrawMarks);
 
 function switchReplay(active: boolean, back?: ReturnType<typeof bookmark>) {
+  exitPreview?.();
   closePopovers("memberPanel");
   grid.reset();
   view.stopFlight();
@@ -428,7 +433,8 @@ function setMode(m: ViewMode, byFollow = false) {
   route.render();
   tools.redrawMeasure();
   replay.refresh3D();
-  if (!replay.active) savePrefs({ view: m });
+  refreshPreview?.("view");
+  if (!replay.active && !exitPreview) savePrefs({ view: m });
   writeHash();
 }
 
@@ -503,6 +509,7 @@ async function start() {
     savePrefs({ icons: iconMode, iconPalette });
     unitUI.refresh();
     replay.refreshIcons();
+    refreshPreview?.("icons");
     overlay.refreshAppearance();
     view.requestRender();
   };
@@ -531,13 +538,14 @@ async function start() {
     const appearance = bindAppearance({
       refreshEffects() {
         replay.refreshEffects();
+        refreshPreview?.("view");
         view.requestRender();
       },
       refreshBoard(finishChanged, paletteChanged) {
         if (finishChanged) overlay.planFinish = undefined;
         if (paletteChanged) {
           overlay.refresh();
-          minis.sync(editor.forMap(slug));
+          if (!exitPreview) minis.sync(editor.forMap(slug));
           tools.syncInput();
           replay.refreshPalette();
         } else {
@@ -545,6 +553,7 @@ async function start() {
           if (finishChanged) replay.refreshIcons();
           else replay.refreshAppearance();
         }
+        refreshPreview?.("icons");
         if (finishChanged) syncReplayEnamel();
         if (paletteChanged || finishChanged) unitUI.refresh();
         view.requestRender();
@@ -576,6 +585,7 @@ async function start() {
 
 addEventListener("hashchange", () => {
   const h = readHash();
+  exitPreview?.();
   if (h.room && h.room !== store.room?.key) room.join(h.room);
   if (!store.room && !h.room && h.map && h.map !== slug && !replay.locked) {
     replay.cancelLoad();
@@ -585,8 +595,118 @@ addEventListener("hashchange", () => {
   if (h.view && h.view !== view.mode) setMode(h.view);
 });
 
-start().catch((err) => {
+const ready = start();
+ready.catch((err) => {
   console.error(err);
   $("loading").hidden = false;
   $("loading").textContent = `启动失败：${(err as Error).message}`;
 });
+
+// 本机预览只借用当前地图和兵模层。原始标注、房间和撤销栈仍由编辑器持有。
+export const localBoard = (import.meta.env.DEV || import.meta.env.VITE_ENABLE_COMBAT === "1") ? {
+  scenery,
+  get environment() { return site; },
+  get local() { return !store.room && !replay.active && !replay.loading && !loadingSlug; },
+  capture: () => editor.capture(),
+  snapshot: () => editor.planning.observe(),
+  onChange: (fn: () => void) => editor.onChange(fn),
+  onSwitch: (fn: () => void) => editor.onTargetChange(fn),
+  ready, view, setMode,
+
+  beginPreview(onExit: () => void) {
+    if (loadingSlug || !hf || !readySlug || readySlug !== slug) throw new Error("请等待地图加载完成");
+    if (exitPreview) throw new Error("请先退出当前预览");
+    if (replay.active || replay.loading || store.room) throw new Error("请先退出回放或房间，再在本地沙盘试演");
+    const marks = editor.planning.fork(crypto.randomUUID()).observe().marks.slice();
+    if (!editor.writable) throw new Error("请先返回本机规划");
+    const back = bookmark(), current = editor.capture();
+    view.stopFlight();
+    grid.reset();
+    plans?.cancel();
+    tools.clearMeasure();
+    overlay.motion.clear();
+    const previous = { marks: minis.marks, roof: minis.effectiveRoof };
+    $("labelInput").querySelector("input")?.blur();
+    const models = new Map<string, MiniMark>();
+    setTool("pan");
+    unitUI.cancelGesture();
+    unitUI.gesturesEnabled = false;
+    unitUI.select(null);
+    const background = marks.filter(m => m.type !== "unit" && m.type !== "supply");
+    overlay.setMarks(background);
+    exitPreview = onExit;
+    store.setSceneFrozen(true);
+    minis.marks = models;
+    minis.effectiveRoof = null;
+    minis.sync([]);
+    return {
+      map: slug, hf, marks, selected: back.selected,
+      onRefresh(fn: NonNullable<typeof refreshPreview>) { refreshPreview = fn; },
+      library: unitUI.setPicker.bind(unitUI),
+      showEffects(effects: Mark[]) { overlay.setMarks([...background,...effects]); },
+      showSight: overlay.showReplayUnit.bind(overlay),
+      clearSight: () => overlay.clearSelection(),
+      garrisonAt: (p: [number, number]) => scenery.garrisonAt(...p),
+      pickBuilding(x: number, y: number) {
+        const hit = scenery.pickBuilding(view.camera, x * 2 / view.canvas.clientWidth - 1,
+          1 - y * 2 / view.canvas.clientHeight);
+        if (hit) return hit;
+        const p = view.pick(x, y);
+        return p && scenery.findBuilding(...p, 1, { includeNonEnterable: true, includeDestroyed: true });
+      },
+      topOf: (mark: MiniMark) => minis.topOf(mark),
+      show(units: MiniMark[]) {
+        models.clear();
+        for (const m of units) models.set(m.id, m);
+        minis.sync(units);
+      },
+      close() {
+        closePopovers();
+        unitUI.setPicker(null);
+        unitUI.gesturesEnabled = true;
+        refreshPreview = undefined;
+        exitPreview = undefined;
+        store.setSceneFrozen(editor.privateReplay);
+        overlay.clearSelection();
+        minis.marks = previous.marks;
+        minis.effectiveRoof = previous.roof;
+        minis.setVisible($<HTMLInputElement>("lyMinis").checked);
+        redrawMarks();
+        tools.syncInput();
+        if (current() && view.hf === this.hf && !replay.active) restoreBookmark(back);
+      },
+    };
+  },
+} : undefined;
+
+
+// 只有本机规划可进入。按需加载，普通构建会整体裁掉入口和推演资源。
+if (localBoard && (import.meta.env.DEV || import.meta.env.VITE_ENABLE_COMBAT === "1")) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.id = "combatEntry";
+  button.className = "pill-btn";
+  button.setAttribute("aria-label", "战斗模拟");
+  button.title = "用当前部署在本机推演";
+  button.innerHTML = orderIconSvg("attack", 16) + "<span>战斗模拟</span>";
+  const syncEntry = () => { button.hidden = !!store.room || replay.active; };
+  store.onRoomChange(syncEntry);
+  editor.onTargetChange(syncEntry);
+  button.onclick = async () => {
+    if (!localBoard.local || exitPreview || button.disabled) return;
+    const current = editor.capture();
+    button.disabled = true;
+    button.title = "用当前部署在本机推演";
+    try {
+      const { enter } = await import("../combat/start");
+      if (current() && localBoard.local) await enter();
+    } catch (error) {
+      console.error(error);
+      button.title = "战斗模拟加载失败，点击重试";
+    } finally { button.disabled = false; }
+  };
+  void ready.then(() => {
+    syncEntry();
+    $("replayBtn").after(button);
+  }, () => {});
+}

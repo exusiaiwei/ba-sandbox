@@ -291,12 +291,13 @@ export class Overlay {
       preset: ViewshedPreset;
       fast?: boolean;
       ignoreFootprints?: readonly RubbleFootprint[];
+      extraSmokes?: ViewshedOptions["extraSmokes"];
     },
   ) {
     this.selected = null;
     if (!this.hf) return this.clearSelection();
     this.drawSelection(u, pos, colorHex, opts.rings, opts.preset, opts.fast ?? false,
-      opts.viewshed ? { eye, inBuilding, footprints: opts.ignoreFootprints } : undefined);
+      opts.viewshed ? { eye, inBuilding, footprints: opts.ignoreFootprints } : undefined, opts.extraSmokes);
   }
 
   clearSelection() {
@@ -828,8 +829,9 @@ export class Overlay {
 
   // 拖动与回放共用。位置、眼高和遮挡每次重算，同一组圈保留 GPU 资源和标签。
   private drawSelection(u: UnitDef, c: [number, number], color: string, showRings: boolean,
-    preset: ViewshedPreset, fast: boolean, obs?: PlanningObserver) {
+    preset: ViewshedPreset, fast: boolean, obs?: PlanningObserver, extraSmokes?: ViewshedOptions["extraSmokes"]) {
     const vs = obs && this.viewshedParams(u, preset, obs.inBuilding, fast, obs.footprints);
+    if (vs && extraSmokes) vs.opts.extraSmokes = extraSmokes;
     const rings = showRings ? unitRings(u) : [];
     const shape = JSON.stringify([this.view.mode, rings, !!vs && vs.optics > 0]);
     if (this.selectionShape !== shape) {

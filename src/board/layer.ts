@@ -1,5 +1,5 @@
 import { getAppearance } from "../appearance.ts";
-import { MAN_ICON_SVG } from "../plate-hud.ts";
+import { MAN_ICON_SVG, ROOF_CQC_ICON_SVG, ROOF_EXIT_ICON_SVG } from "../plate-hud.ts";
 import { layoutRoof, roofNames } from "./layout.ts";
 import type { Piece } from "./renderer.ts";
 
@@ -18,6 +18,8 @@ export interface RoofMember<Id> extends Placed<Id> {
   ghost?: boolean;
   firing?: boolean;
   alert?: boolean;
+  contested?: boolean;
+  leaving?: boolean;
 }
 
 interface RoofBadge {
@@ -40,7 +42,24 @@ export class BoardLayer<Id extends string | number> {
   private hovered: string | null = null;
   private timer?: number;
 
-  constructor(private root: HTMLElement, redraw: () => void) {
+  /** 画布上由宿主做拾取时，将指针对应的成员交给同一套驻楼展开逻辑。 */
+  hover(key?: string) {
+    if (key) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+      if (this.hovered === key) return;
+      this.hovered = key;
+      this.redraw();
+    } else if (this.hovered && this.timer === undefined) {
+      this.timer = window.setTimeout(() => {
+        this.timer = undefined;
+        this.hovered = null;
+        this.redraw();
+      }, 220);
+    }
+  }
+
+  constructor(private root: HTMLElement, private redraw: () => void) {
     const roofKey = (target: EventTarget | null) =>
       target instanceof Element ? target.closest<HTMLElement>("[data-roof-key]")?.dataset.roofKey : undefined;
     root.addEventListener("pointerdown", e => {
@@ -50,23 +69,14 @@ export class BoardLayer<Id extends string | number> {
       e.preventDefault();
       e.stopPropagation();
       if (!this.pinned.delete(key)) this.pinned.add(key);
-      redraw();
+      this.redraw();
     });
     root.addEventListener("pointerover", e => {
       const key = roofKey(e.target);
-      if (!key) return;
-      clearTimeout(this.timer);
-      if (this.hovered === key) return;
-      this.hovered = key;
-      redraw();
+      if (key) this.hover(key);
     });
     root.addEventListener("pointerout", e => {
-      if (!this.hovered || roofKey(e.relatedTarget) === this.hovered) return;
-      clearTimeout(this.timer);
-      this.timer = window.setTimeout(() => {
-        this.hovered = null;
-        redraw();
-      }, 220);
+      if (!roofKey(e.relatedTarget)) this.hover();
     });
   }
 
@@ -78,6 +88,7 @@ export class BoardLayer<Id extends string | number> {
     this.pinned.clear();
     this.hovered = null;
     clearTimeout(this.timer);
+    this.timer = undefined;
   }
 
   beginFrame() {
@@ -205,11 +216,16 @@ export class BoardLayer<Id extends string | number> {
     pill.classList.toggle("has-alert", folded && items.some((it, i) => i !== 0 && it.alert));
     const men = items.reduce((sum, it) => sum + it.men, 0);
     const max = items.reduce((sum, it) => sum + (it.maxMen ?? 0), 0);
-    const signature = `${items.length}|${men}|${max}`;
+    const cqc = items.some(it => it.contested);
+    const leaving = items.some(it => it.leaving);
+    const signature = `${items.length}|${men}|${max}|${cqc}|${leaving}`;
     if (signature === badge.signature) return;
     badge.signature = signature;
     const count = `<b>×${items.length}</b>`;
-    pill.innerHTML = men || max ? `${stack ? count + "<i></i>" : ""}<span>${MAN_ICON_SVG}${men}</span>` : count;
+    el.classList.toggle("contested", cqc);
+    const states = (cqc ? '<i class="roof-cqc">' + ROOF_CQC_ICON_SVG + '</i>' : "")
+      + (leaving ? '<i class="roof-cqc">' + ROOF_EXIT_ICON_SVG + '</i>' : "");
+    pill.innerHTML = states + (men || max ? `${stack ? count + "<i></i>" : ""}<span>${MAN_ICON_SVG}${men}</span>` : count);
     pill.title = `同楼 ${items.length} 队` + (men || max ? ` · 总兵力 ${men}${max ? "/" + max : ""} 人` : "")
       + (stack ? " · 悬停展开，点击固定/收起" : "");
   }

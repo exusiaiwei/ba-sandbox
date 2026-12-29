@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "channel": "release",
+  "gameVersion": "1.5.0.1",
+  "rulesId": "ba-vision/1",
+  "rulesRevision": "02fd6587394c96c5",
+  "unitsSha256": "d14ee8b57098dfbe2fd266cfc93a477bc354d8ed229815fb6ddd47755af60194",
+  "catalogSha256": "092fc9a62026981f94b6fcd8a190b51bd1e5617427cfca14704b8564c4d384d4",
+  "cardsSha256": "954d81d2020149abce4c0142553b82587ca9b8851dd15b7790dfede0734b870a"
+}

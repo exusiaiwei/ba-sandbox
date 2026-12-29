@@ -2,7 +2,9 @@ import { createHash } from "node:crypto";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { dirname, relative, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { defineConfig } from "vite";
+import { defineConfig, loadEnv } from "vite";
+import { createUnitCatalog } from "./src/units.ts";
+import { verifyCombat } from "./combat/binding.ts";
 import { SITE_PROFILE, type SiteManifest } from "./src/environment.ts";
 import type { MapEntry, MapInfo } from "./src/maps.ts";
 import { DEFAULT_VISION_RULES } from "./src/vision-rules.ts";
@@ -81,10 +83,21 @@ function siteData() {
 }
 
 // base 用相对路径，GitHub Pages 子路径和自己的服务器都能直接放
-export default defineConfig(() => ({
-  define: siteData(),
-  base: "./",
-  build: { target: "es2022", chunkSizeWarningLimit: 1500 },
-  // 开发时 /ws 转给本机的同步服务（cd server && npm start），同时支持 HTTP（/ws/lobby、/ws/replays）与 WebSocket
-  server: { port: 5180, proxy: { "/ws": { target: "http://127.0.0.1:1234", ws: true } } },
-}));
+export default defineConfig((env) => {
+  const define = siteData();
+  const enabled = env && (env.command === "serve" || loadEnv(env.mode, root, "VITE_").VITE_ENABLE_COMBAT === "1");
+  return {
+    define,
+    plugins: enabled ? [{
+      name: "check-combat-data",
+      async buildStart() {
+        const cardBytes = new Uint8Array(readFileSync(join(root, "combat/data/cards.json"))).buffer;
+        await verifyCombat(JSON.parse(define.__SITE_ENVIRONMENT__), createUnitCatalog(json("units.json")), cardBytes);
+      },
+    }] : [],
+    base: "./",
+    build: { target: "es2022", chunkSizeWarningLimit: 1500 },
+    // 开发时 /ws 转给本机的同步服务（cd server && npm start），同时支持 HTTP（/ws/lobby、/ws/replays）与 WebSocket
+    server: { port: 5180, proxy: { "/ws": { target: "http://127.0.0.1:1234", ws: true } } },
+  };
+});

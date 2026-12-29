@@ -15,6 +15,8 @@ export interface CruiseAmmo {
   guidance: number;
   turn: number;
   margin: number;
+  diveAngle?: number;
+  clearance?: number;
 }
 export interface CruiseShot {
   plane: AirLaunch;
@@ -45,15 +47,15 @@ export function launchHeight(plane: AirLaunch, low: boolean) {
 
 // MissilesHelper.CalculateCruiseDiveStartDistance。高差较小时只走转弯圆弧。
 // 客户端额外直线段的分母调用 atan，输入为弧度。
-function diveStart(speed: number, turn: number, up: number, drop: number) {
+function diveStart(speed: number, turn: number, up: number, drop: number, dive: number) {
   const radius = speed / turn;
   const cos = Math.sqrt(Math.max(0, 1 - up * up));
-  const arcDrop = radius * (cos - Math.cos(DIVE));
+  const arcDrop = radius * (cos - Math.cos(dive));
   if (arcDrop > drop) {
     const endCos = Math.min(1, cos - drop / radius);
     return Math.abs(radius * (Math.sqrt(Math.max(0, 1 - endCos * endCos)) + up));
   }
-  return Math.abs(radius * (Math.sin(DIVE) + up) + (drop - arcDrop) / Math.atan(DIVE));
+  return Math.abs(radius * (Math.sin(dive) + up) + (drop - arcDrop) / Math.atan(dive));
 }
 
 // EcsLoader 会把长帧切成不超过 1/30 秒的小步。控制器的差分项按帧更新，
@@ -69,17 +71,30 @@ export function cruiseTime(ammo: CruiseAmmo, distance: number, shot: CruiseShot)
   return { seconds, min, max };
 }
 
-function simulate(ammo: CruiseAmmo, distance: number, shot: CruiseShot, dt: number): number | null {
+// The combat preview needs the same path as the range calculator, including
+// terrain collisions. Sample once at launch, in the shot's local axes.
+export function cruiseTrack(ammo: CruiseAmmo, distance: number, shot: CruiseShot, altitude: number) {
+  const path: [number, number, number][] = [[0, 0, altitude]];
+  const arrival = simulate(ammo, distance, shot, FRAME, path);
+  if (arrival !== null) path.push([distance, 0, shot.ground(distance, 0)]);
+  return { path, frame: FRAME, arrival };
+}
+
+function simulate(ammo: CruiseAmmo, distance: number, shot: CruiseShot, dt: number,
+  path?: [number, number, number][]): number | null {
   const { plane, low, boost, heading, ground } = shot;
   const aircraft = boost && plane.boost > 0 ? plane.boost : plane.speed;
   if (!(distance > 0 && aircraft > 0 && ammo.turn > 0 && ammo.top > 0 && ammo.accel > 0 &&
       ammo.burn > 0 && ammo.ignition >= 0 && ammo.guidance >= 0 &&
       Math.abs(heading) <= ammo.margin && Number.isFinite(plane.highRatio))) return null;
   const turn = ammo.turn * RAD;
+  // MissileGuidanceSystem takes the nonzero per-round overrides first.
+  const dive = ammo.diveAngle ? ammo.diveAngle * RAD : DIVE;
+  const clearance = ammo.clearance || CLEARANCE;
   const angleStep = turn * dt;
   const sinStep = Math.sin(angleStep), cosStep = Math.cos(angleStep);
   const target = ground(distance, 0);
-  let x = 0, y = 0, z = ground(0, 0) + launchHeight(plane, low);
+  let x = 0, y = 0, z = path?.[0][2] ?? ground(0, 0) + launchHeight(plane, low);
   let fx = Math.cos(heading * RAD), fy = Math.sin(heading * RAD), fz = 0;
   // GetShellMuzzleSpeed 叠加载机沿挂架方向的速度，按平飞、前向挂架计算。
   let speed = aircraft + ammo.velocity;
@@ -108,13 +123,13 @@ function simulate(ammo: CruiseAmmo, distance: number, shot: CruiseShot, dt: numb
     const horizontal = Math.hypot(dx, dy);
     if (t >= ammo.guidance && horizontal > 0) {
       let tx = dx, ty = dy, tz = dz;
-      if (horizontal > diveStart(speed, turn, fz, -dz)) {
+      if (horizontal > diveStart(speed, turn, fz, -dz, dive)) {
         tx /= horizontal;
         ty /= horizontal;
         let rise = 0, fall = 0;
         for (let i = 1; i < WEIGHTS.length; i++) {
           const ahead = speed * i / WEIGHTS.length;
-          const error = (ground(x + tx * ahead, y + ty * ahead) + CLEARANCE - z) * WEIGHTS[i];
+          const error = (ground(x + tx * ahead, y + ty * ahead) + clearance - z) * WEIGHTS[i];
           rise = Math.max(rise, error);
           fall = Math.min(fall, error);
         }
@@ -155,7 +170,9 @@ function simulate(ammo: CruiseAmmo, distance: number, shot: CruiseShot, dt: numb
     x += fx * step;
     y += fy * step;
     z += fz * step;
-    if (!Number.isFinite(x + y + z) || z < ground(x, y)) return null;
+    if (!Number.isFinite(x + y + z)) return null;
+    path?.push([x, y, z]);
+    if (z < ground(x, y)) return null;
   }
   return null;
 }

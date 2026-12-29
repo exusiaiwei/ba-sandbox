@@ -14,6 +14,9 @@ import type { Mark } from "./scene-contract.ts";
 import type { UnitCatalog, UnitDef } from "./units";
 import type { View } from "./view";
 
+/** 只读绘制姿态，不把逐帧状态写进规划标记。 */
+export type MiniMark = Mark & { liveAltitude?: number; liveBank?: number; livePitch?: number };
+
 interface ModelInfo {
   file: string;
   kind: "unit" | "prop";
@@ -229,7 +232,7 @@ export class Minis {
       // 固定大小：真实车长 × 放大倍数，不随镜头远近变化
       const s = mini.len * this.scale;
       const g = hf.meshHeight(x, y) * e;
-      const alt = altitudeOf(u, m, hf);
+      const alt = m.liveAltitude ?? altitudeOf(u, m, hf);
       let top = g;
       const roof = this.effectiveRoof ? this.effectiveRoof(m) : (m.roof ?? 0);
       if (u.type === "Infantry" && (m.garrison ?? true)) top += roof;
@@ -240,7 +243,7 @@ export class Minis {
       // 只抬模型本体。底座、空中投影、名牌和眼高沿用真实落点。
       const lift = maxLift ? Math.max(0, this.lift?.(id) ?? 0) : 0;
       mini.body.position.y = Math.min(.23, maxLift / s) * lift;
-      mini.body.rotation.z = .028 * lift;
+      mini.body.rotation.set(m.livePitch ?? 0, 0, m.liveBank ?? .028 * lift);
       if (mini.base) mini.base.visible = alt === 0;
       if (mini.stem) {
         mini.stem.position.set(x, g, y);
@@ -254,19 +257,19 @@ export class Minis {
   }
 
   /** 由外部提供当前标注（按 id 查），layout 时读取最新位置和朝向 */
-  marks: { get(id: string): Mark | undefined } | null = null;
+  marks: { get(id: string): MiniMark | undefined } | null = null;
   lift?: (id: string) => number;
   /** 有效楼顶高度（如果所在建筑已摧毁则返回 0） */
   effectiveRoof: ((m: Mark) => number) | null = null;
 
   /** 兵模顶部离地面多高（米，不含垂直夸张），名牌放在上面 */
-  topOf(m: Mark): number {
+  topOf(m: MiniMark): number {
     const u = this.catalog?.unitDef(m.unitId), hf = this.hf;
     if (!u || !hf) return 0;
     const mini = this.minis.get(m.id);
     const s = (mini?.len ?? 6) * this.scale;
     const r = this.effectiveRoof ? this.effectiveRoof(m) : (m.roof ?? 0);
     const roof = u.type === "Infantry" && (m.garrison ?? true) ? r : 0;
-    return altitudeOf(u, m, hf) + roof + s * 0.45;
+    return (m.liveAltitude ?? altitudeOf(u, m, hf)) + roof + s * 0.45;
   }
 }

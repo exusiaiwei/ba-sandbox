@@ -1,3 +1,4 @@
+import { bindModFields, modFields } from "./mod-editor";
 // 单位库面板、单位卡片、单位图标的拖动与选择。
 import { formatDist, sightPresets, VIEWSHED_PRESETS, type Overlay, type ViewshedPreset } from "./overlay";
 import { COLORS } from "./mark-colors.ts";
@@ -6,7 +7,7 @@ import type { EditorSession } from "./editor-session";
 import type { Tools } from "./tools";
 import { bindUnitSelection, shiftedUnits } from "./unit-selection";
 import { unitIcon } from "./icons";
-import { altitudeOf, CAT_ORDER, CAT_ZH, hasCustomMods, NATION_ZH, specName, type UnitCatalog, type UnitDef } from "./units";
+import { altitudeOf, CAT_ORDER, CAT_ZH, NATION_ZH, specName, type UnitCatalog, type UnitDef } from "./units";
 import type { BuildingHit, Scenery } from "./scenery";
 import { snapInfantry } from "./planning-session";
 import { UI_ICONS } from "./ui-icons";
@@ -23,11 +24,23 @@ export class UnitUI {
   private catalog!: UnitCatalog;
   get activeCatalog() { return this.catalog; }
   onSelectUnit?: () => void;
+  private picker: { allowed(id: number): boolean; choose(id: number | null): void; enemy: boolean } | null = null;
+
+  /** 临时复用单位库。选购只交给调用方，不进入规划的待放队列。 */
+  setPicker(picker: typeof this.picker) {
+    if (!picker && !this.picker) return;
+    this.picker = picker;
+    this.setPanel(!!picker);
+    this.renderList();
+    this.updateHint();
+  }
+
   private pending: number | null = null;
   private continuous = false;
   private planOpts = { rings: true, viewshed: true, preset: "dual" as ViewshedPreset };
   private noteOpts = { ...this.planOpts };
   private get opts() { return this.editor.inReplay ? this.noteOpts : this.planOpts; }
+  gesturesEnabled = true;
   cancelGesture = () => false;
   garrisonInfo: ((m: Mark) => BuildingHit | null) | null = null;
   /** 待放单位变化时通知主程序同步输入状态 */
@@ -68,6 +81,7 @@ export class UnitUI {
       this.updateHint();
     });
     $("unitClose").addEventListener("click", () => {
+      if (this.picker) return this.picker.choose(null);
       this.clearPending();
       this.onExit?.();
     });
@@ -75,13 +89,14 @@ export class UnitUI {
       const el = (e.target as HTMLElement).closest<HTMLElement>(".uitem");
       if (!el) return;
       const id = Number(el.dataset.id);
+      if (this.picker) return this.picker.choose(id);
       this.setPending(this.pending === id ? null : id);
     });
 
     const ui = this;
     this.cancelGesture = bindUnitSelection({
       get catalog() { return ui.catalog; }, editor: this.editor, overlay: this.overlay, tools: this.tools, view: this.view,
-      idle: () => this.tools.tool === "pan" || (this.tools.tool === "unit" && this.pending === null),
+      idle: () => this.gesturesEnabled && (this.tools.tool === "pan" || (this.tools.tool === "unit" && this.pending === null)),
       select: (ids, dragging) => this.select(ids, dragging),
       preview: (marks, delta) => {
         const shifted = this.shift(marks, delta, false);
@@ -161,6 +176,7 @@ export class UnitUI {
   }
 
   private updateHint() {
+    if (this.picker) { $("unitHint").textContent = "点单位加入队列，再点地图派出"; return; }
     const u = this.pending !== null ? this.catalog.unitDef(this.pending) : undefined;
     if (u) {
       $("unitHint").textContent = this.continuous
@@ -216,11 +232,11 @@ export class UnitUI {
     const q = $<HTMLInputElement>("unitSearch").value.trim().toLowerCase();
     const nation = $<HTMLSelectElement>("unitNation").value, cat = $<HTMLSelectElement>("unitCat").value;
     const spec = Number($<HTMLSelectElement>("unitSpec").value) || 0;
-    const rows = this.catalog.units.filter((u) => !u.hidden && (!nation || u.nation === nation) && (!cat || u.cat === cat) && (!spec || u.specs.includes(spec))
+    const rows = this.catalog.units.filter((u) => !u.hidden && (!this.picker || this.picker.allowed(u.id)) && (!nation || u.nation === nation) && (!cat || u.cat === cat) && (!spec || u.specs.includes(spec))
       && (!q || u.name.toLowerCase().includes(q) || (u.baseName?.toLowerCase().includes(q) ?? false)));
     $("unitList").innerHTML = rows
       .map((u) => `<div class="uitem${u.id === this.pending ? " on" : ""}" data-id="${u.id}">
-        <span class="g">${unitIcon(u, "own", 18, undefined, this.overlay.unitFinish)}</span>
+        <span class="g">${unitIcon(u, this.picker?.enemy ? "enemy" : "own", 18, undefined, this.overlay.unitFinish)}</span>
         <span>${esc(u.name)}<small>${NATION_ZH[u.nation] ?? ""} · ${CAT_ZH[u.cat] ?? u.cat} · ${esc(this.specLine(u))}</small></span>
         <span class="c">${u.cost}</span></div>`)
       .join("");
@@ -252,7 +268,6 @@ export class UnitUI {
     this.lastCardId = id;
     const u = this.editor.inReplay ? this.catalog.resolve(m.unitId!, m.mods) ?? base
       : this.editor.planning.query({ type: "unit", id: m.id });
-    const modded = hasCustomMods(base, m.mods);
     const km = (v: number) => (v > 0 ? formatDist(v) : "—");
     const weapons = u.weapons
       .map((w) => {
@@ -304,23 +319,7 @@ export class UnitUI {
     const armHtml = u.arm || u.ab?.length
       ? `<div class="uc-armor">${u.arm ? `<span class="arm-v"><span>HP <b>${u.arm[0]}</b></span>${u.arm[1] || u.arm[2] ? `<span class="arm-face">${statIconSvg("kineticArmor", 10)}<b>${u.arm[1]}</b>/${statIconSvg("heatArmor", 10)}<b>${u.arm[2]}</b></span>` : ""}</span>` : ""}${u.ab?.length ? `<span class="uc-abs">${u.ab.map((t) => `<i class="uc-ab">${esc(t)}</i>`).join("")}</span>` : ""}</div>`
       : "";
-    const modsHtml = base.mods?.length
-      ? `<div class="uc-mods">
-          <div class="uc-mod-head">
-            <span>改装配置</span>
-            ${modded ? `<button type="button" class="uc-mod-reset" data-act="resetMods">重置</button>` : ""}
-          </div>
-          ${base.mods.map((mod) => {
-            const curOpt = m.mods?.[mod.id] ?? mod.def;
-            const changed = curOpt !== mod.def;
-            const optsHtml = mod.opts
-              .map((o) => `<option value="${o.id}"${o.id === curOpt ? " selected" : ""}>${esc(o.n)}${o.c > 0 ? ` (+${o.c})` : ""}</option>`)
-              .join("");
-            return `<label class="uc-mod-row"><span>${esc(mod.slot)}</span><select data-mod="${mod.id}" class="${changed ? "changed" : ""}">${optsHtml}</select></label>`;
-          }).join("")}
-        </div>`
-      : "";
-
+    const modsHtml = modFields(base, m.mods);
     const eyeNoteClean = eyeNote.replace(/^（|）$/g, "");
     const visionNote = `${presetInfo.desc}。两点相距 90 m 以内免穿林衰减，更远时沿整条视线累计林厚，超过 42 m 后衰减递增。${inB ? "驻楼观察高度取自建筑数据，楼塌后随之降低。" : ""}`;
     const specLine = this.specLine(u);
@@ -356,20 +355,7 @@ export class UnitUI {
         <div class="btns">${colors}<span class="grow"></span><button type="button" data-act="dup" title="复制（Ctrl+D）">${UI_ICONS.copy}复制</button><button type="button" data-act="del" class="danger" title="删除（Delete）">${UI_ICONS.trash}删除</button></div>
       </div>`;
     card.querySelector<HTMLButtonElement>('[data-act="close"]')?.addEventListener("click", () => this.select(null));
-    card.querySelector<HTMLButtonElement>('[data-act="resetMods"]')?.addEventListener("click", () => {
-      this.editor.update(id!, { mods: undefined });
-    });
-    card.querySelectorAll<HTMLSelectElement>("select[data-mod]").forEach((sel) => {
-      sel.addEventListener("change", () => {
-        const modId = Number(sel.dataset.mod);
-        const optId = Number(sel.value);
-        const modDef = base.mods?.find((x) => x.id === modId);
-        const next: Record<number, number> = { ...(m.mods ?? {}) };
-        if (modDef && optId === modDef.def) delete next[modId];
-        else next[modId] = optId;
-        this.editor.update(id!, { mods: Object.keys(next).length ? next : undefined });
-      });
-    });
+    bindModFields(card, base, m.mods, mods => this.editor.update(id!, { mods }));
     card.querySelectorAll<HTMLInputElement>("input[data-opt]").forEach((el) =>
       el.addEventListener("change", () => {
         if (el.dataset.opt === "garrison") return this.editor.update(id!, { garrison: el.checked });

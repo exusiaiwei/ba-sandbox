@@ -30,7 +30,7 @@ function build() {
   assert.deepEqual(previous, next);
   execFileSync("git", ["archive", "-o", archive, base, "--", ...files], { cwd: root });
   execFileSync("tar", ["-xf", archive, "-C", old]);
-  for (const file of files) cpSync(join(root, file), join(current, file), { recursive: true });
+  for (const file of [...files, "combat"]) cpSync(join(root, file), join(current, file), { recursive: true });
   cpSync(join(root, "node_modules"), join(tmp, "node_modules"), { recursive: true, verbatimSymlinks: true });
   for (const cwd of [old, current]) {
     execFileSync(process.execPath, [join(tmp, "node_modules/vite/bin/vite.js"), "build", "--logLevel", "warn"],

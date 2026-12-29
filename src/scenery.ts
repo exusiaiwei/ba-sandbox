@@ -8,7 +8,7 @@ import { createTreeArt } from "./scene-art/vegetation";
 import { facadeStyle, wallBase, FACADE_VERTEX, FACADE_FRAG } from "./facade";
 import type { Layers } from "./view";
 import { loadMapBuffer, type MapInfo, type MapSource, type TreeType } from "./maps";
-import { BuildingIndex, garrisonHeights, readBuildings, type BuildingOptions, type BuildingShape } from "./buildings.ts";
+import { BuildingIndex, garrisonHeights, readBuildings, type BuildingOptions, type BuildingHit, type BuildingShape } from "./buildings.ts";
 import type { Mark } from "./scene-contract.ts";
 export type { BuildingHit, BuildingShape, BuildingType } from "./buildings.ts";
 export type { TreeType } from "./maps.ts";
@@ -255,6 +255,19 @@ export class Scenery {
     this.exag = v;
     if (this.buildings) this.layoutBuildings();
     if (this.trees) this.layoutTrees();
+  }
+
+  /** 斜视下点屋顶或外墙，先确定可见实例，再用与摆放相同的楼体、残骸和观察点数据。 */
+  pickBuilding(camera: THREE.Camera, ndcX: number, ndcY: number): BuildingHit | null {
+    if (!this.buildings || !this.showBuildings) return null;
+    const ray = new THREE.Raycaster();
+    ray.setFromCamera(new THREE.Vector2(ndcX, ndcY), camera);
+    const buckets = this.buildings.buckets;
+    const hit = ray.intersectObjects(buckets.map(b => b.mesh), false)[0];
+    if (hit?.instanceId === undefined) return null;
+    const bucket = buckets.find(b => b.mesh === hit.object)!;
+    const idx = bucket.bIdx[hit.instanceId];
+    return this.buildings.index.building(idx);
   }
 
   /** 供历史帧创建独立的废墟索引，不触碰当前画面。 */

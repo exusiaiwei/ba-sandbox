@@ -209,6 +209,8 @@ export class ReplayPlayer {
     view.onFrame(() => this.placeLabels());
   }
 
+  get loading() { return this.pending !== null; }
+
   get active(): boolean {
     return this.replay !== null;
   }

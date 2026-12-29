@@ -9,6 +9,7 @@
     "demo:scene": "node --experimental-strip-types scripts/scene-demo.mjs",
     "build": "tsc --noEmit && vite build",
     "test": "node --experimental-strip-types --test tests/*.test.mjs",
+    "test:combat": "tsc --noEmit && node --experimental-transform-types --test combat/*.test.mjs",
     "preview": "vite preview",
     "maps": "../.venv/bin/python scripts/build_maps.py && node --experimental-strip-types scripts/build_structures.mjs",
     "deploy": "scripts/deploy.sh",
