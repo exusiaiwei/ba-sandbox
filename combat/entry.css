@@ -1,0 +1,21 @@
+#roomPanel .room-duel {
+  display:flex;
+  align-items:center;
+  gap:8px;
+  padding:8px 10px;
+  background:var(--accent-soft);
+  border:1px solid var(--line-brass);
+  border-radius:var(--r-md);
+}
+.room-duel div { min-width:0; flex:1; }
+.room-duel b { font-size:12px; font-weight:600; }
+.room-duel small {
+  display:block;
+  color:var(--muted);
+  font-size:11px;
+  margin-top:3px;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+.room-duel button { white-space:nowrap; }

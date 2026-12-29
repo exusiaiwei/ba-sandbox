@@ -9,7 +9,7 @@ import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { readVarUint } from "lib0/decoding";
-import { createEncoder, toUint8Array, writeVarString, writeVarUint } from "lib0/encoding";
+import { createEncoder, toUint8Array, writeUint8Array, writeVarString, writeVarUint } from "lib0/encoding";
 import { WebsocketProvider } from "y-websocket";
 import * as Y from "yjs";
 import { negotiateRoom, RoomProtocolError } from "../src/room-protocol.ts";
@@ -713,4 +713,198 @@ test("切图与复盘共享同一棋局，走子不动沙盘和时钟，迟到�
   assert.equal(reader.binding.permission, "read");
   assert.deepEqual(reader.table.chess.state.moves, ["e2e4", "e7e5", "g1f3", "b8c6", "f1b5"]);
   await assert.rejects(reader.table.chess.act("black", "只读"), /房间只读/);
+});
+
+// 模拟不经过 RoomBattle 的旧客户端、失效的异步帧及冒用席位的输入。
+function sendTable(member, header, payload) {
+  const enc = createEncoder();
+  writeVarUint(enc, 6);
+  writeVarString(enc, JSON.stringify(header));
+  if (payload) writeUint8Array(enc, Buffer.from(payload));
+  member.provider.ws.send(toUint8Array(enc));
+}
+
+test("托管对战只向当前两席定向中继，兼容旧端，不碰规划、活动、棋局及其他房间", timeout, async t => {
+  const f = await tableFixture(t);
+  const a = await f.member(), b = await f.member(), c = await f.member();
+  const host = a.table.battle;
+  assert.ok(host.supported);
+  assert.equal(host.state, undefined);
+  const legacy = await f.connect(a.binding);
+  const old = new RoomTable(legacy.provider);
+  sendTable(legacy, { action: "state", chess: 1 });
+  await until(() => old.ready);
+  assert.ok(!old.battle.supported);
+  await assert.rejects(old.battle.start("旧版", "north"), /不支持/);
+  const key = randomBytes(16).toString("hex");
+  const other = await f.member({ key, id: createHash("sha256").update(key).digest("hex").slice(0, 32) });
+  await assert.rejects(host.start("托管人", "north"), /规划/);
+  await a.table.change({ action: "map", map: "north" });
+  await until(() => c.table.activity.map === "north");
+  await assert.rejects(host.start("托管人", "south"), /地图/);
+  b.command(1);
+  await until(() => a.lecture >= 0);
+  await assert.rejects(host.start("托管人", "north"), /讲解/);
+  b.command(2);
+  await until(() => a.lecture === -1);
+  const { activity, chess } = a.table;
+  const previous = chess.state, plan = Y.encodeStateAsUpdate(a.doc);
+  let updates = 0;
+  a.table.onChange = () => updates++;
+  await host.start("托管人", activity.map);
+  await until(() => b.table.battle.state && c.table.battle.state);
+  assert.equal(host.state.seat, "A");
+  assert.equal(host.state.hostClientId, a.provider.awareness.clientID);
+  assert.equal(host.state.guestClientId, undefined);
+  assert.equal(host.state.map, "north");
+  await assert.rejects(host.join("自己"), /已在托管/);
+  const join = await Promise.allSettled([b, c].map(p => p.table.battle.join("同名")));
+  assert.equal(join.filter(r => r.status === "fulfilled").length, 1);
+  assert.match(join.find(r => r.status === "rejected").reason.message, /已满/);
+  const [guest, spectator] = b.table.battle.state.seat === "B" ? [b, c] : [c, b];
+  const player = guest.table.battle, watch = spectator.table.battle;
+  await until(() => host.state.guestId && watch.state.guestId);
+  assert.equal(host.state.guestId, player.state.guestId);
+  assert.equal(watch.state.seat, undefined);
+  assert.equal(watch.state.hostClientId, a.provider.awareness.clientID);
+  assert.equal(watch.state.guestClientId, guest.provider.awareness.clientID);
+  spectator.command(1);
+  await assert.rejects(watch.leave(), /没有入座/);
+  assert.equal(spectator.lecture, -1, "托管期间不能另开讲解");
+  const late = await f.member();
+  assert.deepEqual(late.table.battle.state, watch.state);
+  assert.equal(other.table.battle.state, undefined);
+  assert.equal(old.battle.state, undefined);
+
+  const frames = [], orders = [], stray = [];
+  for (const battle of [host, player, watch, other.table.battle, late.table.battle]) {
+    battle.onFrame = battle.onOrder = value => stray.push(value);
+  }
+  host.onOrder = o => orders.push(o);
+  player.onFrame = p => frames.push(p);
+  const packet = { action: "relay", battleId: host.state.id, guestId: host.state.guestId, revision: activity.revision };
+  const frame = { ...packet, kind: "frame" }, order = { ...packet, kind: "order" };
+  sendTable(spectator, frame, "1");
+  sendTable(guest, frame, "2");
+  sendTable(a, order, "3");
+  sendTable(legacy, order, "4");
+  sendTable(a, { ...frame, revision: 0 }, "5");
+  sendTable(a, frame, JSON.stringify("x".repeat(128 * 1024)));
+  sendTable(guest, order, JSON.stringify("x".repeat(4096)));
+  // 中继仅重建受信任的路由头，不能把对方控制消息或伪造时钟塞进房间。
+  sendTable(a, { ...frame, battle: null, activity: { revision: 90 }, pong: 1, id: 8 }, '{"tick":1}');
+  host.frame("x".repeat(128 * 1024 - 2));
+  player.order({ point: [20, 50] });
+  await until(() => frames.length >= 2 && orders.length >= 1);
+  assert.deepEqual(frames[0], { tick: 1 });
+  assert.equal(frames[1].length, 128 * 1024 - 2);
+  assert.deepEqual(orders, [{ point: [20, 50] }]);
+  assert.equal(guest.table.activity.revision, activity.revision);
+  assert.equal(a.table.activity, activity);
+  assert.equal(chess.state, previous);
+  assert.equal(updates, 0);
+  assert.deepEqual(Y.encodeStateAsUpdate(a.doc), plan);
+  assert.deepEqual(stray, []);
+  assert.throws(() => watch.order({}), /未发出/);
+
+  await player.leave();
+  await until(() => !host.state.guestId);
+  await player.join("同名");
+  await until(() => host.state.guestId);
+  assert.notEqual(host.state.guestId, packet.guestId);
+  sendTable(guest, order, "6");
+  sendTable(a, frame, "7");
+  player.order("新席位");
+  await until(() => orders.length >= 2);
+  await host.leave();
+  await until(() => !player.state && !watch.state);
+  assert.deepEqual(orders, [{ point: [20, 50] }, "新席位"]);
+  assert.equal(frames.length, 2);
+  assert.equal(old.battle.supported, false);
+  assert.equal(a.table.activity, activity);
+});
+
+test("公开大厅仅展示本协议的对战阶段，席位成员跟随连接而非请求中的编号", timeout, async t => {
+  const f = await tableFixture(t);
+  const a = await f.member(), b = await f.member();
+  await a.table.change({ action: "map", map: "north" });
+  await until(() => b.table.activity.map === "north");
+  const lobby = f.origin() + "/ws/lobby";
+  const list = async (versioned = true) => (await (await fetch(lobby + (versioned ? "?protocol=2" : ""))).json()).rooms;
+  await a.table.battle.start("同名", "north");
+  assert.deepEqual(await list(), [], "私密房间不出现在公开大厅");
+  await fetch(lobby, { method: "POST", body: JSON.stringify({ key: f.room.key, title: "公开战局" }) });
+  const [room] = await list();
+  assert.equal(room.battle, "waiting");
+  assert.deepEqual(Object.keys(room).sort(), ["battle","builtin","id","key","online","replay","title","updatedAt"]);
+  assert.equal((await list(false))[0].battle, undefined);
+  const host = a.table.battle;
+  sendTable(b, { action: "battle", op: "join", name: "同名", battleId: host.state.id,
+    revision: a.table.activity.revision, clientId: a.provider.awareness.clientID });
+  await until(() => host.state.guest);
+  assert.equal(host.state.guestClientId, b.provider.awareness.clientID);
+  assert.equal((await list())[0].battle, "playing");
+  b.provider.disconnect();
+  await until(() => !host.state.guest);
+  assert.equal(host.state.guestClientId, undefined);
+  assert.equal((await list())[0].battle, "waiting");
+  await host.leave();
+  assert.equal((await list())[0].battle, undefined);
+});
+
+test("托管断线、切图及复盘结束本局，客席重连可补位，签名地图、版本及只读权限沿用规划", timeout, async t => {
+  const f = await mapFixture(t);
+  const a = await f.member(), b = await f.member(), host = a.table.battle, guest = b.table.battle;
+  await f.upload(a);
+  await f.select(a);
+  await host.start("托管", f.slug);
+  await until(() => guest.state?.map === f.slug);
+  await guest.join("队员");
+  const first = guest.state;
+  await until(() => host.state.guest);
+  let changes = 0;
+  guest.onChange = () => changes++;
+  b.provider.disconnect();
+  await until(() => !host.state.guest && !guest.supported);
+  assert.equal(guest.state, undefined);
+  b.provider.connect();
+  await until(() => guest.state?.id === first.id);
+  assert.equal(changes, 2);
+  assert.equal(guest.state.seat, undefined);
+  await guest.join("队员");
+  assert.notEqual(guest.state.guestId, first.guestId);
+  await a.table.change({ action: "map", map: "north" });
+  await until(() => b.table.activity.map === "north");
+  assert.equal(host.state, undefined);
+  assert.equal(guest.state, undefined);
+  await host.start("托管", "north");
+  assert.notEqual(host.state.id, first.id);
+  const res = await fetch(f.origin() + "/ws/replays/" + f.room.id, {
+    method: "POST", headers: headers(f.room), body: "PK" + "0".repeat(64),
+  });
+  const { fileId } = await res.json();
+  const replay = { replayId: randomUUID(), fileId, envId: envB, mapSlug: "north", mapRevision: "a".repeat(16) };
+  await f.connect(await negotiateRoom(f.room, envA, { instanceId: a.binding.instanceId, replay, create: true }));
+  await a.table.change({ action: "start", replayId: replay.replayId, fileName: "room.zip" });
+  assert.equal(host.state, undefined);
+  await assert.rejects(host.start("托管", "north"), /规划/);
+  await a.table.change({ action: "end", replayId: replay.replayId });
+  await host.start("托管", "north");
+  await until(() => guest.state && !b.table.activity.replay);
+  await guest.join("队员");
+  a.provider.disconnect();
+  await until(() => !guest.state);
+  assert.ok(guest.supported);
+  await f.policy({ readOnly: true });
+  const reader = await f.member();
+  await assert.rejects(reader.table.battle.start("只读", "north"), /只读/);
+});
+
+test("部署时单包限额不足以接收托管帧，客户端只开放常规桌面功能", timeout, async t => {
+  const f = await tableFixture(t, { MAX_MESSAGE_BYTES: 65536 });
+  const member = await f.member();
+  assert.ok(!member.table.battle.supported);
+  await assert.rejects(member.table.battle.start("玩家", "map"), /不支持/);
+  await member.table.change({ action: "map", map: "north" });
+  assert.equal(member.table.activity.map, "north");
 });

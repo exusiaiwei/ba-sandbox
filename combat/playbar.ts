@@ -5,14 +5,11 @@ import type { localClock, Sandbox } from "./live";
 import { speeds, stamp } from "./time.ts";
 import type { UI } from "./input";
 
-const glyph = (d:string) => `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="${d}"/></svg>`;
-const play = glyph("M6 4L19 12 6 20Z");
-const pause = glyph("M6 5H9V19H6ZM15 5H18V19H15Z");
+import { glyph, retreat, clockControls, bindClock } from "./play-controls";
+
 const step = glyph("M5 5L15 12 5 19ZM19 5V19");
 const save = glyph("M6 4H18V21L12 17 6 21Z");
 const undo = glyph("M4 5V11H10M4 11A8 8 0 1 1 6 18");
-const retreat = glyph("M10 4H4V20H10M8 12H21M16 7L21 12 16 17");
-
 export function playbar(signal:AbortSignal, exit:()=>void, combat:ReturnType<typeof localClock>) {
   const top = document.createElement("section");
   top.id = "battle-hud";
@@ -29,8 +26,7 @@ export function playbar(signal:AbortSignal, exit:()=>void, combat:ReturnType<typ
   bar.id = "battle-play";
   bar.className = "hud-cluster instrument";
   bar.setAttribute("aria-label","战斗推演");
-  bar.innerHTML = `<button class="rp-play" data-key="Space" title="开始推演（空格）">${play}</button>
-    <time class="rp-time"><b>00:00</b><small>.00</small></time>
+  bar.innerHTML = `${clockControls}
     <button class="icon" data-key="step" title="前进一秒（→） · Shift + → 前进一帧" aria-label="前进一秒">${step}</button>
     <span class="sep"></span>
     <div class="seg" role="group" aria-label="推演倍速">${speeds.map(s=>`<button data-speed="${s}" title="${s} 倍速（[ / ]）">${s}×</button>`).join("")}</div>
@@ -44,7 +40,7 @@ export function playbar(signal:AbortSignal, exit:()=>void, combat:ReturnType<typ
     </div>`;
   const key = (k:string)=>bar.querySelector<HTMLButtonElement>('[data-key="'+k+'"]')!;
   const popup = bar.querySelector<HTMLDivElement>("#battle-saves")!;
-  const whole = bar.querySelector("time b")!, sub = bar.querySelector("time small")!;
+  const updateClock = bindClock(bar);
   const rates = bar.querySelectorAll<HTMLButtonElement>("[data-speed]");
   document.body.append(top);
   signal.addEventListener("abort",()=>{ top.remove(); bar.remove(); });
@@ -94,17 +90,7 @@ export function playbar(signal:AbortSignal, exit:()=>void, combat:ReturnType<typ
         queueCount.textContent=String(count);
         buy.title=buy.disabled ? "此地图没有增援入口" : count ? "增援（N） · "+count+" 个单位等待出发" : "增援（N）";
       }
-      const {main,sub:fraction} = stamp(s.sim.time);
-      if(whole.textContent!==main) whole.textContent=main;
-      if(!s.running && sub.textContent!==fraction) sub.textContent=fraction;
-      bar.classList.toggle("running",s.running);
-      const toggle = key("Space");
-      const label = s.running ? "暂停" : s.sim.time ? "继续" : "开始";
-      if(toggle.getAttribute("aria-label")!==label) {
-        toggle.title=label+"推演（空格）";
-        toggle.setAttribute("aria-label",label);
-        toggle.innerHTML=s.running ? pause : play;
-      }
+      updateClock(s.sim.time, s.running);
       for(const b of rates) {
         const on=Number(b.dataset.speed)===combat.speed;
         b.classList.toggle("on",on);

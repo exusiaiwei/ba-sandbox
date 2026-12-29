@@ -13,6 +13,7 @@ import path from "node:path";
 import { WebSocketServer } from "ws";
 import { RoomDirectory, storageId } from "./room-directory.mjs";
 import { RoomMaps, sendRoomFile } from "./room-files.mjs";
+import { MAX_FRAME, RoomBattle } from "./room-battle.mjs";
 import { RoomChess } from "./room-chess.mjs";
 import * as Y from "yjs";
 import * as syncProtocol from "y-protocols/sync";
@@ -44,10 +45,11 @@ function tableState({ board, ...activity }) {
   return board ? { ...activity, map: board.slug, packId: board.id } : activity;
 }
 
-function jsonFrame(event, type = MSG_CHAT) {
+function jsonFrame(event, type = MSG_CHAT, payload) {
   const enc = encoding.createEncoder();
   encoding.writeVarUint(enc, type);
   encoding.writeVarString(enc, JSON.stringify(event));
+  if (payload) encoding.writeUint8Array(enc, payload);
   return encoding.toUint8Array(enc);
 }
 const ROOM_RE = /^\/ws\/([0-9a-f]{32})$/;
@@ -262,6 +264,14 @@ class Room {
     for (const peer of this.conns.keys()) if (peer.chatTimes) send(peer, frame);
   }
 
+  sendBattle(sender, id) {
+    for (const peer of this.conns.keys()) {
+      if (peer.battleClient) send(peer, jsonFrame({
+        battle: this.battle.state(peer), id: peer === sender ? id : undefined,
+      }, MSG_TABLE));
+    }
+  }
+
   sendChess(sender, id) {
     for (const peer of this.conns.keys()) {
       if (peer.chessClient) send(peer, jsonFrame({
@@ -271,13 +281,21 @@ class Room {
   }
 
   // 桌面变更走常驻的规划连接。不能让旧缓存、迟到的上传或批注文档抢走当前桌面。
-  receiveTable(ws, request) {
+  receiveTable(ws, request, payload) {
     const { action, id, revision, replayId, map } = request;
     const reply = data => send(ws, jsonFrame({ id, ...data }, MSG_TABLE));
     if (action === "ping") return reply({ pong: Date.now() });
     const record = directory.current(this.roomId);
     if (!record || storageId(record, record.docs[0]) !== this.id) return ws.close(4403);
     const current = record.activity ?? { revision: 0 };
+    if (action === "relay") {
+      if (!ws.battleClient || current.replay || revision !== current.revision || !this.writable(ws)) return;
+      const peer = this.battle.recipient(ws, request, payload.length);
+      if (!peer) return;
+      // 只重建路由头，绝不把发送方自带的字段当作房间状态、回执或时钟转交。
+      const { kind, battleId, guestId } = request;
+      return send(peer, jsonFrame({ relay: { kind, battleId, guestId } }, MSG_TABLE, payload));
+    }
     if (action === "state") {
       ws.tableClient = true;
       ws.mapTicket ??= crypto.randomBytes(16).toString("hex");
@@ -286,8 +304,23 @@ class Room {
         this.chess ??= new RoomChess();
         ws.chessClient = true;
       }
+      if (request.battle === 1 && MAX_MESSAGE_BYTES >= MAX_FRAME + 4096) {
+        this.battle ??= new RoomBattle();
+        ws.battleClient = true;
+      }
       return reply({ activity: tableState(current), mapTicket: ws.mapTicket,
+        battle: ws.battleClient ? this.battle.state(ws) : undefined,
         chess: ws.chessClient ? this.chess.state(ws) : undefined });
+    }
+    if (action === "battle") {
+      if (!ws.battleClient) return reply({ error: "当前连接不支持联机推演" });
+      // 成员标记只取自本连接的在线状态，绝不依据昵称或请求中的编号授权。
+      const ids = this.conns.get(ws);
+      const clientId = ids?.size === 1 ? ids.values().next().value : undefined;
+      const error = this.writable(ws)
+        ? this.battle.act(ws, request, tableState(current), this.lecturer, clientId) : "房间只读";
+      if (error) return reply({ error, battle: this.battle.state(ws) });
+      return this.sendBattle(ws, id);
     }
     if (action === "chess") {
       if (!ws.chessClient) return reply({ error: "请先连接棋局" });
@@ -341,6 +374,10 @@ class Room {
       review.save();
     } else return reject("未知的房间操作");
     directory.save({ ...record, activity });
+    if (this.battle?.match) {
+      this.battle.match = undefined;
+      this.sendBattle();
+    }
     for (const peer of this.conns.keys()) {
       if (peer.tableClient) send(peer, jsonFrame({ activity: tableState(activity), id: peer === ws ? id : undefined }, MSG_TABLE));
     }
@@ -394,13 +431,16 @@ class Room {
       } else read();
       if (encoding.length(enc) > 1) send(ws, encoding.toUint8Array(enc));
     } else if (type === MSG_TABLE) {
-      if (this.scoped && !this.replay && data.length <= 4096) this.receiveTable(ws, JSON.parse(decoding.readVarString(dec)));
+      if (!this.scoped || this.replay || data.length > MAX_FRAME + 4096 || decoding.peekVarUint(dec) > 4096) return;
+      const request = JSON.parse(decoding.readVarString(dec));
+      if (request?.action !== "relay" && (data.length > 4096 || decoding.hasContent(dec))) return;
+      this.receiveTable(ws, request, decoding.readTailAsUint8Array(dec));
     } else if (type === MSG_CHAT) {
       this.receiveChat(ws, dec, data.length);
     } else if (type === MSG_LECTURE) {
       ws.lectureClient = true;
       const action = decoding.readVarUint(dec);
-      if (action === 1 && !this.lecturer && this.writable(ws)) {
+      if (action === 1 && !this.lecturer && !this.battle?.match && this.writable(ws)) {
         const id = this.conns.get(ws)?.values().next().value;
         if (id !== undefined) this.lecturer = { ws, id };
       } else if (action === 2 && this.lecturer?.ws === ws) {
@@ -415,6 +455,7 @@ class Room {
   leave(ws) {
     const ids = this.conns.get(ws);
     this.conns.delete(ws);
+    if (this.battle?.leave(ws)) this.sendBattle();
     if (this.chess?.leave(ws)) this.sendChess();
     if (this.lecturer?.ws === ws) {
       this.lecturer = null;
@@ -523,7 +564,10 @@ function roomSummary(meta, scoped = false) {
   if (f && fs.existsSync(f)) {
     try { updatedAt = Math.max(updatedAt, fs.statSync(f).mtimeMs); } catch { /* ignore */ }
   }
-  return { id: meta.id, key: meta.key, title: meta.title, builtin: !!meta.builtin, online, replay, updatedAt };
+  // 大厅只展示是否有空席。席位名称、成员编号和对战标识只在房间内同步。
+  const match = scoped && active?.battle?.match;
+  const battle = match ? (match.guest ? "playing" : "waiting") : undefined;
+  return { id: meta.id, key: meta.key, title: meta.title, builtin: !!meta.builtin, online, replay, battle, updatedAt };
 }
 
 const server = http.createServer(async (req, res) => {

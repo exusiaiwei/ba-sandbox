@@ -1,3 +1,4 @@
+import { battleRole, battleRoles, battleStage } from "./room-battle";
 import type { ReplayPlayer } from "./replay-view";
 import type { Room } from "./room";
 import type { Store } from "./store";
@@ -62,11 +63,14 @@ export function setupRoomMonitor(store: Store, room: Room, replay: ReplayPlayer,
     if (!aw || !store.table) return;
     const activity = store.table.activity;
     const recording = activity?.replay;
+    const battle = store.table.battle?.state;
+    panel.querySelector("footer")!.hidden = !!battle?.seat;
     const rows = document.createDocumentFragment(), dots = document.createDocumentFragment();
     let count = 0, synced = 0;
     for (const [id, state] of aw.getStates()) {
       if (typeof state.user?.name !== "string") continue;
       const self = id === aw.clientID;
+      const role = battleRole(battle, self ? undefined : id);
       const data: Health | undefined = self ? health() : state.health;
       const phase = data && data.revision === activity?.revision && Object.hasOwn(phaseNames, data.phase)
         ? data.phase : "loading";
@@ -74,7 +78,7 @@ export function setupRoomMonitor(store: Store, room: Room, replay: ReplayPlayer,
       const ok = phase === "ready" && !behind;
       if (ok) synced++;
       const dot = node("i");
-      dot.title = state.user.name + " · " + (behind ? "进度有偏差" : phaseNames[phase]);
+      dot.title = state.user.name + (self ? "（我）" : "") + (role ? " · " + battleRoles[role] : "") + " · " + (behind ? "进度有偏差" : phaseNames[phase]);
       dot.className = ok ? "ready" : phase === "error" ? "error" : "waiting";
       if (++count <= 10) dots.append(dot);
       const row = node("div");
@@ -85,6 +89,11 @@ export function setupRoomMonitor(store: Store, room: Room, replay: ReplayPlayer,
       name.append(color, node("span", state.user.name));
       if (self) name.append(node("small", "我"));
       if (id === store.lecturer) name.append(node("b", "讲解"));
+      if (role) {
+        const seat = node("b", battleRoles[role]);
+        seat.dataset.seat = role;
+        name.append(seat);
+      }
       const status = node("span", behind ? "相差 " + data!.drift + "s" :
         phase === "download" && Number.isFinite(data?.percent) ? "下载 " + data!.percent + "%" : phaseNames[phase]);
       status.className = dot.className;
@@ -113,11 +122,13 @@ export function setupRoomMonitor(store: Store, room: Room, replay: ReplayPlayer,
     }
     $("memberList").replaceChildren(rows);
     $("memberDots").replaceChildren(dots);
-    const stage = recording ? "复盘" : "规划";
+    const stage = recording ? "复盘" : battle ? battleStage(battle) : "规划";
     $("memberCount").textContent = !store.table.ready ? "未连接" : stage + " · " + count + " 人";
     $("memberScene").textContent = stage + " · " + room.mapName(recording?.mapSlug ?? activity?.map ?? slug());
     $("memberScene").title = recording?.fileName ?? "";
-    $("memberSummary").textContent = !store.table.ready ? "等待连接" : synced + " / " + count + " 已同步";
+    const you = battle?.seat ? "我方 " + battle.seat : "我在规划";
+    $("memberSummary").textContent = !store.table.ready ? "等待连接"
+      : battle && synced === count ? you : synced + " / " + count + " 已同步";
     const mapFailed = roomMapTransfer(store)?.step === "error";
     retry.hidden = !recording && !mapFailed;
     const mismatch = store.replayVersionMismatch;
@@ -143,7 +154,10 @@ export function setupRoomMonitor(store: Store, room: Room, replay: ReplayPlayer,
   }
 
   let timer: number | undefined;
+  let detach: (() => void) | undefined;
   store.onRoomChange(() => {
+    detach?.();
+    detach = store.table?.battle?.subscribe(render);
     window.clearInterval(timer);
     button.hidden = panel.hidden = true;
     button.setAttribute("aria-expanded", "false");
@@ -160,7 +174,9 @@ export function setupRoomMonitor(store: Store, room: Room, replay: ReplayPlayer,
   store.onStatus(sample);
   document.addEventListener("visibilitychange", sample);
   button.addEventListener("click", sample);
-  $("memberRoom").onclick = () => $("roomBtn").click();
+  $("memberRoom").onclick = () => {
+    if (!store.table?.battle?.state?.seat) $("roomBtn").click();
+  };
   retry.onclick = () => {
     if (roomMapTransfer(store)?.step === "error") retryRoomMap(store);
     else void replay.followRoom(true);

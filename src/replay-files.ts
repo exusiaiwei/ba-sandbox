@@ -1,4 +1,5 @@
 import { catalogLab } from "./replay-catalog-ui";
+import { battleStage } from "./room-battle";
 import type { Store } from "./store";
 import type { ReplayPlayer } from "./replay-view";
 import { closePopovers, element as $ } from "./shell-ui";
@@ -8,17 +9,23 @@ export function setupReplayFiles(store: Store, replay: ReplayPlayer, onMapPack?:
   function describe() {
     const shared = !!store.room;
     const replacing = !!store.table?.activity?.replay;
+    const battle = store.table?.battle?.state;
     const action = replacing ? "为全房更换录像" : shared ? "全房一起看录像" : "在本机打开录像";
     picker.accept = shared || !catalogLab ? ".zip,.replay.zip" : ".zip,.replay.zip,.json";
     picker.multiple = !!catalogLab && !shared;
     $("replayBtn").querySelector("span")!.textContent = replacing ? "换录像" : shared ? "全房复盘" : "回放";
-    $("replayBtn").title = action + "（.replay.zip）";
-    $("roomContext").textContent = replacing ? "一起复盘" : "一起规划";
+    $("replayBtn").title = action + "（.replay.zip）" + (battle ? "，将结束当前对战" : "");
+    $("roomContext").textContent = replacing ? "一起复盘" : battle ? battleStage(battle) : "一起规划";
     $("dropTitle").textContent = onMapPack ? "松开以打开录像或导入地图包" : "松开即可" + action;
-    $("dropHint").textContent = shared ? (replacing ? "新录像会替换当前复盘" : "录像会全房播放") + (onMapPack ? " · 地图包只保存到本机" : "") : "文件仅在本机读取";
+    $("dropHint").textContent = shared ? (replacing ? "新录像会替换当前复盘" : battle ? "全房复盘会结束当前对战" : "录像会全房播放") + (onMapPack ? " · 地图包只保存到本机" : "") : "文件仅在本机读取";
   }
   describe();
   store.onActivity(describe);
+  let detach: (() => void) | undefined;
+  store.onRoomChange(() => {
+    detach?.();
+    detach = store.table?.battle?.subscribe(describe);
+  });
   function chooseReplay(files: FileList) {
     if (!files.length) return;
     const list = Array.from(files);

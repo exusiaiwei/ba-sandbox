@@ -1,4 +1,3 @@
-import { orderIconSvg } from "./game-icons";
 import { setupReleaseNotes } from "./shell/release-notes";
 import { setupPlans } from "./plan-ui";
 import "./style.css";
@@ -758,12 +757,25 @@ export const localBoard = (import.meta.env.DEV || import.meta.env.VITE_ENABLE_CO
   onSwitch: (fn: () => void) => editor.onTargetChange(fn),
   ready, view, setMode,
 
-  beginPreview(onExit: () => void) {
+  beginPreview(onExit: () => void, hosted = false) {
     if (loadingSlug || !hf || !readySlug || readySlug !== slug) throw new Error("请等待地图加载完成");
     if (exitPreview) throw new Error("请先退出当前预览");
-    if (replay.active || replay.loading || store.room) throw new Error("请先退出回放或房间，再在本地沙盘试演");
+    if (hosted) {
+      const table = store.table, active = table?.activity;
+      if (!table?.battle.supported || !table.ready || !store.roomProvider?.synced || !active?.map ||
+          !mapMatches(active.map, active.packId) || replay.active || replay.loading || active.replay ||
+          store.lecturer !== null || store.readOnly) throw new Error("请在房间规划同步完成后发起对战");
+      cancelPeerRequest();
+      room.stopFollow();
+    } else if (replay.active || replay.loading || store.room) {
+      throw new Error("请先退出回放或房间，再在本地沙盘试演");
+    }
     const marks = editor.planning.fork(crypto.randomUUID()).observe().marks.slice();
-    if (!editor.writable) throw new Error("请先返回本机规划");
+    if (!editor.writable) throw new Error("请先返回可编辑的规划");
+    if (hosted) {
+      closePopovers();
+      room.setPrivate(true);
+    }
     const back = bookmark(), current = editor.capture();
     view.stopFlight();
     grid.reset();
@@ -777,7 +789,7 @@ export const localBoard = (import.meta.env.DEV || import.meta.env.VITE_ENABLE_CO
     unitUI.cancelGesture();
     unitUI.gesturesEnabled = false;
     unitUI.select(null);
-    const background = marks.filter(m => m.type !== "unit" && m.type !== "supply");
+    const background = hosted ? [] : marks.filter(m => m.type !== "unit" && m.type !== "supply");
     overlay.setMarks(background);
     exitPreview = onExit;
     store.setSceneFrozen(true);
@@ -811,6 +823,10 @@ export const localBoard = (import.meta.env.DEV || import.meta.env.VITE_ENABLE_CO
         refreshPreview = undefined;
         exitPreview = undefined;
         store.setSceneFrozen(editor.privateReplay);
+        if (hosted) {
+          room.setPrivate(replay.isPrivate);
+          freezeMismatch();
+        }
         overlay.clearSelection();
         minis.marks = previous.marks;
         minis.effectiveRoof = previous.roof;
@@ -824,33 +840,11 @@ export const localBoard = (import.meta.env.DEV || import.meta.env.VITE_ENABLE_CO
 } : undefined;
 
 
-// 只有本机规划可进入。按需加载，普通构建会整体裁掉入口和推演资源。
+// 两种战斗共用规划快照和显示层，按需加载。普通构建会整体裁掉入口和推演资源。
 if (localBoard && (import.meta.env.DEV || import.meta.env.VITE_ENABLE_COMBAT === "1")) {
-  const button = document.createElement("button");
-  button.type = "button";
-  button.id = "combatEntry";
-  button.className = "pill-btn";
-  button.setAttribute("aria-label", "战斗模拟");
-  button.title = "用当前部署在本机推演";
-  button.innerHTML = orderIconSvg("attack", 16) + "<span>战斗模拟</span>";
-  const syncEntry = () => { button.hidden = !!store.room || replay.active; };
-  store.onRoomChange(syncEntry);
-  editor.onTargetChange(syncEntry);
-  button.onclick = async () => {
-    if (!localBoard.local || exitPreview || button.disabled) return;
-    const current = editor.capture();
-    button.disabled = true;
-    button.title = "用当前部署在本机推演";
-    try {
-      const { enter } = await import("../combat/start");
-      if (current() && localBoard.local) await enter();
-    } catch (error) {
-      console.error(error);
-      button.title = "战斗模拟加载失败，点击重试";
-    } finally { button.disabled = false; }
-  };
-  void ready.then(() => {
-    syncEntry();
-    $("replayBtn").after(button);
+  const board = localBoard;
+  void ready.then(async () => {
+    const { setupCombat } = await import("../combat/entry");
+    setupCombat(board, store, room, replay, () => slug, () => !!exitPreview);
   }, () => {});
 }

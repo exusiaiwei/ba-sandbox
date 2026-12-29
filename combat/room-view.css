@@ -1,0 +1,33 @@
+.hosted-layer { position: absolute; inset: 0; z-index: 3; overflow: hidden; user-select: none; }
+.hosted-layer, .hosted-layer * { pointer-events: none !important; }
+.hosted-layer button.roof-pill { pointer-events: auto !important; }
+.hosted-layer > canvas { width: 100%; height: 100%; }
+.hosted-layer .rlbl.sel { z-index: 2; }
+.hosted-layer .rlbl.sel .mh-hp { display: block; }
+.hosted-layer .rlbl.sel:not(.has-hp) .mh-hp-fill { --life: 100%; --health: #7ee5a5; }
+.hosted-open #stage canvas:is(.hosted-attack,.hosted-focus)[data-tool] { cursor: var(--hosted-aim); }
+
+/* 房间与单机共用战斗仪表，给中间的暂停栏和右侧聊天抽屉留出空间。 */
+.hosted-open { --hosted-deck: 82px; }
+.hosted-open :is(#baUnitDock, #baCmdDeck) { z-index: 17; }
+.hosted-open #baCmdDeck .cmd-grid { grid-template-columns: repeat(2, 40px); }
+.hosted-open #baUnitDock { max-width: calc(100vw - 126px); max-height: min(42dvh, 286px); overflow-y: auto; }
+.hosted-open #baUnitDock .ud-head { flex-wrap: nowrap; }
+.hosted-open #baUnitDock .ud-chips:empty { display: none; }
+.hosted-open #baUnitDock .ud-vitals:has([hidden]) { grid-template-columns: 1fr; }
+.hosted-open #baUnitDock .ud-mini-card { min-width: 0; height: auto; align-items: stretch; }
+.hosted-open #baUnitDock .ud-mini-top { gap: 5px; }
+.hosted-open #baUnitDock .ud-mini-top i { display: grid; place-items: center; flex: none; }
+.hosted-open #baUnitDock .ud-mini-top b { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.hosted-open #baUnitDock .ud-mini-card .ud-track { height: 3px; }
+.hosted-open #baCmdDeck .cmd-float-tip { max-width: 65vw; overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 880px) {
+  .hosted-open :is(#baUnitDock, #baCmdDeck) { bottom: 64px; }
+}
+@media (max-width: 510px) {
+  .hosted-open #baUnitDock .ud-multi-grid { grid-template-columns: 1fr; }
+  .hosted-open #baUnitDock .ud-sil { width: 40px; }
+}
+@media (max-width: 390px) {
+  .hosted-open #baUnitDock .ud-sil { display: none; }
+}

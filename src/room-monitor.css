@@ -38,7 +38,15 @@
 .member-row > div { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .member-row > div span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .member-row small { font-size: var(--instrument-caption); color: var(--muted); }
-.member-row b { font-size: 10px; font-weight: 500; border-radius: 3px; color: var(--accent); background: var(--accent-soft); padding: 1px 4px; white-space: nowrap; }
+.member-row b, #roomMembers [data-seat] { font-size: 10px; font-weight: 500; border-radius: 3px; color: var(--accent); background: var(--accent-soft); padding: 1px 4px; white-space: nowrap; }
+.hosted-open #memberPanel footer, #memberPanel footer[hidden] { display: none; }
+:is(.member-row, #roomMembers) [data-seat="A"] { --seat-color: var(--team-0); }
+:is(.member-row, #roomMembers) [data-seat="B"] { --seat-color: var(--team-1); }
+:is(.member-row, #roomMembers) :is([data-seat="A"], [data-seat="B"]) {
+  color: color-mix(in srgb, var(--seat-color), white 57%);
+  background: color-mix(in srgb, var(--seat-color) 20%, transparent);
+}
+:is(.member-row, #roomMembers) [data-seat="plan"] { color: var(--muted); background: transparent; padding-inline: 0; }
 #memberPanel footer { padding-top: 9px; border-top: 1px solid var(--line); }
 #memberPanel button { padding: 0 9px; font-size: var(--instrument-value); height: 26px; }
 #memberRoom { margin-right: auto; }

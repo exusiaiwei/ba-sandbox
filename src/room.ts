@@ -1,4 +1,5 @@
 // 房间：创建 / 加入 / 离开、分享链接、在线成员，以及光标和正在画的线的广播（y-websocket 的 awareness）。
+import { battleRole, battleRoles, battleStages } from "./room-battle";
 import { packRevision } from "./map-pack-id";
 import { newRoomKey, type Store } from "./store";
 import type { Mark } from "./scene-contract.ts";
@@ -36,6 +37,7 @@ export interface LobbyRoom {
   title: string;
   builtin: boolean;
   online: number;
+  battle?: keyof typeof battleStages;
   replay: { fightId: number | string; mapSlug: string; fileName: string; playing: boolean } | null;
   updatedAt: number;
 }
@@ -45,6 +47,8 @@ export class Room {
   color: string;
   currentTitle = "";
   private lobbyRooms: LobbyRoom[] = [];
+  private lobbyTimer?: number;
+  private lobbyRequest = 0;
   private lastCursor = 0;
   private pendingCursor: [number, number] | null = null;
   private cursorTimer: number | null = null;
@@ -149,7 +153,14 @@ export class Room {
       this.watchPeers();
       this.renderMembers();
     };
+    const stop = this.store.table?.battle?.subscribe(() => {
+      if (this.following !== null && (this.battle?.seat || this.busy(this.following))) this.stopFollow();
+      this.hideToast();
+      this.renderLecture();
+      update();
+    });
     this.detach = () => {
+      stop?.();
       provider.off("sync", sync);
       aw.off("change", update);
     };
@@ -158,9 +169,18 @@ export class Room {
     update();
   }
 
+  private get battle() {
+    return this.store.table?.battle?.state;
+  }
+
+  private busy(id: number) {
+    const role = battleRole(this.battle, id);
+    return role === "A" || role === "B";
+  }
+
   private canBroadcast() {
     const current = this.slug();
-    return !this.privateReplay && (!packRevision(current) || this.store.table?.activity?.map === current);
+    return !this.privateReplay && !this.battle?.seat && (!packRevision(current) || this.store.table?.activity?.map === current);
   }
 
   /** 地图切换后告诉别人自己在哪张图 */
@@ -223,7 +243,7 @@ export class Room {
   }
 
   follow(id: number) {
-    if (this.privateReplay) return;
+    if (this.privateReplay || this.battle?.seat || this.busy(id)) return;
     if (this.store.lecturer !== null && this.store.lecturer !== id) return;
     const p = this.peer(id);
     if (!p) return;
@@ -285,8 +305,8 @@ export class Room {
     if (!aw) return [];
     const out: Peer[] = [];
     aw.getStates().forEach((st, id) => {
-      if (id === aw.clientID || !st.user) return;
-      if ((st.scene ?? null) !== (this.store.shared?.replayId ?? null)) {
+      if (id === aw.clientID || typeof st.user?.name !== "string") return;
+      if (this.busy(id) || (st.scene ?? null) !== (this.store.shared?.replayId ?? null)) {
         out.push({ id, name: st.user.name, color: st.user.color, map: null, cursor: null, draft: null, view: null, summon: null });
         return;
       }
@@ -313,7 +333,9 @@ export class Room {
 
   async create(carry: boolean) {
     const marks = carry && !packRevision(this.slug()) ? this.store.forMap(this.slug()) : [];
-    await this.connect(newRoomKey(), "私密房间", marks);
+    const key = newRoomKey();
+    const connected = await this.connect(key, "私密房间", marks);
+    if (connected && this.store.room?.key === key) return key;
   }
 
   async createPublic(title: string, carry: boolean) {
@@ -335,10 +357,13 @@ export class Room {
   async refreshLobby() {
     const listEl = document.getElementById("roomLobbyList");
     if (!listEl) return;
+    window.clearTimeout(this.lobbyTimer);
+    const request = ++this.lobbyRequest;
     try {
       const r = await fetch(new URL("ws/lobby?protocol=2", location.href), { cache: "no-store" });
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const d = (await r.json()) as { rooms?: LobbyRoom[] };
+      if (request !== this.lobbyRequest) return;
       this.lobbyRooms = d.rooms ?? [];
       if (this.store.room) {
         const hit = this.lobbyRooms.find((x) => x.id === this.store.room?.id);
@@ -352,23 +377,32 @@ export class Room {
         listEl.innerHTML = `<div class="lobby-empty">暂无公开房间，可在下方新建</div>`;
         return;
       }
-      listEl.innerHTML = this.lobbyRooms
+      const html = this.lobbyRooms
         .map((rm) => {
           const onlineTxt = rm.online > 0 ? `<span class="online">${rm.online} 人在线</span>` : `<span>空闲</span>`;
+          const stage = rm.battle === "waiting" || rm.battle === "playing" ? " · " + battleStages[rm.battle] : "";
           const rpTxt = rm.replay
             ? ` · 复盘${rm.replay.mapSlug ? ` ${esc(this.mapName(rm.replay.mapSlug))}` : ""}${rm.replay.fightId ? ` #${esc(String(rm.replay.fightId))}` : ""}`
             : "";
           return `<div class="lobby-row">
             <div class="lobby-info">
               <b>${esc(rm.title)}${rm.builtin ? `<em class="tag">默认</em>` : ""}</b>
-              <small>${onlineTxt}${rpTxt}</small>
+              <small>${onlineTxt}${stage}${rpTxt}</small>
             </div>
-            <button type="button" data-join-key="${rm.key}" data-join-title="${esc(rm.title)}">进入</button>
+            <button type="button" data-join-id="${esc(rm.id)}">进入</button>
           </div>`;
         })
         .join("");
+      if (listEl.innerHTML !== html) listEl.innerHTML = html;
     } catch {
+      if (request !== this.lobbyRequest) return;
       listEl.innerHTML = `<div class="lobby-empty">未检测到本地或远端同步服务（运行 <code>cd server &amp;&amp; npm start</code> 即可启用大厅与联机）</div>`;
+    } finally {
+      if (request === this.lobbyRequest && !this.store.room && !$("roomPanel").hidden) {
+        this.lobbyTimer = window.setTimeout(() => {
+          if (!this.store.room && !$("roomPanel").hidden && !document.hidden) void this.refreshLobby();
+        }, 5000);
+      }
     }
   }
 
@@ -380,11 +414,14 @@ export class Room {
   private async connect(key: string, title: string, marks: Mark[] = []) {
     try {
       await this.store.joinRoom(key, marks);
+      if (this.store.room?.key !== key) return false;
       this.currentTitle = title;
       this.renderPanel();
       this.onRoomChange?.();
+      return true;
     } catch (e) {
       if ((e as Error).name !== "AbortError") alert("未加入房间，当前方案已保留。 " + (e as Error).message);
+      return false;
     }
   }
 
@@ -410,11 +447,16 @@ export class Room {
       this.renderPanel();
       if (opening) void this.refreshLobby();
     };
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && !this.store.room && !$("roomPanel").hidden) void this.refreshLobby();
+    });
+    $("roomRefresh").title = "刷新人数、对战与复盘状态";
     $("roomRefresh").onclick = () => void this.refreshLobby();
     $("roomLobbyList").onclick = (e) => {
-      const b = (e.target as HTMLElement).closest<HTMLButtonElement>("button[data-join-key]");
+      const b = (e.target as HTMLElement).closest<HTMLButtonElement>("button[data-join-id]");
       if (!b) return;
-      void this.join(b.dataset.joinKey!, b.dataset.joinTitle || "");
+      const room = this.lobbyRooms.find(r => r.id === b.dataset.joinId);
+      if (room) void this.join(room.key, room.title);
     };
     $("roomCreatePub").onclick = () => {
       const input = $<HTMLInputElement>("roomPubTitle");
@@ -502,17 +544,18 @@ export class Room {
     const { isLecturer, watchingLecture, lectureReady, roomProvider: provider } = this.store;
     const btn = $<HTMLButtonElement>("lectureToggle");
     btn.hidden = watchingLecture;
-    btn.disabled = this.store.readOnly || (this.privateReplay && !isLecturer) || !lectureReady || !provider?.synced;
+    btn.disabled = !!this.battle || this.store.readOnly || (this.privateReplay && !isLecturer) || !lectureReady || !provider?.synced;
     const label = isLecturer ? "结束讲解" : "开始讲解";
     if (btn.textContent !== label) btn.textContent = label;
     btn.classList.toggle("primary", !isLecturer);
     const hint = $("lectureHint");
-    const text = isLecturer ? this.store.shared ? "你是讲解师 · 控制复盘进度与镜头" : "你是讲解师 · 控制规划镜头"
+    const text = this.battle ? "对战结束后可开始讲解"
+      : isLecturer ? this.store.shared ? "你是讲解师 · 控制复盘进度与镜头" : "你是讲解师 · 控制规划镜头"
       : watchingLecture ? `讲解师 · ${this.peer(this.store.lecturer!)?.name ?? "连接中…"}`
       : !provider?.synced ? "等待房间连接…" : !lectureReady ? "当前服务器未启用讲解式"
       : this.store.shared ? "讲解师控制复盘进度与镜头" : "其他成员可跟随讲解师的规划镜头";
     if (hint.textContent !== text) hint.textContent = text;
-    $("roomSummon").hidden = this.privateReplay || isLecturer || watchingLecture;
+    $("roomSummon").hidden = this.privateReplay || !!this.battle?.seat || isLecturer || watchingLecture;
   }
 
   private memberHtml = "";
@@ -524,14 +567,20 @@ export class Room {
       list.innerHTML = "";
       return;
     }
-    const me = `<li><i style="background:${this.color}"></i>${esc(this.name)}（我）${this.store.isLecturer ? " · 讲解师" : ""}</li>`;
+    const dot = (color: string) => `<i style="background:${/^#[0-9a-f]{6}$/i.test(color) ? color : "currentColor"}"></i>`;
+    const badge = (id?: number) => {
+      const role = battleRole(this.battle, id);
+      return role ? `<b data-seat="${role}">${battleRoles[role]}</b>` : "";
+    };
+    const me = `<li>${dot(this.color)}${esc(this.name)}（我）${this.store.isLecturer ? " · 讲解师" : ""}${badge()}</li>`;
     const peers = this.peers();
     const html = me + peers.map((p) => {
       const where = p.map && p.map !== this.slug() ? ` · ${esc(this.mapName(p.map))}` : "";
-      if (this.privateReplay || this.store.lecturer !== null)
-        return `<li><i style="background:${p.color}"></i>${esc(p.name)}<small>${this.store.lecturer === p.id ? "讲解师" : where}</small></li>`;
+      const who = `${dot(p.color)}${esc(p.name)}${badge(p.id)}<small>${this.store.lecturer === p.id ? "讲解师" : where}</small>`;
+      if (this.privateReplay || this.store.lecturer !== null || this.battle?.seat || this.busy(p.id))
+        return `<li>${who}</li>`;
       const on = this.following === p.id;
-      return `<li><i style="background:${p.color}"></i>${esc(p.name)}<small>${where}</small><button data-id="${p.id}" class="${on ? "on" : ""}" title="画面跟着对方走：换图、移动、缩放都同步">${on ? "跟随中" : "跟随"}</button></li>`;
+      return `<li>${who}<button data-id="${p.id}" class="${on ? "on" : ""}" title="画面跟着对方走：换图、移动、缩放都同步">${on ? "跟随中" : "跟随"}</button></li>`;
     }).join("");
     if (html !== this.memberHtml) {
       this.memberHtml = html;
