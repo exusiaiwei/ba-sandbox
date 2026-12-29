@@ -60,6 +60,7 @@ test("房间复盘版本不同会保留原规划，不能把版本冲突当作�
   await replay.followRoom();
   assert.equal(failures[0].retry, false);
   assert.match(failures[0].text, /版本不同.*结束复盘/);
+  assert.doesNotMatch(failures[0].text, /保存批注/);
   assert.equal(store.doc, prev);
   assert.equal(store.switchingReplay, true);
   recording.envId = "new";

@@ -209,7 +209,7 @@ export class Store {
     if (!link?.provider.synced) throw new Error("等待规划房间连接");
     if (create && (link.binding.permission !== "write" || this.readOnly)) throw new Error("当前房间只读");
     if (!matchesReplayVersion(invite, env)) {
-      throw new Error("沙盘版本不同。请先保存批注，结束复盘后全员刷新，再打开录像。");
+      throw new Error("沙盘版本不同。请等大家结束复盘，全员刷新后再打开录像。");
     }
     const { replayId, envId, mapSlug, mapRevision, fileId } = invite;
     const session = await RoomSession.connect(link.room, this.site.envId, signal, {
