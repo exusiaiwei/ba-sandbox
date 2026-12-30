@@ -16,6 +16,7 @@ import { negotiateRoom, RoomProtocolError } from "../src/room-protocol.ts";
 
 import { RoomTable } from "../src/room-table.ts";
 import { downloadRoomMapPack, roomMapTransfer, uploadRoomMapPack } from "../src/room-map-pack.ts";
+import { MAX_ORDER } from "../server/room-battle.mjs";
 import { verifyMapPack } from "../server/map-pack.mjs";
 
 const envA = "ba-0000000000000001", envB = "ba-0000000000000002";
@@ -790,15 +791,19 @@ test("托管对战只向当前两席定向中继，兼容旧端，不碰规划�
   sendTable(legacy, order, "4");
   sendTable(a, { ...frame, revision: 0 }, "5");
   sendTable(a, frame, JSON.stringify("x".repeat(128 * 1024)));
-  sendTable(guest, order, JSON.stringify("x".repeat(4096)));
+  sendTable(guest, order, JSON.stringify("x".repeat(MAX_ORDER)));
   // 中继仅重建受信任的路由头，不能把对方控制消息或伪造时钟塞进房间。
   sendTable(a, { ...frame, battle: null, activity: { revision: 90 }, pong: 1, id: 8 }, '{"tick":1}');
   host.frame("x".repeat(128 * 1024 - 2));
   player.order({ point: [20, 50] });
-  await until(() => frames.length >= 2 && orders.length >= 1);
+  const batch = { kind: "reinforce", request: "batch1", point: [40, 50],
+    purchases: Array(72).fill({ unitId: 374, mods: { 456: 1643, 457: 2006, 458: 1655, 459: 1660, 460: 1662 } }) };
+  assert.ok(Buffer.byteLength(JSON.stringify(batch)) > 4096);
+  player.order(batch);
+  await until(() => frames.length >= 2 && orders.length >= 2);
   assert.deepEqual(frames[0], { tick: 1 });
   assert.equal(frames[1].length, 128 * 1024 - 2);
-  assert.deepEqual(orders, [{ point: [20, 50] }]);
+  assert.deepEqual(orders, [{ point: [20, 50] }, batch]);
   assert.equal(guest.table.activity.revision, activity.revision);
   assert.equal(a.table.activity, activity);
   assert.equal(chess.state, previous);
@@ -815,10 +820,10 @@ test("托管对战只向当前两席定向中继，兼容旧端，不碰规划�
   sendTable(guest, order, "6");
   sendTable(a, frame, "7");
   player.order("新席位");
-  await until(() => orders.length >= 2);
+  await until(() => orders.length >= 3);
   await host.leave();
   await until(() => !player.state && !watch.state);
-  assert.deepEqual(orders, [{ point: [20, 50] }, "新席位"]);
+  assert.deepEqual(orders, [{ point: [20, 50] }, batch, "新席位"]);
   assert.equal(frames.length, 2);
   assert.equal(old.battle.supported, false);
   assert.equal(a.table.activity, activity);

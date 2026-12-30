@@ -3,6 +3,7 @@ import type { HeightField } from "../src/heightfield.ts";
 import type { BuildingHit } from "../src/buildings.ts";
 import type { Mark } from "../src/scene-contract.ts";
 import { sameVisionRules } from "../src/vision-rules.ts";
+import { fetchCardBytes } from "./card-source.ts";
 import { normalizeOrder, roster, type Command, type Input, type Opening, type Output } from "./hosted/contract.ts";
 import type { Frame, Point, Side } from "./room-contract.ts";
 
@@ -12,6 +13,7 @@ interface Options {
   marks: readonly Mark[];
   garrisonAt(p: Point): BuildingHit | null;
   signal?: AbortSignal;
+  cardBytes?: ArrayBuffer;
   frames(a: Frame, b: Frame): void;
   error(message: string, fatal?: true): void;
 }
@@ -48,11 +50,7 @@ export async function openHost(options: Options): Promise<Host> {
   const { signal, hf, frames, error } = options;
   signal?.throwIfAborted();
   const opening = openingFor(options);
-  const response = await fetch(new URL("./data/cards.json", import.meta.url), {
-    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30000)]) : AbortSignal.timeout(30000),
-  });
-  if (!response.ok) throw Error("无法读取战斗数据");
-  const cards = await response.arrayBuffer();
+  const cards = options.cardBytes ?? await fetchCardBytes(signal);
   signal?.throwIfAborted();
   const worker = new Worker(new URL("./hosted/worker.ts", import.meta.url), { type: "module" });
   return new Promise((resolve, reject) => {
@@ -83,8 +81,11 @@ export async function openHost(options: Options): Promise<Host> {
       order(side, value) {
         if (closed || (side !== "A" && side !== "B")) return;
         const order = normalizeOrder(value, hf.W, hf.H);
-        if (order) send({ op: "order", side, order });
-        else if (side === "A") error("请检查所选单位和落点");
+        if (order) {
+          // 只采信本机沙盘拾取到的建筑，客端不能指定驻楼容量和坐标。
+          const hit = order.kind === "unload" && order.point ? options.garrisonAt(order.point) : null;
+          send({ op: "order", side, order, building: hit?.dist === 0 ? hit : undefined });
+        } else if (side === "A") error("请检查所选单位和落点");
       },
     };
     signal?.addEventListener("abort", close, { once: true });

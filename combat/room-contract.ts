@@ -6,13 +6,26 @@ export type OrderFrame = {
   kind: "move" | "attackMove" | "attack"; point?: Point; target?: string; queued?: number;
 };
 export type UnitFrame = {
-  id: string; team: Side; unitId: number; mods?: Record<number, number>;
+  id: string; team: Side; unitId: number; mods?: Mods;
   pos: Point; heading: number; hp: number; maxHp: number; altitude?: number; roof?: number;
-  order?: OrderFrame; stressPct?: number; crit?: number;
+  order?: OrderFrame; stressPct?: number; crit?: number; cargo?: number; freight?: number;
 };
 export type ActionFrame = { kind: "fire" | "hit" | "kill"; point: Point; from?: Point; team: Side };
-export type Frame = { tick: number; time: number; paused: boolean; units: UnitFrame[]; events: ActionFrame[] };
-export type Order = {
+// 订单只携带单位与改装选项编号，价格、容量、入口与路线由托管方确定。
+export type Mods = Record<number, number>;
+export type CardSpec = { unitId: number; mods?: Mods };
+export type PurchaseSpec = CardSpec & { passengers?: CardSpec[]; freight?: number };
+export type SupplyRequest =
+  | { kind: "reinforce"; point: Point; purchases: PurchaseSpec[] }
+  | { kind: "refit"; ids: [string]; mods: Mods };
+export type Receipt = { request: string; ok: boolean; reason?: string };
+export type Frame = {
+  tick: number; time: number; paused: boolean; units: UnitFrame[]; events: ActionFrame[];
+  started?: boolean; incoming?: number; receipts?: Receipt[];
+};
+export type Order = (SupplyRequest & { request: string }) | {
+  kind: "unload"; ids: string[]; point?: Point;
+} | {
   kind: "stop" | "move" | "attackMove" | "attack"; ids: string[];
   point?: Point; target?: string; append?: boolean;
 };

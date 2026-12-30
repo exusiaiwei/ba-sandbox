@@ -78,6 +78,30 @@ async function joinBattle(p, side, from = "#combatEntry") {
   assert.ok(frame.units.some(u => u.team === side));
 }
 
+async function applyMod(page, slot, value) {
+  await page.selectOption('#combat-refit select[data-mod="' + slot + '"]', String(value));
+  await page.click('#combat-refit [data-apply]');
+  await page.waitForSelector("#combat-refit", { state:"hidden" });
+}
+
+async function requestBatch(page, carrier, squad, slot, value) {
+  if (carrier === 81) await page.keyboard.press("n");
+  else await page.click("#hostedReserve");
+  await page.click('#unitList [data-id="' + carrier + '"]');
+  await page.click('#reserve-queue [data-add="' + squad + '"]');
+  assert.equal(await page.locator("#reserve-queue .reserve-item").count(), 1);
+  await page.click("#reserve-queue [data-refit]");
+  await applyMod(page, slot, value);
+  if (process.env.ROOM_SCREEN) await page.screenshot({path: process.env.ROOM_SCREEN + "-reserve-" + carrier + ".png"});
+  const point = await page.evaluate(() => sb.view.project(3990,3960));
+  await page.mouse.click(point.x,point.y);
+  await wait(page, () => sb.player.observe().incoming === 1 ||
+    document.querySelector("#hostedNotice").textContent.includes("无法"));
+  assert.equal((await observe(page)).incoming, 1, await page.textContent("#hostedNotice"));
+  await page.waitForSelector("#reserve-queue", {state:"hidden"});
+  await page.waitForSelector("#unitPanel", {state:"hidden"});
+}
+
 async function exercise() {
   const { A, B } = await setup();
   const plan = p => p.evaluate(() => sb.editor.planning.observe().marks);
@@ -140,6 +164,16 @@ async function exercise() {
   await B.mouse.click(rect.x + rect.width / 2, rect.y + rect.height / 2);
   await B.waitForSelector("#baUnitDock:not([hidden])");
   assert.ok(await B.isVisible("#baCmdDeck [data-code=Q]"));
+  assert.equal(own.unitId, 425);
+  await B.click("#baUnitDock [data-refit]");
+  await applyMod(B, 527, 1880);
+  await wait(B, id => sb.player.observe().units.some(u => u.id === id && u.mods?.[527] === 1880), own.id);
+  assert.ok((await observe(B)).receipts.at(-1).ok);
+  assert.equal((await observe(A)).receipts?.length ?? 0, 0);
+  await requestBatch(A, 81, 57, 99, 274);
+  assert.equal((await observe(B)).incoming ?? 0, 0);
+  assert.deepEqual(await plan(B), original);
+  console.log("暂停中红方开局改装、蓝方增援配载、队列及回执隔离通过");
   const point = await B.evaluate(() => sb.view.project(3980,3853));
   await B.mouse.click(point.x,point.y,{button:"right"});
   await wait(B, id => sb.player.observe().units.some(u => u.id === id && u.order?.kind === "move"), own.id);
@@ -148,6 +182,20 @@ async function exercise() {
   if (process.env.ROOM_SCREEN) await B.screenshot({path: process.env.ROOM_SCREEN + "-selected.png"});
   console.log("鼠标选中与右键移动、暂停中回显己方命令通过");
   await A.click("#hostedPlay");
+  await wait(B, () => sb.player.observe().started);
+  assert.equal(await B.isVisible("#baUnitDock [data-refit]"), false);
+  await requestBatch(B, 235, 60, 211, 552);
+  for (const [page, unitId, slot, mod] of [[A,81,99,274],[B,235,211,552]]) {
+    await wait(page, id => sb.player.observe().units.some(u => u.unitId === id), unitId);
+    const frame = await observe(page);
+    const unit = frame.units.find(u => u.unitId === unitId);
+    assert.equal(unit.mods?.[slot], mod);
+    assert.equal(unit.cargo, 1);
+    assert.equal(unit.team, frame.side);
+    assert.equal(frame.incoming ?? 0, 0);
+    assert.ok(frame.units.filter(u => u.team !== frame.side).every(u => u.cargo === undefined));
+  }
+  console.log("持续运行中下单、双方改装及随车班组按队抵达通过");
   await wait(B, () => sb.player.observe().tick > 155);
   await A.click("#hostedPlay");
   await wait(B, () => sb.player.observe().paused);
@@ -156,7 +204,12 @@ async function exercise() {
   assert.notDeepEqual(paused.units.find(u => u.id === own.id)?.pos, own.pos);
   assert.equal(paused.tick, (await observe(A)).tick);
   assert.deepEqual(await plan(B),original);
-  console.log("双方视野、指令归属、移动、暂停与规划隔离通过");
+  const arrival = paused.units.find(u => u.unitId === 235);
+  const stop = await B.evaluate(id => sb.player.issue({kind:"stop", ids:[id]}), arrival.id);
+  assert.equal(stop.ok, true);
+  await wait(B, id => sb.player.observe().units.some(u => u.id === id && !u.order), arrival.id);
+  assert.equal(await B.isVisible("#baUnitDock [data-refit]"), false);
+  console.log("双方视野、指令归属、增援可控、移动、暂停与规划隔离通过");
   await A.click("#hostedPlay");
   await wait(B, () => !sb.player.observe().paused);
   await B.click("#hostedExit");
@@ -172,6 +225,7 @@ async function exercise() {
       !document.querySelector(".hosted-layer"));
     assert.deepEqual(await plan(p),original);
     assert.ok(await p.isVisible("#hudActions #chatBtn"));
+    assert.equal(await p.locator("#combat-refit, #reserve-queue").count(), 0);
   }
   await joinBattle(A,"A");
   await joinBattle(B,"B");

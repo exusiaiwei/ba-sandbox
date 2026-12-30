@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { RoomBattle as Relay, MAX_FRAME } from "../server/room-battle.mjs";
+import { RoomBattle as Relay, MAX_FRAME, MAX_ORDER } from "../server/room-battle.mjs";
 import { RoomBattle, battleRole } from "../src/room-battle.ts";
 import { RoomTable } from "../src/room-table.ts";
 
@@ -16,7 +16,7 @@ test("中继按连接和方向限速，拒绝超大或拥堵消息，空闲后�
   const frame = size => relay.recipient(a, { ...route, kind: "frame" }, size);
   const order = size => relay.recipient(b, { ...route, kind: "order" }, size);
   assert.equal(frame(MAX_FRAME + 1), undefined);
-  assert.equal(order(4097), undefined);
+  assert.equal(order(MAX_ORDER + 1), undefined);
   for (let i = 0; i < 3; i++) assert.equal(frame(MAX_FRAME), b);
   assert.equal(frame(1), undefined);
   for (let i = 0; i < 10; i++) assert.equal(order(4096), a);
@@ -28,6 +28,29 @@ test("中继按连接和方向限速，拒绝超大或拥堵消息，空闲后�
   a.bufferedAmount = b.bufferedAmount = 0;
   assert.equal(frame(1), b);
   assert.equal(order(1), a);
+  now = 1100;
+  assert.equal(order(MAX_ORDER), a);
+  assert.equal(order(MAX_ORDER), undefined, "整批改装按大小扣除流量额度");
+  assert.equal(order(4096), a);
+  assert.equal(order(4096), a);
+  assert.equal(order(1), undefined);
+});
+
+test("整批增援可以在指令字节上限内转发，超限或断线不假报下单成功", () => {
+  const sent = [], received = [];
+  const host = new RoomBattle(() => {}, () => false);
+  const guest = new RoomBattle(() => {}, (header, bytes) => { sent.push(header); host.packet(header, bytes); return true; });
+  const state = { id: "game", map: "west", host: "甲", guest: "乙", guestId: "first" };
+  host.receive({ ...state, seat: "A" });
+  guest.receive({ ...state, seat: "B" });
+  host.onOrder = value => received.push(value);
+  const atLimit = "x".repeat(MAX_ORDER - 2);
+  guest.order(atLimit);
+  assert.throws(() => guest.order(atLimit + "x"), /未发出/);
+  host.packet(sent[0], Buffer.from(JSON.stringify(atLimit + "x")));
+  guest.receive();
+  assert.throws(() => guest.order({}), /未发出/);
+  assert.deepEqual(received, [atLimit]);
 });
 
 test("联机能力变化独立通知，不发送拥堵帧，端侧按局号、客席和方向过滤数据", () => {

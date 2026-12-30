@@ -111,7 +111,9 @@ export async function enter() {
     signal.addEventListener("abort",()=>reserveActions.remove());
     signal.addEventListener("abort",()=>side.remove());
     let library=false, team:Team="A";
-    const editor=refitEditor(world,signal);
+    const shop = { cards: world.cards, environment: world.environment, get freeAir() { return s.sim.freeAir; },
+      reinforceBatchAt: world.reinforceBatchAt };
+    const editor=refitEditor(shop,signal);
     const cargo=loadoutPanel(world,signal,editor,(order,existing)=>{
       try {
         s.outfit(existing,order.passengers??[],order.freight);
@@ -119,7 +121,7 @@ export async function enter() {
         update();
       } catch(error) { notify((error as Error).message); }
     },()=>{ picker(false); update(); });
-    const queue=reserveQueue(world,ui,signal,editor,()=>picker(false),update,notify);
+    const queue=reserveQueue(shop,ui,signal,editor,()=>picker(false),update,notify);
     const bar=toolbar.bind(world,view,ui,()=>{
       picker(false);
       input.reset();

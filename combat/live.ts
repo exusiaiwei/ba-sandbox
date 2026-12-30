@@ -16,6 +16,7 @@
 // the rules. Omitting economy lets the editor add reinforcements freely.
 import type { localBoard } from "../src/main";
 import type { Mark } from "../src/scene-contract.ts";
+import { fetchCardBytes } from "./card-source.ts";
 import { bindCombat } from "./binding.ts";
 import type { Card } from "./engine/engagement.ts";
 import { navigation } from "./navigation";
@@ -75,9 +76,7 @@ export function localClock(board: NonNullable<typeof localBoard>) {
     const hf = board.view.hf, current = board.capture();
     const local = () => generation === token && board.view.hf === hf && current() && board.local;
     if (!hf || !local()) throw new Error("请在本地地图中启用推演");
-    const response = await fetch(new URL("./data/cards.json", import.meta.url), { signal: options.signal });
-    if (!response.ok) throw new Error("无法读取战斗数据");
-    const data = await response.arrayBuffer();
+    const data = await fetchCardBytes(options.signal);
     if (!local()) throw new Error("地图或方案已切换");
     const { environment, cards: catalogue } = await bindCombat(board.environment, data, hf.rules);
     if (!local()) throw new Error("地图或方案已切换");

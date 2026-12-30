@@ -5,6 +5,9 @@ import { hasPopover } from "../src/shell-ui";
 import { bindClock, clockControls, glyph, retreat } from "./play-controls";
 import { createSeat } from "./room-player";
 import { createRoomView } from "./room-view";
+import { bindCombat } from "./binding";
+import { fetchCardBytes } from "./card-source";
+import { supplyOrders } from "./room-supply";
 import { openHost } from "./host";
 import type { Frame, Side } from "./room-contract";
 import "./style.css";
@@ -25,7 +28,7 @@ export async function enterRoom(board: Board, channel: RoomBattle, room: Room, c
   const ctl = new AbortController(), { signal } = ctl;
   const root = document.createElement("section");
   root.id = "hostedMatch";
-root.innerHTML = `
+  root.innerHTML = `
     <div id="battle-hud" class="hud-cluster instrument">
       <div id="hostedSeats"><b data-side="A"></b><span> / </span><b data-side="B"></b></div>
       <span class="sep"></span>
@@ -56,6 +59,7 @@ root.innerHTML = `
   updateClock(0, false);
   let host: Host | undefined, layer: ReturnType<typeof createRoomView> | undefined;
   let seat: ReturnType<typeof createSeat> | undefined;
+  let orders: ReturnType<typeof supplyOrders> | undefined;
   let match: string | undefined, guest: string | undefined;
   let paused = true, lastTick = -1, lastFrame = 0, notice = 0, timer = 0;
   let preview: ReturnType<Board["beginPreview"]> | undefined;
@@ -138,6 +142,7 @@ root.innerHTML = `
   function receive(value: unknown) {
     const frame = seat?.accept(value);
     if (!frame || signal.aborted) return;
+    orders?.accept(frame.receipts);
     lastFrame = performance.now();
     const initial = lastTick < 0;
     const phaseChanged = initial || paused !== frame.paused;
@@ -188,9 +193,13 @@ root.innerHTML = `
     renderBar();
     const { hf, map, marks, garrisonAt } = preview;
     const environment = board.environment, catalog = environment.catalog;
+    const cardBytes = await fetchCardBytes(signal);
+    const { cards } = await bindCombat(environment, cardBytes, hf.rules);
+    if (signal.aborted) return;
+    if (!current()) throw Error("房间已变化，请重新进入");
     if (side === "A") {
       const engine = await openHost({
-        hf, environment, marks, garrisonAt, signal,
+        hf, environment, marks, garrisonAt, signal, cardBytes,
         frames(a, b) {
           if (signal.aborted) return;
           latestB = b;
@@ -224,7 +233,8 @@ root.innerHTML = `
         else channel.order(order);
       });
     if (dev) dev.player = seat.player;
-    layer = createRoomView({ view: board.view, catalog, preview, side, notify,
+    orders = supplyOrders(seat.player, signal);
+    layer = createRoomView({ view: board.view, catalog, preview, side, notify, cards, submit: orders.submit,
       send(order) { const result = seat!.player.issue(order); if (!result.ok) notify(result.reason); },
     });
     draw = () => layer?.draw();
@@ -249,7 +259,7 @@ root.innerHTML = `
       }
       if (e.code === "Space" && target instanceof HTMLButtonElement && target !== play) return;
       if (e.code === "Space" && !e.repeat) toggle();
-      if (!e.ctrlKey && !e.metaKey && ["KeyW","KeyA","KeyS","KeyD","KeyQ","KeyE","Escape","ShiftLeft","ShiftRight","AltLeft","AltRight"].includes(e.code)) return;
+      if (!e.ctrlKey && !e.metaKey && ["KeyW","KeyA","KeyS","KeyD","KeyQ","KeyE","KeyN","KeyU","Escape","ShiftLeft","ShiftRight","AltLeft","AltRight"].includes(e.code)) return;
       if ((e.ctrlKey || e.metaKey) && !["KeyZ", "KeyY", "KeyD"].includes(e.code)) return;
       block(e);
     }, { capture: true, signal });

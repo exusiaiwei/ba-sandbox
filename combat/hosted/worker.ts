@@ -70,9 +70,10 @@ self.onmessage = async ({ data }: MessageEvent<Input>) => {
       publish();
       schedule();
     } else if (game && data.op === "order") {
-      const accepted = await game.order(data.side, data.order);
-      if (!accepted && data.side === "A") send({ op: "error", message: "指令未执行，请检查目标和落点" });
-      if (accepted && game.paused && !dirty) {
+      const accepted = await game.order(data.side, data.order, data.building);
+      const hasReceipt = data.order.kind === "refit" || data.order.kind === "reinforce";
+      if (!accepted && !hasReceipt && data.side === "A") send({ op: "error", message: "指令未执行，请检查目标和落点" });
+      if ((accepted || hasReceipt) && game.paused && !dirty) {
         dirty = true;
         schedule();
       }

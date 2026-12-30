@@ -1,16 +1,17 @@
 import { randomBytes } from "node:crypto";
 
 export const MAX_FRAME = 128 * 1024;
+export const MAX_ORDER = 32 * 1024;
 const token = () => randomBytes(16).toString("hex");
 
 // 传输限额按连接计，换座或重开不重置。过载时丢弃，绝不积压到下一局。
-function allow(ws, key, rate, burst) {
+function allow(ws, key, rate, burst, cost = 1) {
   const now = performance.now();
   const bucket = ws[key] ??= { at: now, tokens: burst };
   bucket.tokens = Math.min(burst, bucket.tokens + (now - bucket.at) * rate / 1000);
   bucket.at = now;
-  if (bucket.tokens < 1) return false;
-  bucket.tokens--;
+  if (bucket.tokens < cost) return false;
+  bucket.tokens -= cost;
   return true;
 }
 
@@ -62,13 +63,14 @@ export class RoomBattle {
 
   recipient(ws, { kind, battleId, guestId, revision }, size) {
     const m = this.match;
-    if (!m?.guest || m.id !== battleId || m.guest.id !== guestId || revision !== m.revision || !size) return;
+    if (!m?.guest || m.id !== battleId || m.guest.id !== guestId || revision !== m.revision || !Number.isSafeInteger(size) || size <= 0) return;
     const frame = kind === "frame" && ws === m.host.ws;
     const order = kind === "order" && ws === m.guest.ws;
     if (!frame && !order) return;
     const peer = frame ? m.guest.ws : m.host.ws;
     if (peer.bufferedAmount > 256 * 1024) return;
+    // 多辆车的改装和乘员可能超过 4 KiB。整批转发，按原指令大小扣额度，不扩大总吞吐。
     if (frame ? size <= MAX_FRAME && allow(ws, "battleFrames", 12, 3) :
-        size <= 4096 && allow(ws, "battleOrders", 30, 10)) return peer;
+        size <= MAX_ORDER && allow(ws, "battleOrders", 30, 10, Math.ceil(size / 4096))) return peer;
   }
 }

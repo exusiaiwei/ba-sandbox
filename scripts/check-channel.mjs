@@ -18,7 +18,7 @@ const cards = files.filter(path => /^cards-.*\.json$/.test(path));
 assert.equal(cards.length, Number(enabled), "战斗卡与发布渠道不一致");
 assert.equal(sources.some(js => js.includes("combatEntry")), enabled, "战斗入口与发布渠道不一致");
 assert.equal(sources.some(js => js.includes("battle-play")), enabled, "战斗控制与发布渠道不一致");
-for (const id of ["roomDuelCreate", "hostedMatch"]) {
+for (const id of ["roomDuelCreate", "hostedMatch", "hostedReserve"]) {
   assert.equal(sources.some(js => js.includes(id)), enabled, id + " 与发布渠道不一致");
 }
 assert(!existsSync(join(root, "game")), "不能将宿主机挂载的标牌放进站点镜像");

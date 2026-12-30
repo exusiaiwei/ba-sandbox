@@ -13,7 +13,7 @@ import { createUnitCatalog } from "../src/units.ts";
 import { cards } from "./fixtures.mjs";
 import { openingFor } from "./host.ts";
 import { normalizeOrder, roster } from "./hosted/contract.ts";
-import { createHostModel } from "./hosted/model.ts";
+import { createHostModel, prepareHost } from "./hosted/model.ts";
 
 const unit = (color, x, unitId = 51) => ({
   type: "unit", map: "town", color, unitId, pts: [[x, 6]], id: "original-" + x, label: "private",
@@ -22,10 +22,10 @@ const blue = unit("own", 100), red = unit("enemy", 1150, 235);
 const deployed = marks => roster(marks, "town", 3600, 18);
 const command = (kind, id, x) => ({ kind, ids: [id], point: [x, 6] });
 
-function match(marks, deck = cards, route = async (_, a, b) => ({ path: [a, b] })) {
+function match(marks, deck = cards, route = async (_, a, b) => ({ path: [a, b] }), spawns = []) {
   const size = { w: 3600, h: 18, px: 1 }, n = size.w * size.h;
   const hf = new HeightField({
-    info: { slug: "town", size: [size.w, size.h], height: size, landcover: size },
+    info: { slug: "town", spawns, size: [size.w, size.h], height: size, landcover: size },
     height: new Float32Array(n), building: new Float32Array(n), landcover: new Uint8Array(n),
   });
   const grid = makeGrid(size, hf.data.landcover, hf.data.building, []);
@@ -195,7 +195,161 @@ test("满编双侧命令和交火不超过帧上限，战损和压力只向己�
   m.close();
 });
 
+const ground = [{ team: 0, unit: "ground", p: [25, 6] }, { team: 1, unit: "ground", p: [3570, 6] }];
+const reserve = (request, ...purchases) => ({ kind: "reinforce", request, purchases, point: [290, 6] });
+const carrier = { unitId: 22, mods: { 4: 10 }, passengers: [{ unitId: 57, mods: { 814: 3346 } }] };
+
+test("增援命令只保留单位和改装编号，拒绝无效落点、请求、数量、选项和载荷", () => {
+  const valid = reserve("red-123", carrier);
+  const parse = cmd => normalizeOrder(cmd, 3600, 18);
+  const clean = parse({ ...valid, side: "B", purchases: [{ ...carrier, entry: "B-2", cost: -1,
+    passengers: [{ ...carrier.passengers[0], hp: 100 }] }] });
+  assert.deepEqual(clean, valid);
+  clean.purchases[0].passengers[0].mods[814] = 33;
+  assert.equal(carrier.passengers[0].mods[814], 3346);
+  for (const request of [undefined, "", "#ab", "a".repeat(41)]) assert.equal(parse({ ...valid, request }), undefined);
+  for (const purchases of [[], [{}], Array(1), Array(49).fill(carrier), [{ unitId: 22, passengers: [null] }],
+    [{ unitId: 22, freight: -10 }], [{ unitId: 22, freight: Infinity }], [{ unitId: 22, mods: { 7: "3" } }],
+    [{ unitId: 22, mods: Object.fromEntries(Array.from({ length: 65 }, (_, i) => [i, 1])) }]])
+    assert.equal(parse({ ...valid, purchases }), undefined);
+  for (const id of ["arrival-0", "arrival-1/-1", "arrival-1/x", "arrival-123/01", "arrival-3/0/1"])
+    assert.equal(parse(command("move", id, 100)), undefined);
+  assert.equal(parse({ ...valid, point: [3601, 6] }), undefined);
+  assert.equal(parse({ kind: "unload", ids: ["arrival-10"], point: [0, -1] }), undefined);
+  assert.equal(parse({ kind: "refit", ids: ["u1", "u2"], request: "r", mods: {} }), undefined);
+});
+
+test("开局改装按归属裁决，恢复默认配置和失败回执不改原部署，首次播放后锁定", async () => {
+  const marks = [blue, red], m = match(marks);
+  const refit = (request, id, mods) => ({ kind: "refit", request, ids: [id], mods });
+  assert.equal(m.frame("B").started, false);
+  assert.equal(await m.order("B", refit("b1", "u1", { 38: 93 })), false);
+  assert.equal(await m.order("B", refit("b2", "u2", { 211: 99999 })), false);
+  assert.equal(await m.order("B", refit("b3", "u2", { 211: 552 })), true);
+  assert.deepEqual(m.frame("B").units.find(u => u.id === "u2").mods, { 211: 552 });
+  assert.equal(await m.order("B", refit("b4", "u2", {})), true);
+  assert.equal(m.frame("B").units.find(u => u.id === "u2").mods, undefined);
+  assert.deepEqual(m.frame("B").receipts.map(r => r.ok), [false, false, true, true]);
+  assert.deepEqual(m.frame("A").receipts, []);
+  assert.equal(await m.order("A", refit("b1", "u1", { 38: 93 })), true);
+  assert.deepEqual(m.frame("A").units.find(u => u.id === "u1").mods, { 38: 93 });
+  m.pause(false);
+  m.pause(true);
+  assert.equal(m.frame("A").started, true);
+  assert.equal(m.frame("A").tick, 0);
+  assert.equal(await m.order("A", refit("a2", "u1", {})), false);
+  assert.match(m.frame("A").receipts.at(-1).reason, /开始后/);
+  assert.deepEqual(marks, [unit("own", 100), unit("enemy", 1150, 235)]);
+});
+
+test("联机增援带改装和乘员，从己方入口定时到场，路径和载员仅己方可见，卸车后可下令", async () => {
+  const m = match([blue, unit("enemy", 3400)], cards, undefined, ground);
+  const cmd = reserve("new", carrier);
+  assert.deepEqual(await Promise.all([m.order("A", cmd), m.order("A", cmd)]), [true, true]);
+  assert.equal(m.frame("A").incoming, 1);
+  assert.deepEqual(m.frame("A").receipts, [{ request: "new", ok: true }]);
+  assert.deepEqual(m.frame("B").receipts, []);
+  assert.equal(m.frame("B").incoming, 0);
+  m.pause(false);
+  for (let i = 0; i < 49; i++) m.step();
+  assert.equal(m.frame("A").incoming, 1);
+  m.step();
+  assert.equal(m.frame("A").incoming, 0);
+  const v = m.frame("A").units.find(u => u.id === "arrival-1");
+  assert.deepEqual(v.pos, ground[0].p);
+  assert.deepEqual(v.mods, carrier.mods);
+  assert.equal(v.cargo, 1);
+  assert.deepEqual(v.order, { kind: "move", point: cmd.point });
+  const unload = { kind: "unload", ids: [v.id] };
+  assert.equal(await m.order("B", unload), false);
+  assert.equal(await m.order("A", { ...unload, point: [200, 6] }), true);
+  assert.deepEqual(m.frame("A").units.find(u => u.id === v.id).order, { kind: "move", point: [200, 6] });
+  assert.equal(await m.order("A", unload), true);
+  const squad = m.frame("A").units.find(u => u.id === "arrival-1/0");
+  assert.deepEqual(squad.mods, carrier.passengers[0].mods);
+  assert.equal(await m.order("A", command("move", squad.id, 130)), true);
+  assert.equal(await m.order("A", command("move", v.id, 150)), true);
+  assert.equal(await m.order("B", command("move", squad.id, 130)), false);
+  assert.equal(await m.order("B", { ...reserve("new", { unitId: 166, freight: 1400 }), point: [3300, 6] }), true);
+  for (let i = 0; i < 50; i++) m.step();
+  const truck = m.frame("B").units.find(u => u.id === "arrival-2");
+  assert.deepEqual(truck.pos, ground[1].p);
+  assert.equal(truck.freight, 1400);
+  assert.equal(m.frame("A").units.some(u => u.id === truck.id), false);
+});
+
+test("增援整批校验，超载、改装无效和路径失败均不留下订单，回执只保留最近八条", async () => {
+  const m = match([blue, red], cards, async () => null, ground);
+  for (const [i, spec] of [{ unitId: 99999 }, { unitId: 57, mods: { 814: 0 } },
+    { ...carrier, passengers: [{ unitId: 57, mods: { 4: 10 } }] },
+    { ...carrier, passengers: [{ unitId: 22 }] }, { ...carrier, freight: 10 },
+    { ...carrier, passengers: Array(2).fill({ unitId: 57 }) }, { unitId: 51 }, { unitId: 22 },
+    { unitId: 166, freight: 3001 }].entries()) {
+    assert.equal(await m.order("A", reserve("r" + i, carrier, spec)), false);
+    assert.equal(m.frame("A").incoming, 0);
+    assert.ok(m.frame("A").receipts.at(-1).reason);
+  }
+  assert.equal(m.frame("A").receipts.length, 8);
+  assert.equal(m.frame("A").receipts[0].request, "r1");
+  assert.deepEqual(m.frame("B").receipts, []);
+});
+
+test("异步寻路中保留乘员名额，整批失败释放，双方同时下单也不超过 96", async () => {
+  let finish;
+  const m = match([...Array(93).fill(blue), red], cards, (_, a, b) =>
+    new Promise(resolve => { finish = ok => resolve(ok ? { path: [a, b] } : null); }), ground);
+  const blueOrder = m.order("A", reserve("a1", carrier));
+  assert.equal(await m.order("B", reserve("b1", { unitId: 22 })), false);
+  assert.match(m.frame("B").receipts[0].reason, /96/);
+  finish(false);
+  assert.equal(await blueOrder, false);
+  const redOrder = m.order("B", reserve("b2", carrier));
+  finish(true);
+  assert.equal(await redOrder, true);
+  assert.equal(m.frame("B").incoming, 1);
+  assert.equal(await m.order("A", reserve("a2", { unitId: 57 })), false);
+  m.pause(false);
+  for (let i = 0; i < 50; i++) m.step();
+  assert.equal(m.frame("B").incoming, 0);
+  assert.equal(await m.order("A", reserve("a3", { unitId: 57 })), false);
+});
+
 const read = file => readFileSync(new URL(file, import.meta.url));
+
+function site(hf) {
+  const source = JSON.parse(read("./data/cards-source.json"));
+  return { ...SITE_PROFILE, source: "site", unitsRevision: source.unitsSha256.slice(0, 16),
+    rulesRevision: source.rulesRevision, rules: hf.rules, catalog: createUnitCatalog(JSON.parse(read("../public/units.json"))) };
+}
+
+test("托管沿用原图路网按本方目的地择优选入口，加载真实单位表核验改装与乘员", async () => {
+  const file = f => read("../public/maps/cold-harbor/" + f);
+  const info = JSON.parse(file("map.json"));
+  const rgba = f => sharp(file(f)).ensureAlpha().raw().toBuffer();
+  const grids = decodeMapGrids(info, await rgba("height.png"), await rgba("landcover.png"));
+  const hf = new HeightField({ info, ...grids, roadPatches: new Uint32Array(Uint8Array.from(file("roads.bin")).buffer),
+    navigation: new Blob([file("navigation.bin")]) });
+  const marks = ["own", "enemy"].map((color, i) => ({ ...unit(color, 0), map: info.slug,
+    pts: [info.spawns.find(p => p.unit === "ground" && p.team === i).p] }));
+  const opening = openingFor({ hf, environment: site(hf), marks, garrisonAt: () => null });
+  const m = await prepareHost(opening, Uint8Array.from(read("./data/cards.json")).buffer);
+  const starts = info.spawns.filter(p => p.unit === "ground" && p.team === 1);
+  // 远端 Bravo 走第一处入口，Echo 走第二处；不能把出生点按直线距离选死。
+  for (const [i, request] of ["Bravo", "Echo"].entries()) {
+    const point = info.caps.find(cap => cap.label === request).c;
+    assert.equal(await m.order("B", { kind: "reinforce", request, point, purchases: [
+      { unitId: 235, mods: { 211: 552 }, passengers: [{ unitId: 60 }] },
+    ] }), true);
+    m.pause(false);
+    for (let t = 0; t < 50; t++) m.step();
+    const u = m.frame("B").units.find(v => v.id === "arrival-" + (i + 1));
+    assert.deepEqual(u.pos, starts[i].p);
+    assert.deepEqual(u.order.point, point);
+    assert.deepEqual(u.mods, { 211: 552 });
+    assert.equal(u.cargo, 1);
+  }
+  m.close();
+});
 
 test("独立线程读取签名图导航和战斗卡，暂停心跳不推进，B 可在首步前下令", { timeout: 15000 }, async t => {
   const pack = await verifyMapPack(read("../tests/fixtures/flat.synthetic.bamap"));
@@ -204,9 +358,7 @@ test("独立线程读取签名图导航和战斗卡，暂停心跳不推进，B 
   const grids = decodeMapGrids(info, await rgba("height.png"), await rgba("landcover.png"));
   const hf = new HeightField({ info, ...grids, roadPatches: new Uint32Array(),
     navigation: new Blob([pack.files.get("navigation.bin")]), pack, tactical: { ignored() {} } });
-  const source = JSON.parse(read("./data/cards-source.json"));
-  const environment = { ...SITE_PROFILE, source: "site", unitsRevision: source.unitsSha256.slice(0, 16),
-    rulesRevision: source.rulesRevision, rules: hf.rules, catalog: createUnitCatalog(JSON.parse(read("../public/units.json"))) };
+  const environment = site(hf);
   const marks = [unit("own", 50, 57), unit("enemy", 250)].map(m => ({ ...m, map: info.slug, pts: [[m.pts[0][0], 150]] }));
   const house = { idx: 42, x: 50, y: 150, standH: 21, canEnterNow: true, eye: 9, cap: 12,
     footprints: [{ wx: 50, wz: 150, hx: 8, hz: 6, c: 1, s: 0, shape: "box" }] };
@@ -238,6 +390,11 @@ test("独立线程读取签名图导航和战斗卡，暂停心跳不推进，B 
   assert.deepEqual(queued.b.units.find(u => u.id === "u2").order, { kind: "move", point: [180, 150] });
   assert.deepEqual(queued.a, first.a);
   assert.deepEqual(await frame(), queued);
+  worker.postMessage({ op: "order", side: "B", order:
+    { kind: "refit", request: "invalid", ids: ["u2"], mods: { 38: 99999 } } });
+  const bad = await frame();
+  assert.equal(bad.b.receipts[0].ok, false);
+  assert.deepEqual(bad.a, first.a);
   worker.postMessage({ op: "pause", paused: false });
   let active = await frame(), sent = 0;
   while (active.a.tick < 20) {

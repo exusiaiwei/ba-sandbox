@@ -71,7 +71,7 @@ export function selectFriendly(side: Side, visible: ReadonlyMap<string, UnitFram
 
 /** 按住鼠标时单位也可能消失，松手必须重验目标，不能把追击错发成地面移动。 */
 export function fieldOrder(side: Side, visible: ReadonlyMap<string, UnitFrame>, selected: ReadonlySet<string>,
-  target: string | undefined, point: Point | null, attackMove: boolean, append: boolean): Order | undefined {
+  target: string | undefined, point: Point | null, attackMove: boolean, append: boolean): Extract<Order, { kind: "stop" | "move" | "attackMove" | "attack" }> | undefined {
   const ids = [...selectFriendly(side, visible, selected, [], "extend")];
   if (!ids.length) return;
   if (target !== undefined) {

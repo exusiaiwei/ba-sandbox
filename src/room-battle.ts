@@ -27,6 +27,7 @@ export function battleRole(state: BattleState | undefined, peerId?: number) {
 
 type Packet = { kind: "frame" | "order"; battleId: string; guestId: string };
 
+const limits = { frame: 128 * 1024, order: 32 * 1024 };
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
 
@@ -78,7 +79,7 @@ export class RoomBattle {
     const content = JSON.stringify(value);
     if (!content) return false;
     const data = encoder.encode(content);
-    if (data.length > (kind === "frame" ? 128 * 1024 : 4096)) return false;
+    if (data.length > limits[kind]) return false;
     return this.send({ kind, battleId: s.id, guestId: s.guestId }, data);
   }
 
@@ -92,7 +93,7 @@ export class RoomBattle {
     if (!s?.guestId || battleId !== s.id || guestId !== s.guestId) return;
     const accept = kind === "frame" && s.seat === "B" ? this.onFrame :
       kind === "order" && s.seat === "A" ? this.onOrder : undefined;
-    if (!accept) return;
+    if (!accept || bytes.length > limits[kind]) return;
     let value;
     try { value = JSON.parse(decoder.decode(bytes)); }
     catch { return; }

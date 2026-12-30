@@ -1,6 +1,6 @@
 import type { Card, Team, Unit } from "./engine/engagement.ts";
 import { unitIcon } from "../src/icons";
-import { cardDetails, type RefitEditor } from "./refit";
+import { cardDetails, type RefitEditor, type CardShop } from "./refit";
 import { capacity } from "./transport.ts";
 import type { Sandbox } from "./live";
 import type { Purchase } from "./reinforcements";
@@ -14,7 +14,7 @@ export const infantryFilter = `<div class="cargo-filter">
 
 // Both pickers keep their filter, scroll position and row heights while the
 // manifest changes. A starting vehicle has a hard limit. Reserves can walk.
-export function infantryList(world:Sandbox, root:HTMLElement, team:Team, country:string,
+export function infantryList(world:CardShop, root:HTMLElement, team:Team, country:string,
   add:(card:Card)=>void, remove:(id:number)=>void) {
   const list=root.querySelector<HTMLElement>(".cargo-list")!;
   const filter=root.querySelector<HTMLInputElement>(".cargo-filter input")!;

@@ -26,7 +26,7 @@
   color:var(--text); border-radius:var(--r-sm); padding:7px 12px;
   font-size:12px; z-index:70; pointer-events:none; text-align:center;
 }
-.hosted-open :is(#labels,#mapGuide,#roomPanel,#hudActions,#unitPanel,#roomToast) { display:none !important; }
+.hosted-open :is(#labels,#mapGuide,#roomPanel,#hudActions,#roomToast) { display:none !important; }
 .hosted-open #rightRail { z-index:36; bottom:12px; }
 .hosted-open #rightRail:has(#chatPanel:not([hidden])) { bottom:var(--rail-bottom); }
 .hosted-open #chatPanel { flex-basis:300px; }

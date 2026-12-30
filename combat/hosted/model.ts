@@ -1,4 +1,5 @@
 // 托管端持有完整推演。输入只认席位和命令，输出按双方视角分别重建，不复制整个 Unit 或事件。
+import type { BuildingHit } from "../../src/buildings.ts";
 import { HeightField } from "../../src/heightfield.ts";
 import { makeGrid, snapPoint, type NavGrid } from "../../src/navigation.ts";
 import { decodeGraphs, GraphNavigator } from "../../src/game-navigation.ts";
@@ -11,7 +12,8 @@ import { DT, distance, type Card, type Event, type Unit } from "../engine/engage
 import { formation } from "../engine/drill-orders.ts";
 import { assault, canEngage } from "../commands.ts";
 import type { ActionFrame, Frame, OrderFrame, Point, Side, UnitFrame } from "../room-contract.ts";
-
+import { entryCosts } from "../spawns.ts";
+import { createSupplies } from "./supplies.ts";
 import { inside, normalizeOrder, type Opening } from "./contract.ts";
 
 type Route = Parameters<typeof createSandbox>[0]["route"];
@@ -31,12 +33,13 @@ function effect(e: Event, visible: Map<string, Unit>, side: Side): ActionFrame |
 }
 
 type ModelInput = Pick<Opening, "marks" | "houses"> & {
+  costs?: Parameters<typeof createSandbox>[0]["costs"];
   hf: HeightField; cards: Map<number, Card>; grid: NavGrid; route: Route;
 };
 
-export function createHostModel({ hf, cards, grid, route, marks, houses }: ModelInput) {
+export function createHostModel({ hf, cards, grid, route, costs, marks, houses }: ModelInput) {
   const world = createSandbox({
-    hf, cards, grid, map: hf.data.info.slug, route, marks: () => marks,
+    hf, cards, grid, map: hf.data.info.slug, spawns: hf.data.info.spawns, route, costs, marks: () => marks,
     garrisonAt: p => houses.get(p.join(",")) ?? null,
   });
   const s = world.session;
@@ -48,6 +51,7 @@ export function createHostModel({ hf, cards, grid, route, marks, houses }: Model
   // 与驻楼指令一样按路径对象绑定。寻路、追击、冲楼都可能产生新终点，
   // 只有玩家主动选择的移动或攻击移动才会回传坐标。取消/切换后旧路径可回收。
   const destinations = new WeakMap<Point[], Point>();
+  const supplies = createSupplies(world, destinations);
   function currentOrder(u: Unit, visible: Map<string, Unit>): OrderFrame | undefined {
     if (!u.order) return;
     const queued = u.queue?.length ? { queued: u.queue.length } : {};
@@ -65,6 +69,8 @@ export function createHostModel({ hf, cards, grid, route, marks, houses }: Model
         hp: u.hp, maxHp: u.card.hp, ...(u.card.mods ? { mods: { ...u.card.mods } } : {}),
         ...(u.air ? { altitude: u.air.height } : {}), ...(house ? { roof: house.standH } : {}) };
       if (u.team === side) {
+        if (u.card.seats) item.cargo = s.transport.passengers(u).length;
+        if (u.card.freightCapacity) item.freight = u.freight;
         const levels = u.parts?.levels;
         item.crit = !u.squad && levels ? packCrit(levels.火控, levels.装填, levels.观瞄, levels.机动) : 0;
         item.stressPct = Math.min(100, Math.round(100 * u.pressure / (u.card.maxStress || 1)));
@@ -73,7 +79,8 @@ export function createHostModel({ hf, cards, grid, route, marks, houses }: Model
       }
       units.push(item);
     }
-    return { tick: Math.round(s.sim.time / DT), time: s.sim.time, paused: !s.running, units, events: pending[side].splice(0) };
+    return { tick: Math.round(s.sim.time / DT), time: s.sim.time, paused: !s.running, units,
+      events: pending[side].splice(0), ...supplies.status(side) };
   }
   // 不可达时避免每个模拟步都重跑整张图的寻路。成功改道或收到新命令均会
   // 换掉当前 order 对象，只有失败后继续执行同一条追击才需等待半秒重试。
@@ -110,16 +117,28 @@ export function createHostModel({ hf, cards, grid, route, marks, houses }: Model
     // 事件只在发生的那一步裁决，之后即使视野变化也不回补。
     s.sim.events.length = 0;
   }
-  async function order(side: Side, raw: unknown) {
+  async function order(side: Side, raw: unknown, building?: BuildingHit) {
     if (s.sim.finished || (side !== "A" && side !== "B")) return false;
     const cmd = normalizeOrder(raw, hf.W, hf.H);
     if (!cmd) return false;
+    if (cmd.kind === "reinforce" || cmd.kind === "refit") return supplies.order(side, cmd);
     const mine = new Map(s.field.filter(u => canCommand(side, u)).map(u => [u.id, u]));
     const units: Unit[] = [];
     for (const id of cmd.ids) {
       const u = mine.get(id);
-      if (!u || (cmd.append && (u.queue?.length ?? 0) >= 32)) return false;
+      if (!u || ("append" in cmd && cmd.append && (u.queue?.length ?? 0) >= 32)) return false;
       units.push(u);
+    }
+    if (cmd.kind === "unload") {
+      if (!units.every(s.canUnload)) return false;
+      if (building && cmd.point) houses.set([building.x, building.y].join(","), building);
+      const results = await Promise.all(units.map(async u => {
+        const accepted = await s.unloadAt(u, cmd.point ? building ?? cmd.point : "here");
+        if (accepted && u.order?.onArrival === "unloadAll")
+          destinations.set(u.order.path, cmd.point ?? [...u.pos]);
+        return accepted;
+      }));
+      return results.every(Boolean);
     }
     if (cmd.kind === "stop") {
       units.forEach(s.stop);
@@ -144,7 +163,10 @@ export function createHostModel({ hf, cards, grid, route, marks, houses }: Model
   }
   return {
     order, step, frame, close: s.close,
-    pause(on: boolean) { if (on) s.pause(); else s.play(); },
+    pause(on: boolean) {
+      if (on) s.pause();
+      else { supplies.start(); s.play(); }
+    },
     get paused() { return !s.running; },
   };
 }
@@ -160,7 +182,8 @@ export async function prepareHost(input: Opening, cardBytes: ArrayBuffer) {
     input.rubble.length ? (x, y) => hf.building(x, y) : undefined);
   if (!data.navigation) throw Error("当前地图缺少导航数据，请重新打开地图");
   const raw = data.navigation.stream().pipeThrough(new DecompressionStream("gzip"));
-  const nav = new GraphNavigator(grid, decodeGraphs(await new Response(raw).arrayBuffer(), data.info.slug, grid));
+  const graphs = decodeGraphs(await new Response(raw).arrayBuffer(), data.info.slug, grid);
+  const nav = new GraphNavigator(grid, graphs);
   const route: Route = async (unit, from, point, fast) => {
     const dest = snapPoint(point, grid, 18);
     if (!dest) return null;
@@ -169,5 +192,6 @@ export async function prepareHost(input: Opening, cardBytes: ArrayBuffer) {
       undefined, height - hf.ground(...dest), height);
     return result && { path: result.path, fallback: result.source === "fallback" };
   };
-  return createHostModel({ hf, cards, grid, route, marks, houses });
+  return createHostModel({ hf, cards, grid, route, marks, houses,
+    costs: async (from, to) => entryCosts(graphs.main, from, to) });
 }

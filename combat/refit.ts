@@ -3,7 +3,12 @@ import { type UnitCatalog, unitModSummary } from "../src/units";
 import { unitIcon } from "../src/icons";
 import type { Card, Team } from "./engine/engagement";
 import { configuredCard } from "./catalog";
-import type { Sandbox } from "./live";
+// Shared picker data. Room guests never need a local simulation or the opposing roster.
+export type CardShop = {
+  cards: Map<number, Card>;
+  environment: { catalog: UnitCatalog };
+  readonly freeAir?: boolean;
+};
 
 export function cardDetails(catalog: UnitCatalog) {
   return {
@@ -18,7 +23,7 @@ export type RefitEditor=ReturnType<typeof refitEditor>;
 
 // A private draft for each individual purchase, including passengers.
 // Apply is atomic, cancel never touches the queue, the simulation or the board.
-export function refitEditor(world:Sandbox, signal:AbortSignal) {
+export function refitEditor(world:CardShop, signal:AbortSignal) {
   const { canModify, effectiveUnit } = cardDetails(world.environment.catalog);
   const panel=document.createElement("dialog");
   panel.id="combat-refit";
@@ -26,7 +31,7 @@ export function refitEditor(world:Sandbox, signal:AbortSignal) {
   panel.setAttribute("aria-label","改装配置");
   document.body.append(panel);
   signal.addEventListener("abort",()=>panel.remove());
-  function open(cards:Card[], team:Team, apply:(cards:Card[])=>void, at=0) {
+  function open(cards:Card[], team:Team, apply:(cards:Card[])=>void | Promise<void>, at=0) {
     if (panel.open || !cards.some(canModify)) return;
     const draft=[...cards];
     let index=canModify(cards[at]) ? at : cards.findIndex(canModify);
@@ -47,9 +52,23 @@ export function refitEditor(world:Sandbox, signal:AbortSignal) {
     select.value=String(index);
     select.onchange=()=>{ index=Number(select.value); render(); };
     get("[data-cancel]").onclick=get("[data-back]").onclick=()=>panel.close();
-    get("[data-apply]").onclick=()=>{
-      try { apply(draft); panel.close(); }
-      catch(e) { error.textContent=(e as Error).message; }
+    const commit = get("[data-apply]") as HTMLButtonElement;
+    panel.oncancel = e => { if (commit.disabled) e.preventDefault(); };
+    commit.onclick = async () => {
+      try {
+        const pending = apply(draft);
+        if (pending) {
+          commit.disabled = true;
+          for (const control of panel.querySelectorAll<HTMLButtonElement | HTMLSelectElement>("button,select"))
+            control.disabled = true;
+          await pending;
+        }
+        panel.close();
+      } catch (e) {
+        for (const control of panel.querySelectorAll<HTMLButtonElement | HTMLSelectElement>("button,select"))
+          control.disabled = false;
+        error.textContent = (e as Error).message;
+      }
     };
     function render() {
       const active=panel.querySelector<HTMLSelectElement>("select[data-mod]:focus")?.dataset.mod;
@@ -58,7 +77,7 @@ export function refitEditor(world:Sandbox, signal:AbortSignal) {
       option.textContent=(index+1)+" · "+c.name+(c.mods?" · 已改装":"");
       get(".refit-title i").innerHTML=unitIcon(effectiveUnit(c),team==="A"?"own":"enemy",20);
       get(".refit-title b").textContent=c.name;
-      get(".refit-title small").textContent=world.session.sim.freeAir && c.wing ? "免费" : c.cost+" 点";
+      get(".refit-title small").textContent=world.freeAir && c.wing ? "免费" : c.cost+" 点";
       const stats=[c.hp+" HP"];
       if(c.roster) stats.push(c.roster.length+" 人");
       if(c.seats) stats.push(c.seats+" 座");

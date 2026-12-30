@@ -73,3 +73,69 @@ test("同一暂停帧可刷新指令；双方复用席位时忽略敌军状态�
       { order: { kind: "attack", queued: 33 } }, { order: { kind: "move", point: [NaN, 0] } }])
     assert.equal(accept({ ...frame, units: [{ ...mine, ...bad }] }), undefined);
 });
+
+test("两席都能独立下单，出发点、载荷和改装只带选项，不让调用方指定阵营与卡面", () => {
+  for (const side of ["A","B"]) {
+    const commands = [];
+    const { player, accept } = createSeat({ match: "1", side, size: [100, 100], map: "sample" },
+      u => "name " + u.unitId, o => commands.push(o));
+    const own = unit("u1", side), enemy = unit("u2", side === "A" ? "B" : "A");
+    const start = { ...frame, tick: 0, time: 0, started: false, units: [own, enemy] };
+    accept(start);
+    const refit = { kind: "refit", request: "refit_1", ids: ["u1"], mods: { 3: 7 } };
+    const arrival = { kind: "reinforce", request: "buy-1", point: [50, 30], purchases: [
+      { unitId: 22, mods: { 20: 1 }, passengers: [{ unitId: 57, mods: { 2: 8 } }] },
+      { unitId: 10, freight: 5 }
+    ] };
+    for (const bad of [{ ...refit, ids: ["u2"] }, { ...refit, mods: { a: 12 } }, { ...refit, request: "" },
+      { ...arrival, request: "-".repeat(41) }, { ...arrival, point: [101, 20] }, { ...arrival, purchases: [] },
+      { ...arrival, purchases: [{ unitId: 22, passengers: Array(96).fill({ unitId: 57 }) }] },
+      { ...arrival, purchases: [{ unitId: 22, passengers: [{ unitId: 57, mods: { 1: null } }] }] },
+      { ...arrival, purchases: [{ unitId: 22, freight: Infinity }] }])
+      assert.equal(player.issue(bad).ok, false);
+    assert.deepEqual(player.issue({ ...refit, team: enemy.team, unitId: 2 }), { ok: true, tick: 0 });
+    for (const phase of [{ started: true }, { paused: false }, { tick: 1, time: .05 }]) {
+      accept({ ...start, ...phase });
+      assert.equal(player.issue(refit).ok, false);
+    }
+    const input = structuredClone(arrival);
+    input.team = enemy.team;
+    input.purchases[0].entry = "not-ours";
+    input.purchases[0].passengers[0].hp = 5000;
+    assert.equal(player.issue(input).ok, true);
+    input.purchases[0].passengers[0].mods[2] = 4;
+    assert.deepEqual(commands, [refit, arrival]);
+
+    const truck = { ...unit("arrival-4", side), cargo: 1, freight: 200 };
+    accept({ ...frame, units: [enemy, truck] });
+    const drop = { kind: "unload", ids: [truck.id], point: [90, 20] };
+    assert.equal(player.issue({ ...drop, ids: [truck.id, enemy.id] }).ok, false);
+    assert.equal(player.issue({ ...drop, point: [90, NaN] }).ok, false);
+    assert.equal(player.issue(drop).ok, true);
+    assert.deepEqual(commands.at(-1), drop);
+    accept({ ...frame, units: [enemy, truck, unit("arrival-4/0", side)] });
+    assert.equal(player.issue({ kind: "move", ids: ["arrival-4/0"], point: [2,3] }).ok, true);
+  }
+});
+
+test("新帧保留本方待发数量、载员、补给和回执，丢弃敌方载荷及非法数据", () => {
+  const { player, accept } = setup();
+  const truck = { ...unit("u1","A"), cargo: 1, freight: 450.5 };
+  const enemy = { ...truck, id: "u2", team: "B" };
+  const receipt = { request: "cmd1", ok: false, reason: "超出载重" };
+  const value = { ...frame, started: true, incoming: 7, units: [truck, enemy], receipts: [{ ...receipt, extras: "private" }] };
+  accept(value);
+  value.receipts[0].ok = true;
+  const snapshot = player.observe();
+  assert.equal(snapshot.started, true);
+  assert.equal(snapshot.incoming, 7);
+  assert.deepEqual(snapshot.receipts, [receipt]);
+  assert.equal(snapshot.units[0].cargo, 1);
+  assert.equal(snapshot.units[0].freight, 450.5);
+  assert.ok(!("cargo" in snapshot.units[1] || "freight" in snapshot.units[1]));
+  for (const invalid of [{ incoming: -1 }, { incoming: 97 }, { started: 1 }, { receipts: Array(9).fill(receipt) },
+    { receipts: [{ ...receipt, request: "bad!" }] }, { receipts: [{ ...receipt, reason: "x".repeat(161) }] },
+    { receipts: [{ ...receipt, ok: 1 }] }, { units: [{ ...truck, cargo: .5 }] }, { units: [{ ...truck, freight: -1 }] }])
+    assert.equal(accept({ ...frame, ...invalid }), undefined);
+  assert.deepEqual(player.observe(), snapshot);
+});

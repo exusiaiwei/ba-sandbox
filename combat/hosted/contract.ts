@@ -2,7 +2,7 @@ import type { UnitCatalogData } from "../../src/units.ts";
 import type { MapData } from "../../src/maps.ts";
 import type { Mark } from "../../src/scene-contract.ts";
 import type { BuildingHit } from "../../src/buildings.ts";
-import type { Frame, Order, Point, Side } from "../room-contract.ts";
+import type { CardSpec, Frame, Mods, Order, Point, PurchaseSpec, Side } from "../room-contract.ts";
 import type { RubbleFootprint, SmokePuff } from "../../src/heightfield.ts";
 import type { verifyCombat } from "../binding.ts";
 
@@ -15,11 +15,12 @@ export type Opening = {
   marks: Mark[];
   houses: Map<string, BuildingHit>;
 };
-export type Command = { op: "order"; side: Side; order: Order } | { op: "pause"; paused: boolean };
+export type Command = { op: "order"; side: Side; order: Order; building?: BuildingHit } | { op: "pause"; paused: boolean };
 export type Input = Command | { op: "init"; opening: Opening; cards: ArrayBuffer };
 export type Output = { op: "frame"; a: Frame; b: Frame } | { op: "error"; message: string; fatal?: true };
 
-const unitId = (id: unknown): id is string => typeof id === "string" && /^u(?:[1-9]|[1-8][0-9]|9[0-6])$/.test(id);
+const unitId = (id: unknown): id is string => typeof id === "string" &&
+  /^(?:u(?:[1-9]|[1-8][0-9]|9[0-6])|arrival-[1-9]\d{0,14}(?:\/(?:0|[1-9]\d?))?)$/.test(id);
 function inBounds(p: unknown, w: number, h: number): p is Point {
   return Array.isArray(p) && p.length === 2 && Number.isFinite(p[0]) && Number.isFinite(p[1]) &&
     p[0] >= 0 && p[0] <= w && p[1] >= 0 && p[1] <= h;
@@ -27,14 +28,77 @@ function inBounds(p: unknown, w: number, h: number): p is Point {
 export const inside = ([x, y]: Point, w: number, h: number): Point =>
   [Math.max(0, Math.min(w - .001, x)), Math.max(0, Math.min(h - .001, y))];
 
-export function normalizeOrder(raw: unknown, w: number, h: number): Order | undefined {
+export function requestId(id: unknown): id is string {
+  return typeof id === "string" && /^[a-zA-Z0-9_-]{1,40}$/.test(id);
+}
+
+export function validMods(value: unknown): value is Mods {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== null && proto !== Object.prototype) return false;
+  const entries = Object.entries(value);
+  return entries.length <= 64 && entries.every(([k, v]) => /^(?:0|[1-9]\d{0,14})$/.test(k) && Number.isSafeInteger(v) && v >= 0);
+}
+
+function cardSpec(spec: CardSpec): CardSpec | undefined {
+  if (!spec || !Number.isSafeInteger(spec.unitId) || spec.unitId <= 0 ||
+      (spec.mods !== undefined && !validMods(spec.mods))) return;
+  return { unitId: spec.unitId, ...(spec.mods && { mods: { ...spec.mods } }) };
+}
+
+// 价格、阵营、入口、路径、载重上限等均由托管端解析。计数包含车上未下车的班组。
+function purchases(specs: PurchaseSpec[]) {
+  if (!Array.isArray(specs) || !specs.length || specs.length > 96) return;
+  let count = specs.length;
+  const out: PurchaseSpec[] = [];
+  for (const spec of specs) {
+    const row: PurchaseSpec | undefined = cardSpec(spec);
+    if (!row) return;
+    if (spec.freight !== undefined) {
+      if (!Number.isFinite(spec.freight) || spec.freight < 0) return;
+      row.freight = spec.freight;
+    }
+    if (spec.passengers !== undefined) {
+      if (!Array.isArray(spec.passengers) || (count += spec.passengers.length) > 96) return;
+      row.passengers = [];
+      for (const rider of spec.passengers) {
+        const card = cardSpec(rider);
+        if (!card) return;
+        row.passengers.push(card);
+      }
+    }
+    out.push(row);
+  }
+  return out;
+}
+
+export function normalizeOrder(raw: unknown, w: number, h: number, guard: (id: unknown) => boolean = unitId): Order | undefined {
   const cmd = raw as Order;
-  if (!cmd || !Array.isArray(cmd.ids) || !cmd.ids.length || cmd.ids.length > 64 ||
-      (cmd.append !== undefined && typeof cmd.append !== "boolean")) return;
-  const { kind, append = false } = cmd, ids = [...cmd.ids];
-  if (!ids.every(unitId) || new Set(ids).size !== ids.length) return;
+  if (!cmd) return;
+  const { kind } = cmd;
+  if (kind === "reinforce") {
+    if (!requestId(cmd.request) || !inBounds(cmd.point, w, h)) return;
+    const batch = purchases(cmd.purchases);
+    if (batch) return { kind, request: cmd.request, point: inside(cmd.point, w, h), purchases: batch };
+    return;
+  }
+  if (!Array.isArray(cmd.ids) || !cmd.ids.length || cmd.ids.length > 64) return;
+  const ids = [...cmd.ids];
+  if (!ids.every(guard) || new Set(ids).size !== ids.length) return;
+  if (kind === "refit") {
+    if (ids.length === 1 && requestId(cmd.request) && validMods(cmd.mods))
+      return { kind, request: cmd.request, ids: [ids[0]], mods: { ...cmd.mods } };
+    return;
+  }
+  if (kind === "unload") {
+    if (cmd.point === undefined) return { kind, ids };
+    if (inBounds(cmd.point, w, h)) return { kind, ids, point: inside(cmd.point, w, h) };
+    return;
+  }
+  const { append = false } = cmd;
+  if (typeof append !== "boolean") return;
   if (kind === "stop") return { kind, ids };
-  if (kind === "attack" && unitId(cmd.target)) return { kind, ids, target: cmd.target, append };
+  if (kind === "attack" && cmd.target && guard(cmd.target)) return { kind, ids, target: cmd.target, append };
   if ((kind === "move" || kind === "attackMove") && inBounds(cmd.point, w, h))
     return { kind, ids, point: inside(cmd.point, w, h), append };
 }

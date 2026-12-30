@@ -1,3 +1,4 @@
+import { normalizeOrder, requestId, validMods } from "./hosted/contract.ts";
 import type { Frame, Order, Point, Side, UnitFrame } from "./room-contract.ts";
 
 export interface Observation extends Frame {
@@ -33,8 +34,7 @@ function decode(frame: unknown, seat: Side): Frame | undefined {
       !Number.isFinite(u.heading) || !Number.isFinite(u.hp) || !Number.isFinite(u.maxHp) ||
       u.hp < 0 || u.maxHp <= 0 || (u.altitude !== undefined && !Number.isFinite(u.altitude)) ||
       (u.roof !== undefined && !Number.isFinite(u.roof))) return;
-    if (u.mods !== undefined && (!u.mods || typeof u.mods !== "object" || Array.isArray(u.mods) ||
-      Object.keys(u.mods).length > 64 || Object.entries(u.mods).some(([k,v]) => !/^\d+$/.test(k) || !Number.isSafeInteger(v)))) return;
+    if (u.mods !== undefined && !validMods(u.mods)) return;
     ids.add(u.id);
     const item: UnitFrame = { id: u.id, team: u.team, unitId: u.unitId, pos: [...u.pos], heading: u.heading, hp: u.hp,
       maxHp: u.maxHp, mods: u.mods && { ...u.mods }, altitude: u.altitude, roof: u.roof };
@@ -43,7 +43,15 @@ function decode(frame: unknown, seat: Side): Frame | undefined {
       if (u.hp > 0) enemies.add(u.id);
       continue;
     }
-    const { stressPct, crit, order } = u;
+    const { stressPct, crit, order, cargo, freight } = u;
+    if (cargo !== undefined) {
+      if (!Number.isInteger(cargo) || cargo < 0 || cargo > 96) return;
+      item.cargo = cargo;
+    }
+    if (freight !== undefined) {
+      if (!Number.isFinite(freight) || freight < 0) return;
+      item.freight = freight;
+    }
     if (stressPct !== undefined) {
       if (!Number.isFinite(stressPct) || stressPct < 0 || stressPct > 100) return;
       item.stressPct = stressPct;
@@ -76,7 +84,25 @@ function decode(frame: unknown, seat: Side): Frame | undefined {
       (e.from !== undefined && !point(e.from))) return;
     events.push({ team: e.team, kind: e.kind, point: [...e.point], from: e.from && [...e.from] });
   }
-  return { tick: f.tick, time: f.time, paused: f.paused, units, events };
+  const result: Frame = { tick: f.tick, time: f.time, paused: f.paused, units, events };
+  if (f.started !== undefined) {
+    if (typeof f.started !== "boolean") return;
+    result.started = f.started;
+  }
+  if (f.incoming !== undefined) {
+    if (!Number.isInteger(f.incoming) || f.incoming < 0 || f.incoming > 96) return;
+    result.incoming = f.incoming;
+  }
+  if (f.receipts !== undefined) {
+    if (!Array.isArray(f.receipts) || f.receipts.length > 8) return;
+    result.receipts = [];
+    for (const r of f.receipts) {
+      if (!r || !requestId(r.request) || typeof r.ok !== "boolean" ||
+          (r.reason !== undefined && (typeof r.reason !== "string" || r.reason.length > 160))) return;
+      result.receipts.push({ request: r.request, ok: r.ok, ...(r.reason ? { reason: r.reason } : {}) });
+    }
+  }
+  return result;
 }
 
 /** 人、脚本、远程控制器共用的单方席位。关闭后持有旧引用也无法对下一局发令。 */
@@ -94,22 +120,17 @@ export function createSeat(meta: Pick<Observation, "match" | "map" | "side" | "s
     },
     issue(order) {
       if (closed || !latest) return { ok: false, reason: "席位尚未连接" };
-      if (!order || !["stop", "move", "attackMove", "attack"].includes(order.kind) ||
-          !Array.isArray(order.ids) || !order.ids.length || order.ids.length > 64 ||
-          (order.append !== undefined && typeof order.append !== "boolean") ||
-          new Set(order.ids).size !== order.ids.length ||
-          [...order.ids].some(id => !latest!.units.some(u => u.id === id && u.hp > 0 && u.team === meta.side)))
+      const { units } = latest;
+      // 席位按本方观察值识别单位。托管端还会独立核对权属、目标视野、容量和配置。
+      const msg = normalizeOrder(order, ...meta.size, id => typeof id === "string");
+      if (!msg) return { ok: false, reason: order?.kind === "reinforce"
+        ? "请检查增援队列和落点，含乘员最多 96 个单位" : "请检查所选单位和指令" };
+      if (msg.kind !== "reinforce" && msg.ids.some(id => !units.some(u => u.id === id && u.hp > 0 && u.team === meta.side)))
         return { ok: false, reason: "请选择己方单位" };
-      const msg: Order = { kind: order.kind, ids: order.ids.slice(), append: order.append === true };
-      if (order.kind === "attack") {
-        if (!latest.units.some(u => u.id === order.target && u.team !== meta.side && u.hp > 0))
-          return { ok: false, reason: "目标已丢失" };
-        msg.target = order.target;
-      } else if (order.kind !== "stop") {
-        if (!point(order.point) || order.point.some((v,i) => v < 0 || v > meta.size[i]))
-          return { ok: false, reason: "请在地图内选择落点" };
-        msg.point = [...order.point];
-      }
+      if (msg.kind === "attack" && !units.some(u => u.id === msg.target && u.team !== meta.side && u.hp > 0))
+        return { ok: false, reason: "目标已丢失" };
+      if (msg.kind === "refit" && (latest.started || !latest.paused || latest.time > 0))
+        return { ok: false, reason: "已部署单位只能在开局前改装" };
       try { send(msg); }
       catch (e) { return { ok: false, reason: (e as Error).message }; }
       return { ok: true, tick: latest.tick };

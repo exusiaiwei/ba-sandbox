@@ -1,14 +1,19 @@
 import type { Card, Team } from "./engine/engagement.ts";
 import { unitIcon } from "../src/icons";
 import type { Point } from "../src/route";
-import type { Sandbox } from "./live";
+import type { Purchase } from "./reinforcements";
 import type { UI } from "./input";
 import { infantryFilter, infantryList } from "./loadout";
 import { arrange, type Choice } from "./manifest.ts";
-import { cardDetails, type RefitEditor } from "./refit";
+import { cardDetails, type RefitEditor, type CardShop } from "./refit";
 import { SUPPLY_PRICE } from "./logistics.ts";
 
-export function reserveQueue(world:Sandbox, ui:UI, signal:AbortSignal, editor:RefitEditor,
+type Shop = CardShop & {
+  maxBatch?: number;
+  reinforceBatchAt(team: Team, point: Point, orders: Purchase[], signal: AbortSignal): Promise<unknown>;
+};
+
+export function reserveQueue(world:Shop, ui:Pick<UI, "mode" | "reinforcement">, signal:AbortSignal, editor:RefitEditor,
   close:()=>void, update:()=>void, notify:(text:string)=>void) {
   const { canModify, effectiveUnit, modTitle } = cardDetails(world.environment.catalog);
   const hint = document.getElementById("unitHint")!;
@@ -98,6 +103,7 @@ export function reserveQueue(world:Sandbox, ui:UI, signal:AbortSignal, editor:Re
     rows=arrange(picks);
     strip.hidden = !rows.length;
     modify.disabled=!!sending;
+    strip.querySelector<HTMLButtonElement>("[data-clear]")!.disabled=!!sending;
     modify.hidden=!picks.some(p=>canModify(p.card));
     hint.textContent = sending ? "正在规划增援路线…" : rows.length ?
       "左键地图派出整批 · 右键单位减一" : "点单位加入队列 · 步兵自动配载";
@@ -117,7 +123,7 @@ export function reserveQueue(world:Sandbox, ui:UI, signal:AbortSignal, editor:Re
     let cost = 0;
     items.replaceChildren(...rows.map(({source,order},i)=>{
       const {card,passengers,freight} = order;
-      cost += (world.session.sim.freeAir && card.wing ? 0 : card.cost) + passengers.reduce((sum,c)=>sum+c.cost,0) + freight*SUPPLY_PRICE;
+      cost += (world.freeAir && card.wing ? 0 : card.cost) + passengers.reduce((sum,c)=>sum+c.cost,0) + freight*SUPPLY_PRICE;
       const item = document.createElement("div");
       item.className = "reserve-item";
       item.classList.toggle("editing",active===source && !!card.freightCapacity);
@@ -150,7 +156,7 @@ export function reserveQueue(world:Sandbox, ui:UI, signal:AbortSignal, editor:Re
     }));
     items.scrollLeft = x;
     strip.querySelector("b")!.textContent = "待派出 "+rows.length;
-    strip.querySelector("small")!.textContent = world.session.sim.freeAir && rows.every(r=>r.order.card.wing)
+    strip.querySelector("small")!.textContent = world.freeAir && rows.every(r=>r.order.card.wing)
       ? "免费 · 同时出动" : Number(cost.toFixed(2))+" 点";
     renderLoadout();
   }
@@ -169,6 +175,7 @@ export function reserveQueue(world:Sandbox, ui:UI, signal:AbortSignal, editor:Re
   }
   function add(card:Card) {
     if (sending) return;
+    if (world.maxBatch && picks.length >= world.maxBatch) return notify("每批最多 " + world.maxBatch + " 个单位，含载员");
     const choice={card};
     picks.push(choice);
     if (card.seats || card.freightCapacity) active=choice;
@@ -198,10 +205,11 @@ export function reserveQueue(world:Sandbox, ui:UI, signal:AbortSignal, editor:Re
     active=undefined;
     render();
     try {
-      const tickets = await world.reinforceBatchAt(team,point,rows.map(r=>r.order),job.signal);
+      const count = rows.length;
+      await world.reinforceBatchAt(team,point,rows.map(r=>r.order),job.signal);
       if (job.signal.aborted) return;
       if (!repeat) { sending=undefined; close(); }
-      notify((team==="A"?"蓝方":"红方")+" · 已下达 "+tickets.length+" 个增援指令");
+      notify((team==="A"?"蓝方":"红方")+" · 已下达 "+count+" 个增援指令");
     } catch (e) {
       if (!job.signal.aborted) throw e;
     } finally {
@@ -221,5 +229,5 @@ export function reserveQueue(world:Sandbox, ui:UI, signal:AbortSignal, editor:Re
     e.preventDefault();
     subtract(Number(id));
   },{signal});
-  return { clear, render, open(side:Team) { team=side; render(); }, back, add };
+  return { clear, render, get sending() { return !!sending; }, open(side:Team) { team=side; render(); }, back, add };
 }
