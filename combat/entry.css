@@ -1,4 +1,4 @@
-#roomPanel .room-duel {
+#roomPanel .room-drill {
   display:flex;
   align-items:center;
   gap:8px;
@@ -7,9 +7,9 @@
   border:1px solid var(--line-brass);
   border-radius:var(--r-md);
 }
-.room-duel div { min-width:0; flex:1; }
-.room-duel b { font-size:12px; font-weight:600; }
-.room-duel small {
+.room-drill div { min-width:0; flex:1; }
+.room-drill b { font-size:12px; font-weight:600; }
+.room-drill small {
   display:block;
   color:var(--muted);
   font-size:11px;
@@ -18,4 +18,4 @@
   text-overflow:ellipsis;
   white-space:nowrap;
 }
-.room-duel button { white-space:nowrap; }
+.room-drill button { white-space:nowrap; }

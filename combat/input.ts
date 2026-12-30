@@ -1,6 +1,7 @@
 import { MOUSE } from "three";
 import { closePopovers } from "../src/shell-ui";
-import { canCommand, type Perspective } from "./perspective.ts";
+import type { Perspective } from "./perspective.ts";
+import { canControl, type Control, type Issue } from "./drill-orders.ts";
 import type { View } from "../src/view";
 import type { Point } from "../src/route";
 import { COLORS } from "../src/mark-colors.ts";
@@ -9,9 +10,9 @@ import { eye } from "./helicopters.ts";
 import { FOREST } from "../src/heightfield";
 import type { Sandbox } from "./live";
 import type { FireMission } from "./commands";
-import { command, distance, type Unit } from "./engine/engagement.ts";
-import { formation, selectUnits } from "./engine/drill-orders.ts";
-import { assault, canEngage, doubleClick, dragFacing, fireGate, type Click, type Mode } from "./commands.ts";
+import { distance, type Unit } from "./engine/engagement.ts";
+import { selectUnits } from "./engine/drill-orders.ts";
+import { assault, canEngage, doubleClick, dragFacing, type Click, type Mode } from "./commands.ts";
 
 import type { createLayer, Box, Preview } from "./layer";
 
@@ -30,6 +31,7 @@ export type UI = {
 type Context = {
   selection: UI; view: View; board: Preview; models: ReturnType<typeof createLayer>;
   world: Sandbox;
+  issue: Issue; control: () => Control; follower: boolean;
   update: () => void; notify: (message: string) => void; signal: AbortSignal;
 };
 
@@ -38,27 +40,31 @@ export function bindOrders(ctx: Context) {
   const { houses, plans } = world.session;
   const encounter = () => world.session.sim;
   const field = () => world.session.field;
+  const controllable = (u: Unit) => canControl(ctx.control(), u);
   const canvas = view.canvas;
   const capture = { capture: true, signal };
   const groups = new Map<string, string[]>();
   let tabGroup: Unit[] = [], tabIndex = -1;
   let previous: Click | undefined;
   let trackingTime = -1;
+  const retryAt = new WeakMap<NonNullable<Unit["order"]>, number>();
   function track() {
+    if (ctx.follower) return;
     const sim = encounter();
     if (sim.time === trackingTime || sim.finished) return;
     trackingTime = sim.time;
     for (const u of field()) {
-      if (!u.hp || u.flight || !u.order?.focus || u.routing) continue;
+      if (!u.hp || u.flight || !u.order?.focus || u.routing || (retryAt.get(u.order) ?? 0) > sim.time) continue;
       const v = sim.units.find(v => v.hp && v.id === u.order!.focus);
       if (!v?.seen) continue;
       const b = houses.current(v);
-      if (b && assault(u, v, b, board.hf)) {
-        void plans.redirect(u, houses.target(b), true);
-      } else if (!u.lock && !canEngage(u, v, houses.terrain) &&
-          (u.order.stationary || distance(u.order.path.at(-1)!, v.pos) > 10)) {
-        void plans.redirect(u, v.pos, false);
-      }
+      const enter = b && assault(u, v, b, board.hf);
+      if (!enter && (u.lock || canEngage(u, v, houses.terrain) ||
+          (!u.order.stationary && distance(u.order.path.at(-1)!, v.pos) <= 10))) continue;
+      // A replacement order should pursue immediately. Back off only if this
+      // exact order survives, e.g. the route to a moving contact is blocked.
+      retryAt.set(u.order, sim.time + .5);
+      void plans.redirect(u, enter ? houses.target(b) : [...v.pos], !!enter).catch(report);
     }
   }
   let gesture: { rect: Box; time: number; pointer: number; button: number; select: boolean } | undefined;
@@ -89,6 +95,7 @@ export function bindOrders(ctx: Context) {
   }
   const oldCursor = canvas.style.cursor;
   function cursorKind(): CursorKind {
+    if (ctx.control() === "watch") return "default";
     const {mode,units} = selection;
     if(mode==="strafe" || mode==="bomb" || mode==="precision") return "fire";
     if (mode === "mission") return selection.mission.ammo==="smoke" ? "smoke":"fire";
@@ -122,7 +129,7 @@ export function bindOrders(ctx: Context) {
       oldMiddle = controls.mouseButtons.MIDDLE;
     }
     controls.mouseButtons.MIDDLE = view.mode === "3d" ? MOUSE.ROTATE : MOUSE.PAN;
-    const next=[selection.mode,selection.mission.ammo,selection.perspective,models.rosterVersion,...selection.units.map(u=>u.id)].join("/");
+    const next=[ctx.control(),selection.mode,selection.mission.ammo,selection.perspective,models.rosterVersion,...selection.units.map(u=>u.id)].join("/");
     if(next!==lastSelection) { lastSelection=next; refreshCursor(); }
     if (held || pinned || lastSight) sight();
   }
@@ -137,7 +144,6 @@ export function bindOrders(ctx: Context) {
     selection.strikeCount=1;
     selection.strikeAmmo=undefined;
     selection.reinforcement = undefined;
-    world.unload.cancel();
   }
   const reset = () => {
     disarm();
@@ -148,7 +154,7 @@ export function bindOrders(ctx: Context) {
   function groupKey(key: string, save: boolean) {
     if (key === "Tab") {
       if (!tabGroup.length) tabGroup = selection.units;
-      tabGroup = tabGroup.filter(u => field().includes(u));
+      tabGroup = field().filter(u => controllable(u) && tabGroup.some(v => v.id === u.id));
       if (tabGroup.length < 2) return;
       tabIndex = tabIndex >= tabGroup.length - 1 ? -1 : tabIndex + 1;
       selection.units = tabIndex < 0 ? tabGroup : [tabGroup[tabIndex]];
@@ -159,17 +165,21 @@ export function bindOrders(ctx: Context) {
         notify(`编组 ${key.slice(-1)} · ${selection.units.length} 个单位`);
       } else {
         const ids = groups.get(key);
-        if (ids) selection.units = field().filter(u => ids.includes(u.id));
+        if (ids) selection.units = field().filter(u => controllable(u) && ids.includes(u.id));
       }
     }
     disarm();
     update();
   }
 
-  async function issue(rect: Box, target: Unit | undefined, append: boolean, fast: boolean, heldMs: number) {
+  function report(error: unknown) {
+    if (!signal.aborted) notify(error instanceof Error ? error.message : "无法执行指令");
+  }
+  async function issueAt(rect: Box, target: Unit | undefined, append: boolean, fast: boolean, heldMs: number) {
     const { x, y, x2, y2 } = rect, { units, mode } = selection;
 
-    const sim = encounter();
+    if (ctx.control() === "watch" || !units.every(controllable)) return;
+    const ids = units.map(u => u.id);
     const picked = board.pickBuilding(x, y);
     const building = target ? houses.current(target) : picked;
     const point: Point | null = building ? [building.x, building.y] : target?.pos ?? view.pick(x, y);
@@ -181,17 +191,14 @@ export function bindOrders(ctx: Context) {
       return;
     }
     if (mode==="unload") {
-      const result = await world.unload.confirm(building?.canEnterNow ? building : point, append);
       disarm();
-      if(!result) notify("无法在此处卸载");
-      return;
+      return ctx.issue({kind:"unload", ids, point, building: !!building?.canEnterNow, append});
     }
-    if(mode==="strafe" || mode==="bomb" || mode==="precision") {
-      const results=units.map(u=>world.airStrike(u,point,{mode,ammo:selection.strikeAmmo,
-        count:selection.strikeCount,end:dragged && mode!=="precision" ? end : undefined},append));
-      if(!append) disarm();
-      if(!results.some(Boolean)) notify("请检查挂载、弹药和地图落点");
-      return;
+    if (mode==="strafe" || mode==="bomb" || mode==="precision") {
+      const task = {mode, ammo:selection.strikeAmmo, count:selection.strikeCount,
+        end:dragged && mode!=="precision" ? end : undefined} as const;
+      if (!append) disarm();
+      return ctx.issue({kind:"airStrike", ids, point, task, append});
     }
     if (mode==="mission") {
       const m=selection.mission;
@@ -204,89 +211,28 @@ export function bindOrders(ctx: Context) {
         ? {ammo:m.ammo,duration:m.duration,radius:dragged ? distance(point,end):undefined}
         : {ammo:m.ammo,duration:m.duration,mode:m.pattern,end:m.start ? point : end!};
       m.start=undefined;
-      const jobs=units.filter(u=>u.card.guns.some(g=>g.artillery?.ammo===m.ammo))
-        .map(u=>world.fireMission(u,start,task,append));
-      if(!append) disarm();
-      if (!(await Promise.all(jobs)).some(Boolean)) notify("炮击任务无法执行，请检查射程、弹种与弹药");
-      return;
+      if (!append) disarm();
+      return ctx.issue({kind:"fireMission", ids, point:start, task, append});
     }
     if (!append) disarm();
-    if (mode==="laser") {
-      const ok=units.map(u=>world.designate(u,target??point)).some(Boolean);
-      if(!ok) notify("无法照射，请检查目标、距离与视线");
-      return;
-    }
+    if (mode==="laser") return ctx.issue({kind:"laser", ids, point, target:target?.id});
     if (mode==="load" || (!mode && target && target.team===units[0]?.team && units.some(u=>u!==target &&
         (u.squad && target.card.seats || target.squad && u.card.seats)))) {
-      if (target && target.team===units[0]?.team) {
-        const riders = target.squad ? [target] : units.filter(u=>u.squad);
-        const carrier = target.squad ? units.find(u=>u.card.seats) : target;
-        if(carrier && riders.length) {
-          for (const rider of riders) await world.session.transport.board(rider,carrier,append);
-          return;
-        }
-      }
-      const depot=[...world.session.logistics.depots.values()].find(d=>d.team===units[0]?.team && distance(d.pos,point)<d.radius);
-      if (depot) {
-        const loaded=units.reduce((n,u)=>n+world.session.logistics.load(u,depot.id),0);
-        if(loaded>0) { notify("已装载 "+Math.floor(loaded)+" kg 补给"); return; }
-      }
-      notify("选择友军步兵或载具，装货需在补给区停稳");
-      return;
+      return ctx.issue({kind:"load", ids, point, target:target?.id, append});
     }
-    const facing = !target && !building ? dragFacing(point, end, heldMs) : undefined;
-    const slots = formation(units.map(u => plans.origin(u, append)), point,
-      units.length > 1 && facing !== undefined && end ? end : undefined);
-    const jobs: ReturnType<typeof plans.issue>[] = [];
-    let message = "";
-    units.forEach((u, i) => {
-      if (mode === "fire") {
-        if (u.flight) return;
-        const site = { point: [...point] as Point, height: board.hf.ground(...point) + (building?.eye || 1),
-          building: building ?? undefined };
-        const gate = !append && fireGate(houses.terrain, u, site);
-        if (gate) { message = gate; return; }
-        jobs.push(plans.issue(u, point, "move", append, { force: site }));
-        return;
-      }
-      const enemy = target && target.team !== u.team && (!mode || mode === "attack") ? target : undefined;
-      const charge = enemy && assault(u, enemy, building ?? undefined, board.hf);
-      if (enemy && !charge) {
-        const stationary = !u.flight && !append && canEngage(u, enemy, houses.terrain);
-        u.returnFire = false;
-        jobs.push(plans.issue(u, point, "attack", append, { focus: enemy.id, stationary }));
-        return;
-      }
-      if (building && u.squad) {
-        if (!building.canEnterNow) { message = "这座建筑不能驻守"; return; }
-        if (houses.current(u)?.idx === building.idx && !append) {
-          plans.cancel(u);
-          command(u);
-          return;
-        }
-        jobs.push(plans.issue(u, houses.target(building), fast || mode === "fast" ? "fast" : "move", append));
-        return;
-      }
-      if (building && units.some(v => v.squad)) return;
-      if (mode === "reverse" && (u.squad || u.air)) return;
-      const kind = mode ?? (fast ? "fast" : "move");
-      const heading = facing === undefined ? undefined : units.length === 1 ? facing : facing - Math.PI / 2;
-      jobs.push(plans.issue(u, slots[i], kind, append, { facing: heading }));
-    });
-    if (message && !jobs.length) notify(message);
-    update();
-    const results = await Promise.all(jobs);
-    if (signal.aborted || sim !== encounter()) return;
-    if (results.includes(null)) notify("有单位无法到达，请换一个落点");
-    else if (results.some(r => r?.fallback)) notify("部分路径使用地表寻路");
-    update();
+    if (target && target.team!==units[0]?.team && (!mode || mode==="attack")) {
+      return ctx.issue({kind:"attack", ids, target:target.id, append});
+    }
+    const kind = mode==="attack" ? "attackMove" : mode ?? (fast ? "fast" : "move");
+    const orient = !target && !building && dragFacing(point, end, heldMs) !== undefined;
+    return ctx.issue({kind, ids, point, building:!!building, end:orient && end ? end : undefined, append});
   }
 
   function block(e: Event) { e.preventDefault(); e.stopImmediatePropagation(); }
   canvas.addEventListener("contextmenu", block, capture);
   canvas.addEventListener("pointerdown", e => {
     closePopovers();
-    if (e.pointerType === "touch" || (e.button !== 0 && e.button !== 2)) return;
+    if (e.pointerType === "touch" || (e.button !== 0 && e.button !== 2) || ctx.control() === "watch") return;
     block(e);
     if (e.button === 2 && selection.mode) {
       if (selection.reinforcement) selection.reinforcement.cancel();
@@ -325,7 +271,7 @@ export function bindOrders(ctx: Context) {
     rect.y2 = e.clientY;
     const click = Math.hypot(rect.x2 - rect.x, rect.y2 - rect.y) < 5;
     const sim = encounter();
-    const hits = models.hits(field(), rect, select ? click : true).filter(u => !select || canCommand(selection.perspective,u));
+    const hits = models.hits(field(), rect, select ? click : true).filter(u => !select || controllable(u));
     const hit = hits.find(u => models.onPlate(u, rect.x, rect.y)) ?? hits[0];
     const current = { button: e.button, target: hit?.id ?? "ground", time: e.timeStamp };
     const twice = click && doubleClick(previous, current);
@@ -333,18 +279,18 @@ export function bindOrders(ctx: Context) {
     if (select) {
       tabGroup = [];
       tabIndex = -1;
-      const same = twice && hit && models.visibleType(field(), hit);
+      const same = twice && hit && models.visibleType(field(), hit).filter(controllable);
       selection.units = selectUnits(selection.units, same || (click && hit ? [hit] : hits), e.shiftKey, click && !same);
     } else if ((selection.units.length || selection.reinforcement) && !sim.finished) {
-      void issue(rect, hit, e.shiftKey, twice && e.button === 2, e.timeStamp - time)
-        .catch(error=>{ if (!signal.aborted) notify(error.message); })
+      void issueAt(rect, hit, e.shiftKey, twice && e.button === 2, e.timeStamp - time)
+        .catch(report)
         .finally(()=>{ if (!signal.aborted) update(); });
     }
     update();
   }, capture);
   function choose(units:Unit[]) {
     reset();
-    selection.units=units;
+    selection.units=units.filter(controllable);
     update();
   }
   return { camera, reset, disarm, choose, groupKey, sight, track };

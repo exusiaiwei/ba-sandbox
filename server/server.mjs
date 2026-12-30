@@ -290,11 +290,16 @@ class Room {
     const current = record.activity ?? { revision: 0 };
     if (action === "relay") {
       if (!ws.battleClient || current.replay || revision !== current.revision || !this.writable(ws)) return;
-      const peer = this.battle.recipient(ws, request, payload.length);
-      if (!peer) return;
-      // 只重建路由头，绝不把发送方自带的字段当作房间状态、回执或时钟转交。
-      const { kind, battleId, guestId } = request;
-      return send(peer, jsonFrame({ relay: { kind, battleId, guestId } }, MSG_TABLE, payload));
+      const relay = this.battle.route(ws, request, payload.length);
+      if (!relay) return;
+      const frame = jsonFrame({ relay }, MSG_TABLE, payload);
+      // 慢连接只跳过本次快照，不让它拖住同房其他人。每个快照都能独立还原。
+      const forward = peer => {
+        if (peer.bufferedAmount <= 256 * 1024) send(peer, frame);
+      };
+      if (relay.kind === "order") return forward(this.battle.match.host.ws);
+      for (const peer of this.conns.keys()) if (peer !== ws && peer.battleClient) forward(peer);
+      return;
     }
     if (action === "state") {
       ws.tableClient = true;
@@ -304,7 +309,7 @@ class Room {
         this.chess ??= new RoomChess();
         ws.chessClient = true;
       }
-      if (request.battle === 1 && MAX_MESSAGE_BYTES >= MAX_FRAME + 4096) {
+      if (request.battle === 2 && MAX_MESSAGE_BYTES >= MAX_FRAME + 4096) {
         this.battle ??= new RoomBattle();
         ws.battleClient = true;
       }
@@ -564,9 +569,9 @@ function roomSummary(meta, scoped = false) {
   if (f && fs.existsSync(f)) {
     try { updatedAt = Math.max(updatedAt, fs.statSync(f).mtimeMs); } catch { /* ignore */ }
   }
-  // 大厅只展示是否有空席。席位名称、成员编号和对战标识只在房间内同步。
+  // 大厅只展示是否正在推演。成员身份和推演标识只在房间内同步。
   const match = scoped && active?.battle?.match;
-  const battle = match ? (match.guest ? "playing" : "waiting") : undefined;
+  const battle = match ? "drill" : undefined;
   return { id: meta.id, key: meta.key, title: meta.title, builtin: !!meta.builtin, online, replay, battle, updatedAt };
 }
 

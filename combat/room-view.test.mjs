@@ -113,3 +113,33 @@ test("只回显己方移动与当前可见攻击目标，丢失目标立即断�
   mine.order = { kind: "attack" };
   assert.equal(orderDestination(mine, "A", all), undefined);
 });
+
+test("跟随端按收帧间隔平滑，重复的本地 UI 更新不打断移动，暂停与换视角立刻对齐", () => {
+  const tracks = new RoomTracks();
+  const pose = (tick,x,paused) => frame(tick,[unit("a","A",x)],paused);
+  tracks.sync(pose(0,0),0);
+  tracks.sync(pose(4,40),100);
+  assert.equal(tracks.sample("a",150).pos[0],20);
+  tracks.sync(pose(4,40),150);
+  assert.equal(tracks.sample("a",175).pos[0],30);
+  tracks.sync(pose(4,40,true),180);
+  assert.equal(tracks.sample("a",180).pos[0],40);
+  tracks.sync(pose(5,70),280,true);
+  assert.equal(tracks.sample("a",280).pos[0],70);
+  tracks.sync(pose(1,10),380);
+  assert.equal(tracks.sample("a",380).pos[0],10);
+  assert.equal(tracks.moving(380),false);
+});
+
+test("进出建筑时交还驻楼排布，不让同楼的并排兵模滑回地面", () => {
+  const tracks = new RoomTracks();
+  const walk = x => unit("walk","A",x);
+  const squad = x => unit("squad","B",x);
+  tracks.sync(frame(1,[walk(0),squad(0)]),100);
+  tracks.sync(frame(2,[walk(10),{...squad(10),roof:4}]),200);
+  assert.equal(tracks.sample("squad",250).pos[0],10);
+  assert.equal(tracks.sample("walk",250).pos[0],5);
+  tracks.sync(frame(3,[walk(20),squad(30)]),300);
+  assert.equal(tracks.sample("squad",310).pos[0],30);
+  assert.equal(tracks.sample("walk",350).pos[0],15);
+});

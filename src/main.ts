@@ -367,6 +367,7 @@ room.onRoomChange = () => {
   view.requestRender(); // 渲染一帧，把自己的镜头广播出去，别人才能跟随
 };
 
+let syncDrill: (() => void) | undefined;
 let exitPreview: (() => void) | undefined;
 let refreshPreview: ((what: "view" | "icons") => void) | undefined;
 function redrawMarks() {
@@ -443,6 +444,7 @@ function openMap(s: string, follow?: () => boolean) {
     mapRequest = undefined;
     loadingSlug = "";
     freezeMismatch();
+    syncDrill?.();
   });
   return loadingMap;
 }
@@ -729,7 +731,7 @@ async function start() {
 
 addEventListener("hashchange", () => {
   const h = readHash();
-  exitPreview?.();
+  if (!store.table?.battle.state) exitPreview?.();
   if (h.room && h.room !== store.room?.key) room.join(h.room);
   if (!store.room && !h.room && h.map && h.map !== slug && !replay.locked) {
     replay.cancelLoad();
@@ -750,6 +752,12 @@ ready.catch((err) => {
 export const localBoard = (import.meta.env.DEV || import.meta.env.VITE_ENABLE_COMBAT === "1") ? {
   scenery,
   get environment() { return planningEnvironment(hf?.data.pack); },
+  roomReady(map: string) {
+    const table = store.table, active = table?.activity;
+    return !!(planningReady && table?.ready && table.battle.supported && store.roomProvider?.synced &&
+      (!store.readOnly || (table.battle.state && store.status !== "obsolete")) && !loadingSlug && active?.map === map && mapMatches(map, active.packId) &&
+      !active.replay && !replay.active && !replay.loading && store.lecturer === null);
+  },
   get local() { return !store.room && !replay.active && !replay.loading && !loadingSlug; },
   capture: () => editor.capture(),
   snapshot: () => editor.planning.observe(),
@@ -761,17 +769,14 @@ export const localBoard = (import.meta.env.DEV || import.meta.env.VITE_ENABLE_CO
     if (loadingSlug || !hf || !readySlug || readySlug !== slug) throw new Error("请等待地图加载完成");
     if (exitPreview) throw new Error("请先退出当前预览");
     if (hosted) {
-      const table = store.table, active = table?.activity;
-      if (!table?.battle.supported || !table.ready || !store.roomProvider?.synced || !active?.map ||
-          !mapMatches(active.map, active.packId) || replay.active || replay.loading || active.replay ||
-          store.lecturer !== null || store.readOnly) throw new Error("请在房间规划同步完成后发起对战");
+      if (!this.roomReady(slug)) throw new Error("请等待房间沙盘同步完成");
       cancelPeerRequest();
       room.stopFollow();
     } else if (replay.active || replay.loading || store.room) {
       throw new Error("请先退出回放或房间，再在本地沙盘试演");
     }
     const marks = editor.planning.fork(crypto.randomUUID()).observe().marks.slice();
-    if (!editor.writable) throw new Error("请先返回可编辑的规划");
+    if (!editor.writable && !(hosted && store.table?.battle.state)) throw new Error("请先返回可编辑的规划");
     if (hosted) {
       closePopovers();
       room.setPrivate(true);
@@ -789,7 +794,7 @@ export const localBoard = (import.meta.env.DEV || import.meta.env.VITE_ENABLE_CO
     unitUI.cancelGesture();
     unitUI.gesturesEnabled = false;
     unitUI.select(null);
-    const background = hosted ? [] : marks.filter(m => m.type !== "unit" && m.type !== "supply");
+    const background = marks.filter(m => m.type !== "unit" && m.type !== "supply");
     overlay.setMarks(background);
     exitPreview = onExit;
     store.setSceneFrozen(true);
@@ -840,11 +845,11 @@ export const localBoard = (import.meta.env.DEV || import.meta.env.VITE_ENABLE_CO
 } : undefined;
 
 
-// 两种战斗共用规划快照和显示层，按需加载。普通构建会整体裁掉入口和推演资源。
+// 本机和房间推演共用规划快照和显示层，按需加载。普通构建会整体裁掉入口和推演资源。
 if (localBoard && (import.meta.env.DEV || import.meta.env.VITE_ENABLE_COMBAT === "1")) {
   const board = localBoard;
   void ready.then(async () => {
     const { setupCombat } = await import("../combat/entry");
-    setupCombat(board, store, room, replay, () => slug, () => !!exitPreview);
+    syncDrill = setupCombat(board, store, room, replay, () => slug, () => !!exitPreview);
   }, () => {});
 }

@@ -46,7 +46,7 @@
   color: color-mix(in srgb, var(--seat-color), white 57%);
   background: color-mix(in srgb, var(--seat-color) 20%, transparent);
 }
-:is(.member-row, #roomMembers) [data-seat="plan"] { color: var(--muted); background: transparent; padding-inline: 0; }
+:is(.member-row, #roomMembers) [data-seat="watch"] { color: var(--muted); background: transparent; padding-inline: 0; }
 #memberPanel footer { padding-top: 9px; border-top: 1px solid var(--line); }
 #memberPanel button { padding: 0 9px; font-size: var(--instrument-value); height: 26px; }
 #memberRoom { margin-right: auto; }

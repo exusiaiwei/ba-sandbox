@@ -76,7 +76,8 @@ export class Store {
     const recording = this.table?.activity?.replay;
     return !!recording && !matchesReplayVersion(recording, this.site);
   }
-  private canWrite = () => !this.sceneFrozen && !this.readOnly && !this.switchingReplay;
+  // 从收到房间推演通知起冻结规划，覆盖按需载入推演界面和首帧的间隙。
+  private canWrite = () => !this.sceneFrozen && !this.readOnly && !this.switchingReplay && !this.table?.battle?.state;
 
   /** 私看期间只编辑 EditorSession 的临时批注，规划本身保持同步。 */
   setSceneFrozen(frozen: boolean) {

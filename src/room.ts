@@ -1,5 +1,5 @@
 // 房间：创建 / 加入 / 离开、分享链接、在线成员，以及光标和正在画的线的广播（y-websocket 的 awareness）。
-import { battleRole, battleRoles, battleStages } from "./room-battle";
+import { battleRole, battleLabel, battleStages } from "./room-battle";
 import { packRevision } from "./map-pack-id";
 import { newRoomKey, type Store } from "./store";
 import type { Mark } from "./scene-contract.ts";
@@ -154,7 +154,7 @@ export class Room {
       this.renderMembers();
     };
     const stop = this.store.table?.battle?.subscribe(() => {
-      if (this.following !== null && (this.battle?.seat || this.busy(this.following))) this.stopFollow();
+      if (this.following !== null && this.battle) this.stopFollow();
       this.hideToast();
       this.renderLecture();
       update();
@@ -173,14 +173,9 @@ export class Room {
     return this.store.table?.battle?.state;
   }
 
-  private busy(id: number) {
-    const role = battleRole(this.battle, id);
-    return role === "A" || role === "B";
-  }
-
   private canBroadcast() {
     const current = this.slug();
-    return !this.privateReplay && !this.battle?.seat && (!packRevision(current) || this.store.table?.activity?.map === current);
+    return !this.privateReplay && !this.battle && (!packRevision(current) || this.store.table?.activity?.map === current);
   }
 
   /** 地图切换后告诉别人自己在哪张图 */
@@ -243,7 +238,7 @@ export class Room {
   }
 
   follow(id: number) {
-    if (this.privateReplay || this.battle?.seat || this.busy(id)) return;
+    if (this.privateReplay || this.battle) return;
     if (this.store.lecturer !== null && this.store.lecturer !== id) return;
     const p = this.peer(id);
     if (!p) return;
@@ -306,7 +301,7 @@ export class Room {
     const out: Peer[] = [];
     aw.getStates().forEach((st, id) => {
       if (id === aw.clientID || typeof st.user?.name !== "string") return;
-      if (this.busy(id) || (st.scene ?? null) !== (this.store.shared?.replayId ?? null)) {
+      if (this.battle || (st.scene ?? null) !== (this.store.shared?.replayId ?? null)) {
         out.push({ id, name: st.user.name, color: st.user.color, map: null, cursor: null, draft: null, view: null, summon: null });
         return;
       }
@@ -380,7 +375,7 @@ export class Room {
       const html = this.lobbyRooms
         .map((rm) => {
           const onlineTxt = rm.online > 0 ? `<span class="online">${rm.online} 人在线</span>` : `<span>空闲</span>`;
-          const stage = rm.battle === "waiting" || rm.battle === "playing" ? " · " + battleStages[rm.battle] : "";
+          const stage = rm.battle === "drill" ? " · " + battleStages[rm.battle] : "";
           const rpTxt = rm.replay
             ? ` · 复盘${rm.replay.mapSlug ? ` ${esc(this.mapName(rm.replay.mapSlug))}` : ""}${rm.replay.fightId ? ` #${esc(String(rm.replay.fightId))}` : ""}`
             : "";
@@ -450,7 +445,7 @@ export class Room {
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden && !this.store.room && !$("roomPanel").hidden) void this.refreshLobby();
     });
-    $("roomRefresh").title = "刷新人数、对战与复盘状态";
+    $("roomRefresh").title = "刷新人数、推演与复盘状态";
     $("roomRefresh").onclick = () => void this.refreshLobby();
     $("roomLobbyList").onclick = (e) => {
       const b = (e.target as HTMLElement).closest<HTMLButtonElement>("button[data-join-id]");
@@ -549,13 +544,13 @@ export class Room {
     if (btn.textContent !== label) btn.textContent = label;
     btn.classList.toggle("primary", !isLecturer);
     const hint = $("lectureHint");
-    const text = this.battle ? "对战结束后可开始讲解"
+    const text = this.battle ? "推演结束后可开始讲解"
       : isLecturer ? this.store.shared ? "你是讲解师 · 控制复盘进度与镜头" : "你是讲解师 · 控制规划镜头"
       : watchingLecture ? `讲解师 · ${this.peer(this.store.lecturer!)?.name ?? "连接中…"}`
       : !provider?.synced ? "等待房间连接…" : !lectureReady ? "当前服务器未启用讲解式"
       : this.store.shared ? "讲解师控制复盘进度与镜头" : "其他成员可跟随讲解师的规划镜头";
     if (hint.textContent !== text) hint.textContent = text;
-    $("roomSummon").hidden = this.privateReplay || !!this.battle?.seat || isLecturer || watchingLecture;
+    $("roomSummon").hidden = this.privateReplay || !!this.battle || isLecturer || watchingLecture;
   }
 
   private memberHtml = "";
@@ -570,14 +565,14 @@ export class Room {
     const dot = (color: string) => `<i style="background:${/^#[0-9a-f]{6}$/i.test(color) ? color : "currentColor"}"></i>`;
     const badge = (id?: number) => {
       const role = battleRole(this.battle, id);
-      return role ? `<b data-seat="${role}">${battleRoles[role]}</b>` : "";
+      return role ? `<b data-seat="${role}">${battleLabel(this.battle, id)}</b>` : "";
     };
     const me = `<li>${dot(this.color)}${esc(this.name)}（我）${this.store.isLecturer ? " · 讲解师" : ""}${badge()}</li>`;
     const peers = this.peers();
     const html = me + peers.map((p) => {
       const where = p.map && p.map !== this.slug() ? ` · ${esc(this.mapName(p.map))}` : "";
       const who = `${dot(p.color)}${esc(p.name)}${badge(p.id)}<small>${this.store.lecturer === p.id ? "讲解师" : where}</small>`;
-      if (this.privateReplay || this.store.lecturer !== null || this.battle?.seat || this.busy(p.id))
+      if (this.privateReplay || this.store.lecturer !== null || this.battle)
         return `<li>${who}</li>`;
       const on = this.following === p.id;
       return `<li>${who}<button data-id="${p.id}" class="${on ? "on" : ""}" title="画面跟着对方走：换图、移动、缩放都同步">${on ? "跟随中" : "跟随"}</button></li>`;

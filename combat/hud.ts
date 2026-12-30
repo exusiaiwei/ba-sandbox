@@ -3,7 +3,8 @@ import { FOREST } from "../src/heightfield";
 import { unitIcon } from "../src/icons";
 import { cardDetails, type CardDetails } from "./refit";
 import type { UnitCatalog } from "../src/units";
-import { arm, enabled, type Unit } from "./engine/engagement.ts";
+import { enabled, type Unit } from "./engine/engagement.ts";
+import type { Issue } from "./drill-orders.ts";
 import { faults } from "./engine/drill-damage.ts";
 import type { UI } from "./input";
 import type { Session } from "./session";
@@ -155,7 +156,7 @@ function write(el:HTMLElement) {
   };
 }
 export function instruments(s:Session,ui:UI,signal:AbortSignal,action:(key:string,shift:boolean)=>void,
-  choose:(units:Unit[])=>void,update:()=>void,catalog:UnitCatalog) {
+  choose:(units:Unit[])=>void,update:()=>void,catalog:UnitCatalog,issue:Issue,notify:(message:string)=>void) {
   const details = cardDetails(catalog);
   const dock=panel("baUnitDock"), deck=panel("baCmdDeck");
   deck.innerHTML='<div class="cmd-float-tip"></div><div class="cmd-grid"></div><div class="barrage"></div>';
@@ -174,9 +175,11 @@ export function instruments(s:Session,ui:UI,signal:AbortSignal,action:(key:strin
     }
     const u=ui.units[0], id=Number(button.dataset.weapon);
     if(u && button.hasAttribute("data-weapon")) {
-      arm(u,id,!!u.disabled?.includes(id));
-      if(ui.mode==="mission" && !payloads(ui.units).length) action("Escape",false);
-      update();
+      void issue({kind:"weapon", ids:[u.id], weaponId:id, enabled:!!u.disabled?.includes(id)}).then(()=>{
+        if(signal.aborted) return;
+        if(ui.mode==="mission" && !payloads(ui.units).length) action("Escape",false);
+        update();
+      }).catch(error=>{ if(!signal.aborted) notify(error.message); });
     }
   };
   let tiles:ReturnType<typeof commandTiles>=[];

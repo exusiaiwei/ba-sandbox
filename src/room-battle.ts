@@ -1,43 +1,49 @@
+export type Control = "A" | "B" | "all" | "watch";
 export interface BattleState {
   id: string;
   map: string;
   host: string;
-  guest?: string;
-  guestId?: string;
   hostClientId?: number;
-  guestClientId?: number;
-  seat?: "A" | "B";
+  isHost: boolean;
+  control: Control;
+  sender: string;
+  controls: Record<number, Control>;
 }
 
-export const battleStages = { waiting: "等待对战", playing: "交战中" };
-export const battleRoles = { A: "A · 托管", B: "B", plan: "规划" };
+export const battleStages = { drill: "推演中" };
+export const battleRoles = { A: "蓝方", B: "红方", all: "双方", watch: "旁观" };
 
-export function battleStage(state: BattleState) {
-  return state.guestId ? battleStages.playing : battleStages.waiting;
+export function battleStage() {
+  return battleStages.drill;
 }
 
-// 席位按连接区分。旧中继不提供远端成员编号时，宁可留空也不靠昵称匹配。
 export function battleRole(state: BattleState | undefined, peerId?: number) {
   if (!state) return;
-  if (peerId === undefined) return state.seat ?? "plan";
-  if (peerId === state.hostClientId) return "A";
-  if (peerId === state.guestClientId) return "B";
-  if (state.hostClientId !== undefined && (!state.guestId || state.guestClientId !== undefined)) return "plan";
+  return peerId === undefined ? state.control : state.controls[peerId] ?? "watch";
 }
 
-type Packet = { kind: "frame" | "order"; battleId: string; guestId: string };
+export function battleLabel(state: BattleState | undefined, peerId?: number) {
+  const role = battleRole(state, peerId);
+  if (!role || !state) return "";
+  const host = peerId === undefined ? state.isHost : peerId === state.hostClientId;
+  return (host ? "托管 · " : "") + battleRoles[role];
+}
 
-const limits = { frame: 128 * 1024, order: 32 * 1024 };
+type Packet = { kind: "frame" | "order"; battleId: string; control?: Control; sender?: string };
+
+const limits = { frame: 512 * 1024, order: 32 * 1024 };
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
 
-// 只传递席位和两端的临时消息，不向协作文档或离线队列写入。
+// 状态和数据只在常驻的房间连接上传输，不写入协作文档或离线队列。
 export class RoomBattle {
   state?: BattleState;
   supported = false;
   onChange?: () => void;
-  onFrame?: (frame: unknown) => void;
-  onOrder?: (order: unknown) => void;
+  onOrder?: (order: unknown, control: Control, sender: string) => void;
+  private frameListener?: (frame: unknown) => unknown;
+  private latest?: unknown;
+  private lastFrame = -Infinity;
   private readonly listeners = new Set<() => void>();
   private readonly request: (data: object) => Promise<void>;
   private readonly send: (packet: Packet, data: Uint8Array) => boolean;
@@ -47,6 +53,26 @@ export class RoomBattle {
     this.send = send;
   }
 
+  // 地图或推演模块仍在载入时只留最新完整快照，避免追播历史。
+  set onFrame(listener: RoomBattle["frameListener"]) {
+    this.frameListener = listener;
+    if (listener && this.latest !== undefined) {
+      const frame = this.latest;
+      this.latest = undefined;
+      this.deliver(frame);
+    }
+  }
+
+  get onFrame() { return this.frameListener; }
+
+  private deliver(frame: unknown) {
+    if (!this.frameListener) this.latest = frame;
+    else if (this.frameListener(frame) !== false) this.lastFrame = performance.now();
+  }
+
+  // 暂停时也会周期性传完整快照。发起、加载和断流时不能只因底图相同就显示已同步。
+  get streaming() { return performance.now() - this.lastFrame < 5000; }
+
   subscribe(listener: () => void) {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
@@ -55,48 +81,53 @@ export class RoomBattle {
   // null 表示支持、尚未开局。旧服务不返回这个字段。
   receive(state?: BattleState | null) {
     const supported = state !== undefined;
-    if (this.supported === supported && this.state?.id === state?.id &&
-        this.state?.guestId === state?.guestId && this.state?.seat === state?.seat &&
-        this.state?.hostClientId === state?.hostClientId && this.state?.guestClientId === state?.guestClientId) return;
+    if (this.supported === supported && JSON.stringify(this.state) === JSON.stringify(state ?? undefined)) return;
+    if (this.state?.id !== state?.id) {
+      this.latest = undefined;
+      this.lastFrame = -Infinity;
+    }
     this.supported = supported;
     this.state = state ?? undefined;
     this.onChange?.();
     for (const listener of this.listeners) listener();
   }
 
-  private async act(op: "start" | "join" | "leave", name?: string, map?: string) {
-    if (!this.supported) throw Error("当前房间暂不支持联机推演");
-    await this.request({ op, name, map, battleId: this.state?.id, guestId: this.state?.guestId });
+  private async act(op: "start" | "control" | "leave", options?: object) {
+    if (!this.supported) throw Error("当前房间暂不支持多人推演");
+    await this.request({ op, ...options, battleId: this.state?.id });
   }
 
-  start(name: string, map: string) { return this.act("start", name, map); }
-  join(name: string) { return this.act("join", name); }
+  start(name: string, map: string) { return this.act("start", { name, map }); }
+  setControl(control: Control) { return this.act("control", { control }); }
   leave() { return this.act("leave"); }
 
   private transmit(kind: Packet["kind"], value: unknown) {
     const s = this.state;
-    if (!s?.guestId || s.seat !== (kind === "frame" ? "A" : "B")) return false;
+    if (!s || (kind === "frame" ? !s.isHost : s.isHost || s.control === "watch")) return false;
     const content = JSON.stringify(value);
     if (!content) return false;
     const data = encoder.encode(content);
     if (data.length > limits[kind]) return false;
-    return this.send({ kind, battleId: s.id, guestId: s.guestId }, data);
+    return this.send({ kind, battleId: s.id }, data);
   }
 
-  frame(value: unknown) { this.transmit("frame", value); }
-  order(value: unknown) {
-    if (!this.transmit("order", value)) throw Error("指令未发出，请检查连接和席位");
+  frame(value: unknown) {
+    const sent = this.transmit("frame", value);
+    if (sent) this.lastFrame = performance.now();
+    return sent;
   }
+  order(value: unknown) { return this.transmit("order", value); }
 
-  packet({ kind, battleId, guestId }: Packet, bytes: Uint8Array) {
+  packet({ kind, battleId, control, sender }: Packet, bytes: Uint8Array) {
     const s = this.state;
-    if (!s?.guestId || battleId !== s.id || guestId !== s.guestId) return;
-    const accept = kind === "frame" && s.seat === "B" ? this.onFrame :
-      kind === "order" && s.seat === "A" ? this.onOrder : undefined;
-    if (!accept || bytes.length > limits[kind]) return;
+    if (!s || battleId !== s.id || kind !== (s.isHost ? "order" : "frame") || bytes.length > limits[kind]) return;
     let value;
     try { value = JSON.parse(decoder.decode(bytes)); }
     catch { return; }
-    accept(value);
+    if (kind === "frame") {
+      this.deliver(value);
+    } else if (typeof sender === "string" && sender && (control === "A" || control === "B" || control === "all")) {
+      this.onOrder?.(value, control, sender);
+    }
   }
 }

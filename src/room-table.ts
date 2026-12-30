@@ -77,7 +77,7 @@ export class RoomTable {
   }
 
   connected() {
-    this.send({ action: "state", chess: 1, battle: 1 });
+    this.send({ action: "state", chess: 1, battle: 2 });
     const check = () => {
       const id = ++this.seq;
       this.ping = { id, at: performance.now() };
@@ -111,7 +111,7 @@ export class RoomTable {
     await new Promise<void>((resolve, reject) => {
       const timer = window.setTimeout(() => {
         this.pending.get(id)?.("房间未响应，请重试");
-        if (this.provider.wsconnected) this.send({ action: "state", chess: 1, battle: 1 });
+        if (this.provider.wsconnected) this.send({ action: "state", chess: 1, battle: 2 });
       }, 8000);
       this.pending.set(id, error => {
         window.clearTimeout(timer);

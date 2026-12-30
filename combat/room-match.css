@@ -1,61 +1,39 @@
-#hostedMatch {
-  position: fixed;
-  inset: 0;
-  pointer-events: none;
-  z-index: 31;
-}
-#hostedSeats {
-  display:flex;
-  align-items:center;
-  gap:8px;
-  padding-inline:6px;
-  font-size:12px;
-}
-#hostedSeats b { max-width:min(9vw,108px); text-overflow:ellipsis; overflow:hidden; }
-#hostedSeats span { color:var(--muted); opacity:.65; }
-#hostedMatch [data-side="A"] { color:#a4caff; }
-#hostedMatch [data-side="B"] { color:#ffa096; }
-#hostedInvite { color:var(--accent); }
-#hostedMatch #battle-play { left:50%; gap:8px; padding-inline:8px 12px; }
-#hostedMatch #battle-play #hostedPlay[hidden], #hostedMatch #hostedInvite[hidden] { display:none; }
-#hostedSide, #hostedState { font-size:12px; }
-#hostedState { color:var(--muted); }
-#hostedNotice:not(:empty), .hosted-result {
-  position:fixed; bottom:75px; left:50%; transform:translateX(-50%);
-  background:var(--panel-bg); border:1px solid var(--line-brass);
-  color:var(--text); border-radius:var(--r-sm); padding:7px 12px;
-  font-size:12px; z-index:70; pointer-events:none; text-align:center;
-}
 .hosted-open :is(#labels,#mapGuide,#roomPanel,#hudActions,#roomToast) { display:none !important; }
 .hosted-open #rightRail { z-index:36; bottom:12px; }
 .hosted-open #rightRail:has(#chatPanel:not([hidden])) { bottom:var(--rail-bottom); }
 .hosted-open #chatPanel { flex-basis:300px; }
-.hosted-open:has(#baCmdDeck:not([hidden])) #rightRail { bottom:calc(var(--hosted-deck, 130px) + 22px); }
-@media (max-width: 1190px) {
-  #hostedMatch #chatBtn span:not(#chatBadge) { display:none; }
+.hosted-open:has(#baCmdDeck:not([hidden])) #rightRail { bottom:195px; }
+.hosted-open #battle-hud .rp-povbar { display:flex; flex-flow:row nowrap; width:auto; flex:none; white-space:nowrap; }
+.hosted-open #battle-hud .rp-povbar button { flex:none; }
+#drillTools { display:flex; align-items:center; gap:4px; }
+#drillControl {
+  color:var(--accent); background:var(--accent-soft); border:1px solid var(--line-brass);
+  font:inherit; font-size:12px; font-weight:600; padding:4px; height:30px; border-radius:var(--r-sm);
+}
+#drillControl option { background:var(--bg); color:var(--text); }
+#drillControl:has([value="A"]:checked) { color:#a4caff; }
+#drillControl:has([value="B"]:checked) { color:#ffa096; }
+.hosted-open #battle-hud [hidden] { display:none; }
+.hosted-open #battle-hud .rp-povbar::before { content:"视野"; color:var(--muted); font-size:11px; margin:auto 3px auto 5px; }
+.hosted-open #battle-play button:disabled { opacity:.42; }
+@media (max-width: 1370px) {
   .hosted-open #bar .brand, .hosted-open #bar .brand+.sep { display:none; }
+  .hosted-open #battle-hud .pill-btn { padding-inline:6px; }
+  #drillTools button span { display:none; }
 }
-@media (max-width: 1010px) {
-  #hostedMatch #hostedExit span { display:none; }
-  #hostedMatch #battle-hud { gap:3px; }
-  #hostedMatch #battle-hud .pill-btn { padding-inline:6px; }
+@media (max-width: 1150px) {
+  .hosted-open #hudNav .map-picker, .hosted-open #hudNav .pill-btn span { display:none; }
+  .hosted-open #battle-hud .sep, .hosted-open #battle-hud kbd, .hosted-open #battle-hud .free-flight { display:none; }
+  .hosted-open #battle-hud { gap:3px; }
 }
-@media (max-width: 880px) {
-  .hosted-open:has(#baCmdDeck:not([hidden])) #rightRail { bottom:calc(var(--hosted-deck, 130px) + 64px); }
-}
-@media (max-width: 760px) {
-  #hostedMatch #battle-hud { top:55px; right:10px; left:auto; max-width:calc(100vw - 20px); }
-  #hostedSeats b { max-width:16vw; }
-  #hostedMatch #battle-hud .sep { display:none; }
+@media (max-width: 890px) {
+  .hosted-open #battle-hud { top:56px; left:auto; right:10px; max-width:calc(100vw - 20px); }
   .hosted-open #rightRail { top:102px; }
-  #hostedNotice:not(:empty) { bottom:64px; }
+  .hosted-open #unitPanel { top:104px; max-height:calc(100dvh - 164px); }
 }
 @media (max-width: 610px), (max-height: 530px) {
   .hosted-open:has(#baCmdDeck:not([hidden])) #rightRail { bottom:60px; }
   .hosted-open:has(#chatPanel:not([hidden])) :is(#baCmdDeck,#baUnitDock) { visibility:hidden; }
-}
-@media (max-width: 420px) {
-  #hostedSeats { padding-inline:2px; gap:4px; }
-  #hostedSeats b { max-width:14vw; }
-  #hostedInvite svg { display:none; }
+  .hosted-open #battle-hud .rp-povbar::before { display:none; }
+  .hosted-open #battle-hud { overflow-x:auto; }
 }

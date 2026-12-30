@@ -1,59 +1,64 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { RoomBattle as Relay, MAX_FRAME, MAX_ORDER } from "../server/room-battle.mjs";
-import { RoomBattle, battleRole } from "../src/room-battle.ts";
+import { RoomBattle, battleLabel, battleRole } from "../src/room-battle.ts";
 import { RoomTable } from "../src/room-table.ts";
 
-test("中继按连接和方向限速，拒绝超大或拥堵消息，空闲后可继续", t => {
+test("推演中继按连接和方向限速，拒绝超大消息，空闲后可继续", t => {
   let now = 0;
   t.mock.method(performance, "now", () => now);
-  const a = { bufferedAmount: 0 }, b = { bufferedAmount: 0 };
+  const a = {}, b = {};
   const relay = new Relay(), activity = { revision: 1, map: "north" };
   assert.equal(relay.act(a, { op: "start", name: "甲", ...activity }, activity), undefined);
   const battleId = relay.state(a).id;
-  assert.equal(relay.act(b, { op: "join", name: "乙", battleId, revision: 1 }, activity), undefined);
-  const route = { revision: 1, battleId, guestId: relay.state(b).guestId };
-  const frame = size => relay.recipient(a, { ...route, kind: "frame" }, size);
-  const order = size => relay.recipient(b, { ...route, kind: "order" }, size);
+  const route = { revision: 1, battleId };
+  const frame = size => relay.route(a, { ...route, kind: "frame" }, size);
+  const order = size => relay.route(b, { ...route, kind: "order", control: "B" }, size);
+  assert.equal(order(1), undefined);
+  assert.match(relay.act(b, { op: "control", control: "?", ...route }, activity), /操控/);
+  assert.equal(relay.act(b, { op: "control", control: "A", ...route }, activity), undefined);
   assert.equal(frame(MAX_FRAME + 1), undefined);
   assert.equal(order(MAX_ORDER + 1), undefined);
-  for (let i = 0; i < 3; i++) assert.equal(frame(MAX_FRAME), b);
+  for (let i = 0; i < 3; i++) assert.deepEqual(frame(MAX_FRAME), { kind: "frame", battleId });
   assert.equal(frame(1), undefined);
-  for (let i = 0; i < 10; i++) assert.equal(order(4096), a);
+  const accepted = { kind: "order", battleId, control: "A", sender: relay.state(b).sender };
+  for (let i = 0; i < 10; i++) assert.deepEqual(order(4096), accepted);
   assert.equal(order(1), undefined);
   now = 100;
-  a.bufferedAmount = b.bufferedAmount = 300_000;
-  assert.equal(frame(1), undefined);
-  assert.equal(order(1), undefined);
-  a.bufferedAmount = b.bufferedAmount = 0;
-  assert.equal(frame(1), b);
-  assert.equal(order(1), a);
+  assert.ok(frame(1));
+  assert.deepEqual(order(1), accepted);
   now = 1100;
-  assert.equal(order(MAX_ORDER), a);
+  assert.deepEqual(order(MAX_ORDER), accepted);
   assert.equal(order(MAX_ORDER), undefined, "整批改装按大小扣除流量额度");
-  assert.equal(order(4096), a);
-  assert.equal(order(4096), a);
+  assert.ok(order(4096));
+  assert.ok(order(4096));
   assert.equal(order(1), undefined);
 });
 
-test("整批增援可以在指令字节上限内转发，超限或断线不假报下单成功", () => {
-  const sent = [], received = [];
+const state = { id: "game", map: "west", host: "甲", isHost: true, control: "all", sender: "host", controls: {} };
+
+test("整批指令在字节上限内转发，超限、旁观或断线不假报下单成功", () => {
+  const received = [];
   const host = new RoomBattle(() => {}, () => false);
-  const guest = new RoomBattle(() => {}, (header, bytes) => { sent.push(header); host.packet(header, bytes); return true; });
-  const state = { id: "game", map: "west", host: "甲", guest: "乙", guestId: "first" };
-  host.receive({ ...state, seat: "A" });
-  guest.receive({ ...state, seat: "B" });
-  host.onOrder = value => received.push(value);
+  const guest = new RoomBattle(() => {}, (header, bytes) => {
+    host.packet({ ...header, control: "B", sender: "guest" }, bytes);
+    return true;
+  });
+  host.receive(state);
+  guest.receive({ ...state, isHost: false, control: "B" });
+  host.onOrder = (...args) => received.push(args);
   const atLimit = "x".repeat(MAX_ORDER - 2);
   guest.order(atLimit);
-  assert.throws(() => guest.order(atLimit + "x"), /未发出/);
-  host.packet(sent[0], Buffer.from(JSON.stringify(atLimit + "x")));
+  assert.equal(guest.order(atLimit + "x"), false);
+  host.packet({ kind: "order", battleId: state.id, control: "B", sender: "guest" }, Buffer.from(JSON.stringify(atLimit + "x")));
+  guest.receive({ ...state, isHost: false, control: "watch" });
+  assert.equal(guest.order({}), false);
   guest.receive();
-  assert.throws(() => guest.order({}), /未发出/);
-  assert.deepEqual(received, [atLimit]);
+  assert.equal(guest.order({}), false);
+  assert.deepEqual(received, [[atLimit, "B", "guest"]]);
 });
 
-test("联机能力变化独立通知，不发送拥堵帧，端侧按局号、客席和方向过滤数据", () => {
+test("联机能力变化独立通知，不发送拥堵帧，端侧按局号、控制权和方向过滤数据", () => {
   const sent = [], received = [];
   const ws = { readyState: 1, bufferedAmount: 0, send: data => sent.push(data) };
   const table = new RoomTable({ ws, messageHandlers: [], synced: true, wsconnected: true });
@@ -68,10 +73,9 @@ test("联机能力变化独立通知，不发送拥堵帧，端侧按局号、�
   battle.receive();
   assert.ok(!battle.supported);
   assert.equal(changes, 2);
-  const state = { id: "game", map: "west", host: "甲", guest: "乙", seat: "A", guestId: "first" };
   battle.receive(state);
-  battle.onOrder = value => received.push(value);
-  battle.onFrame = () => assert.fail("托管席不能接收客席战况");
+  battle.onOrder = (...args) => received.push(args);
+  battle.onFrame = () => assert.fail("托管方不能接收其他成员的战况");
   ws.bufferedAmount = 300_000;
   battle.frame({ tick: 1 });
   ws.bufferedAmount = 0;
@@ -79,34 +83,58 @@ test("联机能力变化独立通知，不发送拥堵帧，端侧按局号、�
   assert.equal(sent.length, 0);
   battle.frame({ tick: 2 });
   assert.equal(sent.length, 1);
-  const packet = { battleId: state.id, guestId: state.guestId, kind: "order" };
-  battle.receive({ ...state, guestId: "second" });
+  const packet = { battleId: state.id, sender: "one", control: "A", kind: "order" };
   const bytes = Buffer.from('{"id":15}');
-  battle.packet(packet, bytes);
-  battle.packet({ ...packet, guestId: "second", battleId: "old" }, bytes);
-  battle.packet({ ...packet, guestId: "second", kind: "frame" }, bytes);
-  battle.packet({ ...packet, guestId: "second" }, Buffer.from("{"));
+  battle.packet({ ...packet, sender: undefined }, bytes);
+  battle.packet({ ...packet, control: "watch" }, bytes);
+  battle.packet({ ...packet, battleId: "old" }, bytes);
+  battle.packet({ ...packet, kind: "frame" }, bytes);
+  battle.packet(packet, Buffer.from("{"));
   assert.equal(received.length, 0);
-  battle.packet({ ...packet, guestId: "second" }, bytes);
-  assert.deepEqual(received, [{ id: 15 }]);
+  battle.packet(packet, bytes);
+  assert.deepEqual(received, [[{ id: 15 }, "A", "one"]]);
 });
 
-test("同名对战按成员编号显示席位，旧服务无编号时不猜，面板旁听不替换对战回调", () => {
+test("晚到成员载入地图时只缓存本轮最新完整帧，退出即清空", () => {
+  const battle = new RoomBattle(() => {}, () => false);
+  const received = [], receive = x => received.push(x);
+  battle.receive({ ...state, isHost: false, control: "watch" });
+  const frame = tick => battle.packet({ kind: "frame", battleId: state.id }, Buffer.from(String(tick)));
+  battle.onFrame = () => false;
+  frame(9);
+  assert.equal(battle.streaming, false);
+  battle.onFrame = undefined;
+  frame(10);
+  frame(11);
+  assert.equal(battle.streaming, false);
+  battle.onFrame = receive;
+  assert.equal(battle.streaming, true);
+  frame(12);
+  battle.onFrame = undefined;
+  frame(13);
+  battle.receive(null);
+  battle.onFrame = receive;
+  frame(14);
+  assert.equal(battle.streaming, false);
+  assert.deepEqual(received, [11, 12]);
+});
+
+test("同名参与者按成员编号显示角色，托管可独立旁观，面板旁听不替换推演回调", () => {
   const battle = new RoomBattle(() => {}, () => false);
   let updates = 0, renders = 0;
   battle.onChange = () => updates++;
   const off = battle.subscribe(() => renders++);
-  const old = { id: "m", host: "同名", guest: "同名", guestId: "g", seat: "B" };
-  battle.receive(old);
-  assert.equal(battleRole(battle.state), "B");
-  assert.equal(battleRole(battle.state, 10), undefined);
-  const state = { ...old, hostClientId: 10, guestClientId: 20 };
-  battle.receive(state);
-  battle.receive({ ...state });
-  assert.equal(battleRole(battle.state, 10), "A");
+  const first = { ...state, hostClientId: 10, controls: { 10: "all" } };
+  battle.receive(first);
+  assert.equal(battleRole(battle.state), "all");
+  assert.equal(battleRole(battle.state, 10), "all");
+  const next = { ...first, control: "watch", controls: { 20: "B", 30: "B" } };
+  battle.receive(next);
+  battle.receive({ ...next });
+  assert.equal(battleLabel(battle.state, 10), "托管 · 旁观");
   assert.equal(battleRole(battle.state, 20), "B");
-  assert.equal(battleRole(battle.state, 30), "plan");
-  assert.equal(battleRole({ ...state, seat: undefined }), "plan");
+  assert.equal(battleRole(battle.state, 30), "B");
+  assert.equal(battleRole(battle.state, 40), "watch");
   off();
   battle.receive();
   assert.equal(updates, 3);

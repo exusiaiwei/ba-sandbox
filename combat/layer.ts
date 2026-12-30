@@ -1,5 +1,7 @@
 import { opticsRange, type Unit, type Encounter } from "./engine/engagement.ts";
 import { eye } from "./helicopters.ts";
+import { RoomTracks } from "./room-view-state.ts";
+import { canControl, type Control } from "./drill-orders.ts";
 import { canCommand, observed, type Perspective } from "./perspective.ts";
 import { TeamFog, type GroundObserver } from "../src/team-fog";
 import { crowdedNames, type AirLabel } from "./air-labels.ts";
@@ -24,11 +26,15 @@ import { createGroundFireDiorama, createBuildingFireDiorama, type AnimatedDioram
 export type Preview = ReturnType<NonNullable<typeof localBoard>["beginPreview"]>;
 export type Box = { x: number; y: number; x2: number; y2: number };
 
-export function createLayer(view: View, preview: Preview, session: Session, catalog: UnitCatalog) {
+// View owns permanent frame hooks. Reuse one per view and detach the current
+// layer on exit so repeated room visits never retain past battle sessions.
+const smoothing = new WeakMap<View, (() => void) | undefined>();
+
+export function createLayer(view: View, preview: Preview, session: Session, catalog: UnitCatalog, follower = false) {
   const { houses } = session;
   const roofs = new Map<number, Unit[]>();
   const fires = new Map<string,AnimatedDioramaHandle>();
-  let perspective: Perspective = "all";
+  let perspective: Perspective = "all", control: Control = "all";
   let fog: TeamFog | undefined;
   let lastPaint = -Infinity, paintedSim: Encounter | undefined;
   let effects = "";
@@ -93,6 +99,29 @@ export function createLayer(view: View, preview: Preview, session: Session, cata
   const visuals = combatEffects(view, root);
   const items = new Map<string, { id: string; el: HTMLElement; mark: MiniMark; piece: Piece }>();
 
+  const tracks = follower ? new RoomTracks() : undefined;
+  let tracked: Encounter | undefined, mode = view.mode, moving = false;
+  function advance() {
+    if (!tracks || !moving) return;
+    const now = performance.now();
+    for (const { id, mark } of items.values()) {
+      if (mark.roof !== undefined) continue;
+      const pose = tracks.sample(id, now);
+      if (!pose) continue;
+      mark.pts[0] = pose.pos;
+      mark.yaw = -pose.heading;
+      if (mark.liveAltitude !== undefined) mark.liveAltitude = pose.altitude;
+    }
+    moving = tracks.moving(now);
+    view.requestRender();
+  }
+  if (tracks) {
+    // Update before Miniatures.layout. The 3D model, plate and hit test all
+    // read this same mark; no interpolated value is fed back to the session.
+    if (!smoothing.has(view)) view.onFrameStart(() => smoothing.get(view)?.());
+    smoothing.set(view, advance);
+  }
+
   let rosterVersion = 0, iconsChanged = false;
   function syncRoster(units: Unit[]) {
     // The simulation may notify us after the view has drawn this frame.
@@ -138,8 +167,19 @@ export function createLayer(view: View, preview: Preview, session: Session, cata
     }
   }
 
-  function sync(side: Perspective) {
+  function sync(side: Perspective, role: Control = side) {
+    control = role;
     const sim=session.sim, { units, depots }=observed(session,side);
+    if (tracks) {
+      const now = performance.now();
+      tracks.sync({ tick:sim.time, time:sim.time, paused:!session.running, units:units.map(u => ({
+        id:u.id, team:u.team, unitId:u.card.id, hp:u.hp, pos:[...u.pos],
+        heading:u.heading, altitude:u.air?.height, roof:houses.current(u)?.standH,
+      })) }, now, tracked !== sim || side !== perspective || mode !== view.mode);
+      tracked = sim;
+      mode = view.mode;
+      moving = tracks.moving(now);
+    }
     syncFog(units,side);
     perspective=side;
     syncRoster(units);
@@ -150,12 +190,14 @@ export function createLayer(view: View, preview: Preview, session: Session, cata
       const item = items.get(u.id);
       if (!item) continue;
       item.mark.alt = u.air?.mode;
-      item.mark.liveAltitude = u.air?.height;
+      if (!moving || item.mark.liveAltitude === undefined) item.mark.liveAltitude = u.air?.height;
       item.mark.liveBank = u.flight?.bank;
       item.mark.livePitch = u.flight?.pitch;
-      item.mark.pts[0] = u.pos;
-      item.mark.yaw = -u.heading;
       const b = houses.current(u);
+      if (!moving || b || item.mark.roof !== undefined) {
+        item.mark.pts[0] = u.pos;
+        item.mark.yaw = -u.heading;
+      }
       item.mark.roof = b?.standH;
       const exit = houses.exitProgress(u);
       const progress = exit ?? (u.radarPending && u.card.radar
@@ -212,7 +254,8 @@ export function createLayer(view: View, preview: Preview, session: Session, cata
     for(const u of sim.units) {
       if (!u.hp || !u.flight || !items.has(u.id)) continue;
       const path=u.flight.trail;
-      const p=view.project(...u.pos,u.air!.height/view.exag);
+      const mark = items.get(u.id)!.mark;
+      const p=view.project(...mark.pts[0],mark.liveAltitude!/view.exag);
       if (!p.visible || !path.length) continue;
       const a=view.project(...path[0].p,path[0].h/view.exag);
       const grad=ctx.createLinearGradient(a.x,a.y,p.x,p.y);
@@ -253,18 +296,20 @@ export function createLayer(view: View, preview: Preview, session: Session, cata
     wakes(sim);
     ctx.setLineDash([5, 5]);
     for (const u of chosen) {
-      let a = u.pos;
+      const mark = tracks && items.get(u.id)?.mark;
+      let a = mark?.pts[0] ?? u.pos;
       const pursuit = u.flight?.target && sim.units.find(v=>v.id===u.flight!.target && v.hp && v.seen);
       if (pursuit) {
-        const from=view.project(...a,u.air!.height/view.exag);
-        const to=view.project(...pursuit.pos,(pursuit.air?.height ?? 2)/view.exag);
+        const dest = tracks && items.get(pursuit.id)?.mark;
+        const from=view.project(...a,(mark?.liveAltitude ?? u.air!.height)/view.exag);
+        a=dest?.pts[0] ?? pursuit.pos;
+        const to=view.project(...a,(dest?.liveAltitude ?? pursuit.air?.height ?? 2)/view.exag);
         ctx.strokeStyle="#ffe0a2ce";
         ctx.lineWidth=1.4;
         ctx.beginPath();
         ctx.moveTo(from.x,from.y);
         ctx.lineTo(to.x,to.y);
         ctx.stroke();
-        a=pursuit.pos;
       }
       for (const order of [u.order, ...u.queue ?? []]) {
         if (!order || pursuit && order===u.order) continue;
@@ -393,7 +438,7 @@ export function createLayer(view: View, preview: Preview, session: Session, cata
       const item = items.get(u.id);
       if (!item || houses.current(u)) continue;
       const { el, mark } = item;
-      const p = view.project(...u.pos, preview.topOf(mark) / view.exag);
+      const p = view.project(...mark.pts[0], preview.topOf(mark) / view.exag);
       if (!p.visible) continue;
       const x = p.x, y = p.y - 5;
       const selected = chosen.includes(u);
@@ -426,7 +471,7 @@ export function createLayer(view: View, preview: Preview, session: Session, cata
     board.endFrame();
     for (const {el} of items.values()) if (!board.has(el)) el.style.display="none";
     const selection = box ? inBox(box) : new Set<string>();
-    for (const u of sim.units) if (!canCommand(perspective,u)) selection.delete(u.id);
+    for (const u of sim.units) if (!canControl(control,u)) selection.delete(u.id);
     board.highlight(selection);
     const muted = crowdedNames(airLabels);
     for (const plate of airLabels) plate.el.classList.toggle("crowded-name", muted.has(plate));
@@ -475,6 +520,7 @@ export function createLayer(view: View, preview: Preview, session: Session, cata
   }
   function invalidateIcons() { iconsChanged = true; }
   return { sync, draw, hits, onPlate, visibleType, hover, invalidateIcons, get rosterVersion() { return rosterVersion; }, close() {
+    if (smoothing.get(view) === advance) smoothing.set(view, undefined);
     for (const f of fires.values()) { f.group.removeFromParent(); f.dispose(); }
     fog?.dispose();
     visuals.dispose();

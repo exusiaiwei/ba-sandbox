@@ -1,4 +1,4 @@
-// 三名同名队友，验证房间界面与席位、断线、补位联动。实战操控另见 combat/room-match.browser.mjs。
+// 三名同名队友，验证房间界面与操控权、旁观、重连联动。实战操控另见 combat/room-match.browser.mjs。
 // node tests/room-battle.browser.mjs [Playwright 的 index.mjs 绝对路径]
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -37,24 +37,29 @@ async function client() {
 }
 
 const synced = p => p.waitForFunction(() => sb.store.roomProvider?.synced &&
-  sb.store.table?.battle.supported && sb.store.table.activity?.map && sb.editor.writable);
+  sb.store.table?.battle.supported && sb.store.table.activity?.map);
 const waitStage = (p, stage) => p.waitForFunction(text => document.querySelector("#roomContext").textContent === text, stage);
 const start = p => p.evaluate(() => sb.store.table.battle.start(sb.room.name, sb.store.table.activity.map));
-const joinGuest = p => p.evaluate(() => sb.store.table.battle.join(sb.room.name));
+const choose = (p, role) => p.evaluate(role => sb.store.table.battle.setControl(role), role);
 
-async function check(p, seat) {
-  await waitStage(p, "交战中");
-  await p.waitForFunction(() => document.querySelector("#memberCount").textContent === "交战中 · 3 人");
+async function check(p, seat, sides = ["A", "B", "watch"]) {
+  await waitStage(p, "推演中");
+  await p.waitForFunction(() => document.querySelector("#memberCount").textContent === "推演中 · 3 人");
   assert.equal(await p.isDisabled("#lectureToggle"), true);
-  assert.equal(await p.locator("#memberPanel footer").evaluate(el => el.hidden), seat !== "plan");
+  assert.equal(await p.locator("#memberPanel footer").evaluate(el => el.hidden), true);
+  assert.equal(await p.locator("#roomMembers button").count(), 0);
   for (const selector of ["#memberList .member-row", "#roomMembers li"]) {
+    await p.waitForFunction(({ selector, sides }) =>
+      Array.from(document.querySelectorAll(selector), el => el.querySelector("[data-seat]")?.dataset.seat).sort().join() === sides.join(),
+      { selector, sides });
     const rows = await p.locator(selector).evaluateAll(els => els.map(el => ({
       role: el.querySelector("[data-seat]")?.dataset.seat, self: el.textContent.includes("我"),
-      name: el.textContent.includes("同名"),
+      host: el.textContent.includes("托管"), name: el.textContent.includes("同名"),
     })));
-    assert.deepEqual(rows.map(row => row.role).sort(), ["A", "B", "plan"]);
+    assert.deepEqual(rows.map(row => row.role).sort(), sides);
     assert.ok(rows.every(row => row.name));
     assert.deepEqual(rows.filter(row => row.self).map(row => row.role), [seat]);
+    assert.equal(rows.filter(row => row.host).length, 1);
   }
 }
 
@@ -70,34 +75,40 @@ async function exercise() {
   await b.click("#roomMembers button");
   assert.notEqual(await b.evaluate(() => sb.room.following), null);
   await start(a);
-  await waitStage(b, "等待对战");
+  await waitStage(b, "推演中");
   assert.equal(await b.evaluate(() => sb.room.following), null);
   assert.equal(await b.locator("#roomMembers button").count(), 0);
-  console.log("托管后停止跟随，讲解与对战互斥");
+  assert.equal(await a.evaluate(() => sb.store.table.battle.state.control), "all");
+  assert.equal(await b.evaluate(() => sb.store.table.battle.state.control), "watch");
+  console.log("发起即同步全房，停止跟随，讲解与推演互斥");
   await c.click("#roomBtn");
-  await c.locator("#roomLobbyList").getByText(/等待对战/).waitFor();
+  await c.locator("#roomLobbyList").getByText(/推演中/).waitFor();
   const key = await a.evaluate(() => sb.store.room.key);
   assert.ok(!(await c.innerHTML("#roomLobbyList")).includes(key));
-  await joinGuest(b);
-  await c.locator("#roomLobbyList").getByText(/交战中/).waitFor();
+  await Promise.all([choose(a, "A"), choose(b, "B")]);
   await c.click("#roomLobbyList [data-join-id]");
   await synced(c);
-  await Promise.all([check(a, "A"), check(b, "B"), check(c, "plan")]);
-  assert.equal(await c.locator("#roomMembers button").count(), 0);
-  assert.match(await c.getAttribute("#replayBtn", "title"), /结束当前对战/);
+  await Promise.all([check(a, "A"), check(b, "B"), check(c, "watch")]);
+  assert.match(await c.getAttribute("#replayBtn", "title"), /结束当前推演/);
+  await c.waitForFunction(() => document.querySelectorAll("#memberDots .ready").length === 3);
   await c.click("#memberBtn");
-  assert.ok(await c.isVisible("#memberRoom"));
-  assert.match(await c.textContent("#memberScene"), /交战中/);
-
-  console.log("大厅、第三人中途加入、同名成员身份通过");
+  assert.ok(await c.isVisible("#memberPanel"));
+  assert.match(await c.textContent("#memberScene"), /推演中/);
+  await c.click("#memberBtn");
+  await c.click("#chatBtn");
+  await c.fill("#chatInput", "刚进房，可以看到推演");
+  await c.click("#chatSend");
+  await a.waitForFunction(() => document.querySelector("#chatLog").textContent.includes("刚进房，可以看到推演"));
+  await c.click("#chatClose");
+  console.log("大厅、第三人中途加入、同名成员身份和全房聊天通过");
+  await choose(c, "B");
+  await check(a, "A", ["A", "B", "B"]);
   await b.evaluate(() => sb.store.roomProvider.disconnect());
-  await waitStage(a, "等待对战");
-  await waitStage(c, "等待对战");
+  await a.waitForFunction(() => document.querySelector("#memberCount").textContent === "推演中 · 2 人");
+  await waitStage(c, "推演中");
   await b.evaluate(() => sb.store.roomProvider.connect());
   await synced(b);
-  await waitStage(b, "等待对战");
-  await joinGuest(c);
-  await Promise.all([check(a, "A"), check(c, "B"), check(b, "plan")]);
+  await Promise.all([check(a, "A"), check(c, "B"), check(b, "watch")]);
   await a.evaluate(() => sb.store.roomProvider.disconnect());
   for (const p of [b, c]) {
     await waitStage(p, "一起规划");
@@ -111,7 +122,7 @@ async function exercise() {
     return !!key && key === sb.store.room.key;
   }), true);
   assert.deepEqual(errors, []);
-  console.log("同名成员、大厅、跟随与讲解、断线补位、托管离开后恢复规划通过");
+  console.log("多人同侧、断线重入自动旁观、托管离开后恢复规划通过");
 }
 
 try {

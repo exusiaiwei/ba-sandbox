@@ -8,7 +8,7 @@ export const retreat = glyph("M10 4H4V20H10M8 12H21M16 7L21 12 16 17");
 export const clockControls = `<button class="rp-play" data-key="Space" title="开始推演（空格）">${play}</button>
     <time class="rp-time"><b>00:00</b><small>.00</small></time>`;
 
-/** 单机和房间时钟使用相同精度。只有托管席可以改变联机对战时间。 */
+/** 单机和房间时钟使用相同精度。多人推演的时间由房间共享。 */
 export function bindClock(bar: HTMLElement) {
   const whole = bar.querySelector("time b")!, sub = bar.querySelector("time small")!;
   const toggle = bar.querySelector<HTMLButtonElement>('[data-key="Space"]')!;

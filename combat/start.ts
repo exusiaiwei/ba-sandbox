@@ -1,13 +1,16 @@
-import { localBoard } from "../src/main";
+import type { localBoard } from "../src/main";
 import { hasPopover } from "../src/shell-ui";
-import { canCommand } from "./perspective.ts";
+import { connectDrill, type RoomDrill } from "./room-match";
+import { canControl, executeDrillOrder, purchaseSpec, MAX_BATCH, type Issue, type Control } from "./drill-orders";
+import { installDrillAgent } from "./drill-agent";
+import type { Purchase } from "./reinforcements";
+import type { Point } from "../src/route";
 import { orderIconSvg } from "../src/game-icons";
-import { fireControl, type Team } from "./engine/engagement.ts";
-import { boost } from "./flight";
+import { type Team } from "./engine/engagement.ts";
 import { available } from "./strike.ts";
-import { ability, modes } from "./commands.ts";
+import { modes } from "./commands.ts";
 import { bindOrders, type UI } from "./input.ts";
-import { acceptsAbility, commandTiles, payloads, returnToBase } from "./controls.ts";
+import { commandTiles, payloads, returnToBase } from "./controls.ts";
 import { instruments } from "./hud.ts";
 import { refitEditor } from "./refit";
 import { reserveQueue } from "./reserve";
@@ -18,9 +21,14 @@ import { createLayer, type Preview } from "./layer";
 import { configuredCard } from "./session.ts";
 import "./style.css";
 
-const board=localBoard!, view=board.view;
-const combat=localClock(board);
-if (import.meta.env.DEV) Object.assign((window as unknown as {sb:object}).sb, {combat});
+type Board = NonNullable<typeof localBoard>;
+function runtime(board: Board) {
+  const combat=localClock(board);
+  board.view.onFrame(()=>draw?.());
+  if (import.meta.env.DEV) Object.assign((window as unknown as {sb:object}).sb, {combat});
+  return combat;
+}
+let clock: ReturnType<typeof runtime> | undefined;
 const message=document.createElement("div");
 message.id="battle-message";
 message.setAttribute("role","status");
@@ -32,16 +40,26 @@ function notify(text:string) {
   timer=window.setTimeout(()=>message.replaceChildren(),3400);
 }
 let draw:(()=>void)|undefined;
-view.onFrame(()=>draw?.());
 
-export async function enter() {
+export async function enter(board: Board, shared?: RoomDrill) {
+  const view=board.view, combat=clock ??= runtime(board);
   const controller=new AbortController(), {signal}=controller;
   const capture={capture:true,signal};
   let preview:Preview|undefined, layer:ReturnType<typeof createLayer>|undefined;
-  const owned=!combat.current;
+  const follower = !!shared && !shared.isHost;
+  const owned = !combat.current || !!shared;
+  if (shared && combat.current) combat.close();
+  function depart() {
+    if (!shared) return exit();
+    if (!shared.current()) return exit();
+    if (shared.isHost) void shared.channel.leave().catch(e=>notify(e.message));
+    else shared.room.leave();
+  }
+  shared?.onExit(()=>{ if (!shared.current()) exit(); });
   function exit() { leave(false); }
   function leave(detached:boolean) {
     if(signal.aborted) return;
+    shared?.onExit();
     controller.abort();
     draw=undefined;
     if(!detached) {
@@ -49,12 +67,13 @@ export async function enter() {
     }
     layer?.close();
     message.replaceChildren();
-    document.body.classList.remove("combat-open");
+    document.body.classList.remove("combat-open","hosted-open");
     preview?.close();
   }
   function block(e:Event) { e.preventDefault(); e.stopImmediatePropagation(); }
   try {
-    const host=preview=board.beginPreview(exit);
+    const host=preview=board.beginPreview(exit,!!shared);
+    if (shared) document.body.classList.add("hosted-open");
     document.body.classList.add("combat-open");
     // T 和 F 在战斗中用于下达命令，规划快捷键留待返回部署后再显示。
     for(const button of document.querySelectorAll<HTMLButtonElement>("#viewSeg [data-v], #fitBtn")) {
@@ -62,27 +81,31 @@ export async function enter() {
       button.title=title.split("（")[0];
       signal.addEventListener("abort",()=>{ button.title=title; });
     }
-    const toolbar=playbar(signal,exit,combat);
+    const toolbar=playbar(signal,depart,combat,notify,shared);
     message.replaceChildren();
     for (const event of ["drop","dragover","dragenter"]) window.addEventListener(event,block,capture);
     function loading(e:KeyboardEvent) {
       if(e.key==="Escape" && hasPopover()) return;
       block(e);
-      if(e.code==="Escape") exit();
+      if(!shared && e.code==="Escape") exit();
     }
     window.addEventListener("keydown",loading,capture);
     signal.addEventListener("abort",combat.onClose(()=>leave(true)));
     const world=await combat.open({}, {
-      deployment:host.marks, report:notify, signal,
+      deployment:follower ? [] : host.marks, report:notify, signal, roomCurrent:shared?.current,
     });
     if(signal.aborted) return;
     window.removeEventListener("keydown",loading,true);
     const {session:s}=world;
-    const models=layer=createLayer(view,host,s,world.environment.catalog);
+    const models=layer=createLayer(view,host,s,world.environment.catalog,follower);
     const selected=s.field.filter(u=>host.selected.includes(u.id));
     const ui:UI={perspective:"all",units:selected,mission:{ammo:"he",duration:"short",pattern:"point"}};
-    const input=bindOrders({selection:ui,view,board:host,models,world,update,notify,signal});
-    const render=instruments(s,ui,signal,dispatch,input.choose,update,world.environment.catalog);
+    let bridge: ReturnType<typeof connectDrill> | undefined;
+    const control = (): Control => shared ? bridge?.control() ?? "watch" : ui.perspective;
+    const issue: Issue = (order,job) => bridge ? bridge.issue(order,job) :
+      executeDrillOrder(world,order,order.kind==="freeAir"?"all":control(),job??signal,notify);
+    const input=bindOrders({selection:ui,view,board:host,models,world,update,notify,signal,issue,control,follower});
+    const render=instruments(s,ui,signal,dispatch,input.choose,update,world.environment.catalog,issue,notify);
     const side=document.createElement("div");
     side.id="reserve-team";
     side.innerHTML='<button data-team="A">蓝方</button><button data-team="B">红方</button>';
@@ -90,15 +113,8 @@ export async function enter() {
     free.textContent="自由空战";
     free.title="固定翼免费出动，无排队和数量限制，燃油和武器弹药无限";
     free.className="free-air";
-    free.onclick=()=>{
-      s.sim.freeAir=!s.sim.freeAir;
-      if (s.sim.freeAir) for (const u of s.field) if (u.flight) {
-        u.flight.fuel=1;
-        u.ammo=u.card.guns.map(g=>g.quantity);
-      }
-      queue.render();
-      update();
-    };
+    free.onclick=()=>void issue({kind:"freeAir",enabled:!s.sim.freeAir})
+      .then(()=>{ queue.render(); update(); }).catch(e=>notify(e.message));
     side.append(free);
     const reserveActions=document.createElement("div");
     reserveActions.id="reserve-actions";
@@ -112,11 +128,13 @@ export async function enter() {
     signal.addEventListener("abort",()=>side.remove());
     let library=false, team:Team="A";
     const shop = { cards: world.cards, environment: world.environment, get freeAir() { return s.sim.freeAir; },
-      reinforceBatchAt: world.reinforceBatchAt };
+      maxBatch:MAX_BATCH,
+      reinforceBatchAt:(team:Team,point:Point,orders:Purchase[],job:AbortSignal)=>
+        issue({ kind:"reinforce",team,point,purchases:orders.map(purchaseSpec) },job) };
     const editor=refitEditor(shop,signal);
-    const cargo=loadoutPanel(world,signal,editor,(order,existing)=>{
+    const cargo=loadoutPanel(world,signal,editor,async (order,existing)=>{
       try {
-        s.outfit(existing,order.passengers??[],order.freight);
+        await issue({kind:"outfit",ids:[existing.id],...purchaseSpec(order)});
         picker(false);
         update();
       } catch(error) { notify((error as Error).message); }
@@ -126,15 +144,16 @@ export async function enter() {
       picker(false);
       input.reset();
       message.replaceChildren();
-    },dispatch,notify);
+    },dispatch);
     function picker(open:boolean,sideTeam:Team=team) {
       if (!library && !open) return;
       cargo.close();
       queue.clear();
-      library=open; team=ui.perspective==="all" ? sideTeam : ui.perspective;
+      const role = control();
+      library=open; team=role==="A" || role==="B" ? role : sideTeam;
       for(const b of side.querySelectorAll<HTMLButtonElement>("button[data-team]")) {
         b.setAttribute("aria-pressed",String(b.dataset.team===team));
-        b.disabled=ui.perspective!=="all" && b.dataset.team!==team;
+        b.disabled=role!=="all" && b.dataset.team!==team;
       }
       host.library(!open?null:{
         allowed:id=>world.cards.has(id), enemy:team==="B",
@@ -148,22 +167,28 @@ export async function enter() {
     }
     side.onclick=e=>{
       const key=(e.target as Element).closest("button")?.dataset.team;
-      if(ui.perspective==="all" && (key==="A"||key==="B") && key!==team) { picker(true,key); update(); }
+      if(control()==="all" && (key==="A"||key==="B") && key!==team) { picker(true,key); update(); }
     };
-    refill.onclick=()=>{
-      const kg=ui.units.reduce((n,u)=>n+s.reinforcements.refill(u),0);
-      notify(kg>0?"已装载 "+Math.floor(kg)+" kg 补给":"请在己方入口停稳，检查剩余载重和点数");
-      update();
-    };
+    refill.onclick=()=>void issue({kind:"refill",ids:ui.units.map(u=>u.id)})
+      .then(update).catch(e=>notify(e.message));
     retreat.onclick=e=>{
       picker(false);
       dispatch("KeyB",e.shiftKey);
     };
+    const observers = new Set<()=>void>();
+    let priorRole: Control | undefined;
     let lastSim=s.sim;
     let lastEvent:typeof s.sim.events[number]|undefined;
     function update() {
       if(signal.aborted)return;
-      if(s.sim.finished)return exit();
+      if(s.sim.finished)return depart();
+      const role=control();
+      if (shared && priorRole!==undefined && priorRole!==role) {
+        picker(false);
+        input.reset();
+        ui.units=[];
+      }
+      priorRole=role;
       if(lastSim!==s.sim) {
         lastSim=s.sim;
         picker(false);
@@ -174,14 +199,16 @@ export async function enter() {
       const {sim}=s;
       if(ui.units.length) {
         const ids=new Set(ui.units.map(u=>u.carrierId??u.id));
-        ui.units=s.field.filter(u=>ids.has(u.id) && canCommand(ui.perspective,u));
+        ui.units=s.field.filter(u=>ids.has(u.id) && canControl(role,u));
         if(!ui.units.length && ui.mode!=="reinforce") input.disarm();
       }
       input.track();
-      models.sync(ui.perspective);
+      models.sync(ui.perspective,role);
       input.camera();
-      bar.render(library);
+      bar.render(library,role,bridge?.remote);
+      for(const listener of observers) listener();
       if (library) {
+        free.disabled=!!shared && role!=="all";
         free.setAttribute("aria-pressed",String(s.sim.freeAir));
         const selected=ui.units.length>0 && ui.units[0].team===team;
         const {funds}=s.reinforcements.status(team);
@@ -206,7 +233,7 @@ export async function enter() {
       }
     }
     async function action(key:string,shift:boolean) {
-      if(key==="exit") return exit();
+      if(key==="exit") return depart();
       if(key.startsWith("pov:")) {
         const next=key.slice(4);
         if(next===ui.perspective || (next!=="A" && next!=="B" && next!=="all")) return;
@@ -225,8 +252,8 @@ export async function enter() {
         const unit=ui.units[0];
         if(!unit || !s.canRefit(unit))return;
         input.disarm();
-        editor.open([unit.card],unit.team,([card])=>{
-          s.refit(unit,card);
+        editor.open([unit.card],unit.team,async ([card])=>{
+          await issue({kind:"refit",ids:[unit.id],mods:card.mods??{}});
           update();
         });
         return;
@@ -242,10 +269,15 @@ export async function enter() {
       if(key==="KeyL" && shift) key="load";
       if(bar.owns(key)) {
         if(cargo.active && ["Space","step","ArrowRight"].includes(key)) return notify("请先确认配载或返回单位库");
+        if (bridge && key!=="Escape" && key!=="menu") {
+          bar.closeMenu();
+          return bridge.time(key,shift);
+        }
         return bar.action(key,shift);
       }
       if(key==="Escape" && library) { picker(false); return; }
       if(key==="KeyN") {
+        if(control()==="watch") return notify("先在右上角选择操作阵营");
         if (!s.reinforcements.entries.size) return notify("此地图没有增援入口");
         input.reset();
         picker(!library,ui.units[0]?.team??team);
@@ -272,40 +304,24 @@ export async function enter() {
           }
           return;
         }
-        if(key==="KeyU") {
-          if(ui.mode!=="unload") input.disarm();
-          const result=await world.unload.press(units,shift);
-          ui.mode=result===undefined?"unload":undefined;
-          if(result===0) notify("没有可卸载的乘员或物资");
-          return;
-        }
+        const ids=units.map(u=>u.id);
         const previous=ui.mode;
         input.disarm();
-        if(key==="KeyB"){
-          const results=await Promise.all(units.map(u=>s.reinforcements.retreat(u,undefined,shift)));
-          const failed=results.filter(ok=>!ok).length;
-          if (!signal.aborted && failed) notify(`${failed} 个单位无法返回基地，请检查己方入口和路线`);
+        if(key==="KeyU") {
+          if(previous!=="unload") ui.mode="unload";
+          else await issue({kind:"unload",ids,append:shift});
+        } else if(key==="KeyB"){
+          await issue({kind:"retreat",ids,append:shift});
         } else if(key==="KeyE"){
-          for(const u of units) { s.stop(u); if(u.designation)world.designate(u,null); }
+          await issue({kind:"stop",ids});
         } else if(key==="KeyH"){
-          const hold=!units.every(u=>u.returnFire);
-          for(const u of units) u.returnFire=hold;
+          await issue({kind:"returnFire",ids,enabled:!units.every(u=>u.returnFire)});
         } else if(key==="KeyK"){
-          const off=!units.every(u=>u.weaponsOff);
-          for(const u of units) fireControl(u,off);
+          await issue({kind:"weaponsOff",ids,enabled:!units.every(u=>u.weaponsOff)});
         } else if(key==="KeyZ"||key==="KeyX"||key==="KeyV"){
-          const users=units.filter(u=>acceptsAbility(u,tile.icon));
-          if (tile.icon==="afterburner") {
-            const on=!users.every(u=>u.flight?.boost);
-            for(const u of users) boost(u,on);
-            return;
-          }
-          const radar=key==="KeyZ" && users.some(u=>u.card.radar);
-          const turnOn=!users.every(u=>u.radar);
-          const used=users.map(u=>radar ? world.radar(u,turnOn) : ability(u,key,s.sim.time,s.houses)).some(Boolean);
-          if(!used) notify("能力暂不可用");
+          await issue({kind:"ability",ids,ability:tile.icon});
         } else if(tile.icon==="laser"){
-          if(units.some(u=>u.designation)) for(const u of units)world.designate(u,null);
+          if(units.some(u=>u.designation)) await issue({kind:"clearLaser",ids});
           else if(previous!=="laser") ui.mode="laser";
         } else if(tile.icon==="load"){
           if(previous!=="load")ui.mode="load";
@@ -325,6 +341,13 @@ export async function enter() {
       void action(key,shift).catch(e=>{ if(!signal.aborted) notify(e.message); }).finally(update);
     }
     window.addEventListener("keydown",e=>{
+      if (shared && ((e.target instanceof Element && e.target.closest("#chatPanel,#memberPanel,#chatBtn,#drillControl")) ||
+          (e.key==="Enter" && !editor.active && !library))) return;
+      if (shared && hasPopover()) {
+        if (e.key==="Escape" || e.code==="Space" && e.target instanceof HTMLButtonElement) return;
+        if (!e.ctrlKey && !e.metaKey && !e.altKey) block(e);
+        return;
+      }
       if(editor.active) { e.stopImmediatePropagation(); return; }
       if(e.key==="Escape" && hasPopover()) return;
       const field=e.target instanceof HTMLInputElement||e.target instanceof HTMLSelectElement;
@@ -348,7 +371,7 @@ export async function enter() {
       if(e.code.startsWith("Shift") && ui.mode && !ui.mission.start && ui.mode!=="unload" && ui.mode!=="reinforce") { input.disarm();update(); }
     },capture);
     window.addEventListener("blur",()=>input.sight("release"),capture);
-    document.addEventListener("visibilitychange",()=>{ if(document.hidden){combat.pause();update();} },{signal});
+    document.addEventListener("visibilitychange",()=>{ if(!shared && document.hidden){combat.pause();update();} },{signal});
     draw=()=>models.draw(s.sim,ui.units,ui.box,ui.arrow,ui.mode==="mission"?ui.mission:undefined);
     // 暂停时也要跟随图层切换和 2D/3D 相机重建，保留原选中项和增援队列。
     host.onRefresh(what=>{
@@ -360,6 +383,14 @@ export async function enter() {
       update();
     });
     signal.addEventListener("abort",combat.subscribe(update));
+    if(shared) {
+      bridge=connectDrill(shared,world,bar,signal,update,notify);
+      bridge.bind();
+      if(import.meta.env.DEV) installDrillAgent(world,shared,control,issue,signal,fn=>{
+        observers.add(fn);
+        return ()=>{ observers.delete(fn); };
+      });
+    }
     if(world.skipped.length) {
       const badMods=new Set<string>();
       for(const m of host.marks) {
@@ -369,9 +400,10 @@ export async function enter() {
       const reason=badMods.size?" · 请检查改装选项 "+[...badMods].slice(0,3).join("、"):" · 请检查阵营、落点和楼内容量";
       notify("已带入 "+s.field.length+" 个单位，跳过 "+world.skipped.length+" 个部署"+reason);
     }
+    if (follower) return update();
     if (!s.reinforcements.entries.size) {
       notify(s.field.length ? "此地图没有增援入口" : "此地图没有增援入口，请返回部署摆放单位");
-    } else if(!s.field.length) {
+    } else if(!s.field.length && !shared) {
       picker(true);
       if(!world.skipped.length) notify("当前地图没有部署 · 点单位加入队列，再点地图派出整批");
     }
@@ -379,6 +411,7 @@ export async function enter() {
   } catch(error) {
     if(signal.aborted)return;
     exit();
+    if (shared) throw error;
     notify((error as Error).message);
   }
 }

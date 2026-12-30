@@ -27,16 +27,21 @@ try {
   await page.waitForFunction(() => window.sb?.view.renderer);
   // 仍使用同一份沙盘数据和视野；无人观看时跳过 WebGL 绘制。
   await page.evaluate(() => { sb.view.renderer.render = () => {}; });
-  await page.waitForFunction(() => sb.editor.writable && sb.store.roomProvider?.synced &&
-    sb.store.table?.battle.supported && sb.view.hf && document.querySelector("#loading").hidden);
-  const label = side === "A" ? "发起对战" : "加入对战";
-  await page.getByRole("button", { name: label, exact: true }).click();
-  await page.waitForFunction(side => sb.player?.observe()?.side === side ||
-    (!document.querySelector("#planImportResult").hidden && !document.querySelector("#hostedMatch")), side);
+  await page.waitForFunction(() => sb.store.table?.battle.supported &&
+    sb.view.hf && document.querySelector("#loading").hidden);
+  // A 可从空沙盘发起。已在推演中的房间会自动跟随，不能等待恢复规划编辑权限。
+  if (side === "A") {
+    await page.waitForFunction(() => sb.store.table?.battle.state ||
+      document.querySelector('#combatEntry[aria-label="开始推演"]:enabled'));
+    if (!await page.evaluate(() => !!sb.store.table?.battle.state)) await page.click("#combatEntry");
+  }
+  await page.waitForSelector("#drillControl:enabled");
+  await page.selectOption("#drillControl", side);
+  await page.waitForFunction(side => sb.player?.observe()?.side === side, side);
   const player = await page.evaluateHandle(() => sb.player);
-  if (!await player.evaluate(p => !!p?.observe())) throw Error(await page.textContent("#planImportResult") || "未能入座");
+  if (!await player.evaluate(p => !!p?.observe())) throw Error(await page.textContent("#planImportResult") || "未能选择操控方");
   let input;
-  // 席位关闭后离开，绝不重新绑定下一局。慢读者只取最新观测。
+  // 推演结束后离开，绝不重新绑定下一局。慢读者只取最新观测。
   await page.exposeFunction("onSeatFrame", frame => send({ event: "frame", frame }));
   await page.exposeFunction("onSeatClosed", () => { input?.close(); stdin.pause(); });
   await player.evaluate(p => {
@@ -54,18 +59,16 @@ try {
       const { op, order } = request;
       if (op === "close") break;
       if (op === "pause" || op === "play") {
-        if (side !== "A") throw Error("仅托管席可以控制时间");
         const pause = op === "pause";
         if (await player.evaluate((p, paused) => p.observe()?.paused !== paused, pause)) {
-          if (!await page.isEnabled("#hostedPlay")) throw Error("等待另一席加入");
-          await page.click("#hostedPlay");
+          await page.click('#battle-play [data-key="Space"]');
           await page.waitForFunction(v => sb.player?.observe()?.paused === v, pause, { timeout: 5000 });
         }
         await send({ id: request.id, ok: true });
         continue;
       }
       const result = await player.evaluate((p, { op, order }) => {
-        if (!p.observe()) return { ok: false, reason: "对战已结束" };
+        if (!p.observe()) return { ok: false, reason: "推演已结束" };
         if (op === "observe") return { ok: true, frame: p.observe() };
         if (op === "issue") return p.issue(order);
         if (op !== "subscribe" && op !== "unsubscribe") return { ok: false, reason: "未知操作" };

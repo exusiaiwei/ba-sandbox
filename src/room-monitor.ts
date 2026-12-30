@@ -1,4 +1,4 @@
-import { battleRole, battleRoles, battleStage } from "./room-battle";
+import { battleRole, battleLabel, battleStage } from "./room-battle";
 import type { ReplayPlayer } from "./replay-view";
 import type { Room } from "./room";
 import type { Store } from "./store";
@@ -9,6 +9,7 @@ import "./room-monitor.css";
 
 interface Health {
   revision?: number;
+  drill?: string;
   phase: "ready" | "loading" | "connecting" | "download" | "decode" | "upload" | "error";
   percent?: number;
   latency?: number;
@@ -41,7 +42,8 @@ export function setupRoomMonitor(store: Store, room: Room, replay: ReplayPlayer,
     const table = store.table!;
     const scene = table.activity;
     const target = scene?.replay;
-    const matched = scene?.map && (target ? store.shared?.replayId === target.replayId
+    const streaming = !table.battle?.state || table.battle.streaming;
+    const matched = streaming && scene?.map && (target ? store.shared?.replayId === target.replayId
       : !store.shared && slug() === scene.map);
     const mapTransfer = roomMapTransfer(store);
     const transfer = mapTransfer ?? replay.transfer;
@@ -54,7 +56,7 @@ export function setupRoomMonitor(store: Store, room: Room, replay: ReplayPlayer,
       const goal = Number(timeline.get("baseTMs")) + elapsed * Number(timeline.get("speed"));
       if (Number.isFinite(goal)) drift = Math.round(Math.abs(goal - replay.tMs) / 100) / 10;
     }
-    return { phase, drift, revision: scene?.revision, percent: transfer?.percent,
+    return { phase, drift, revision: scene?.revision, drill: table.battle?.state?.id, percent: transfer?.percent,
       latency: table.latency, samples: [...table.samples], hidden: document.hidden, fps };
   }
 
@@ -64,21 +66,22 @@ export function setupRoomMonitor(store: Store, room: Room, replay: ReplayPlayer,
     const activity = store.table.activity;
     const recording = activity?.replay;
     const battle = store.table.battle?.state;
-    panel.querySelector("footer")!.hidden = !!battle?.seat;
+
     const rows = document.createDocumentFragment(), dots = document.createDocumentFragment();
     let count = 0, synced = 0;
     for (const [id, state] of aw.getStates()) {
       if (typeof state.user?.name !== "string") continue;
       const self = id === aw.clientID;
-      const role = battleRole(battle, self ? undefined : id);
+      const peerId = self ? undefined : id;
+      const role = battleRole(battle, peerId), label = battleLabel(battle, peerId);
       const data: Health | undefined = self ? health() : state.health;
-      const phase = data && data.revision === activity?.revision && Object.hasOwn(phaseNames, data.phase)
+      const phase = data && data.revision === activity?.revision && data.drill === battle?.id && Object.hasOwn(phaseNames, data.phase)
         ? data.phase : "loading";
       const behind = phase === "ready" && Number(data?.drift) >= 1;
       const ok = phase === "ready" && !behind;
       if (ok) synced++;
       const dot = node("i");
-      dot.title = state.user.name + (self ? "（我）" : "") + (role ? " · " + battleRoles[role] : "") + " · " + (behind ? "进度有偏差" : phaseNames[phase]);
+      dot.title = state.user.name + (self ? "（我）" : "") + (role ? " · " + label : "") + " · " + (behind ? "进度有偏差" : phaseNames[phase]);
       dot.className = ok ? "ready" : phase === "error" ? "error" : "waiting";
       if (++count <= 10) dots.append(dot);
       const row = node("div");
@@ -90,7 +93,7 @@ export function setupRoomMonitor(store: Store, room: Room, replay: ReplayPlayer,
       if (self) name.append(node("small", "我"));
       if (id === store.lecturer) name.append(node("b", "讲解"));
       if (role) {
-        const seat = node("b", battleRoles[role]);
+        const seat = node("b", label);
         seat.dataset.seat = role;
         name.append(seat);
       }
@@ -122,14 +125,17 @@ export function setupRoomMonitor(store: Store, room: Room, replay: ReplayPlayer,
     }
     $("memberList").replaceChildren(rows);
     $("memberDots").replaceChildren(dots);
-    const stage = recording ? "复盘" : battle ? battleStage(battle) : "规划";
+    const stage = recording ? "复盘" : battle ? battleStage() : "规划";
     $("memberCount").textContent = !store.table.ready ? "未连接" : stage + " · " + count + " 人";
     $("memberScene").textContent = stage + " · " + room.mapName(recording?.mapSlug ?? activity?.map ?? slug());
     $("memberScene").title = recording?.fileName ?? "";
-    const you = battle?.seat ? "我方 " + battle.seat : "我在规划";
+    const you = battleLabel(battle);
     $("memberSummary").textContent = !store.table.ready ? "等待连接"
       : battle && synced === count ? you : synced + " / " + count + " 已同步";
     const mapFailed = roomMapTransfer(store)?.step === "error";
+    // 迟到者缺少房间地图时要能重试，加载成功后再跟入推演。
+    panel.querySelector("footer")!.hidden = !!battle && !mapFailed;
+    $("memberRoom").hidden = !!battle;
     retry.hidden = !recording && !mapFailed;
     const mismatch = store.replayVersionMismatch;
     retry.textContent = mapFailed ? "重试地图" : mismatch ? "版本不同" : "重新同步";
@@ -157,7 +163,7 @@ export function setupRoomMonitor(store: Store, room: Room, replay: ReplayPlayer,
   let detach: (() => void) | undefined;
   store.onRoomChange(() => {
     detach?.();
-    detach = store.table?.battle?.subscribe(render);
+    detach = store.table?.battle?.subscribe(sample);
     window.clearInterval(timer);
     button.hidden = panel.hidden = true;
     button.setAttribute("aria-expanded", "false");
@@ -175,7 +181,7 @@ export function setupRoomMonitor(store: Store, room: Room, replay: ReplayPlayer,
   document.addEventListener("visibilitychange", sample);
   button.addEventListener("click", sample);
   $("memberRoom").onclick = () => {
-    if (!store.table?.battle?.state?.seat) $("roomBtn").click();
+    if (!store.table?.battle?.state) $("roomBtn").click();
   };
   retry.onclick = () => {
     if (roomMapTransfer(store)?.step === "error") retryRoomMap(store);

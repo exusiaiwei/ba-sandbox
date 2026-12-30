@@ -1,7 +1,9 @@
 import type { Frame, Order, Point, Side, UnitFrame } from "./room-contract.ts";
 
 export type Pose = { pos: Point; heading: number; altitude: number };
-type Track = { unit: UnitFrame; start: Pose; turn: number };
+type TrackedUnit = Pick<UnitFrame, "id" | "team" | "unitId" | "hp" | "pos" | "heading" | "altitude" | "roof">;
+type PoseFrame = Pick<Frame, "tick" | "time" | "paused"> & { units: TrackedUnit[] };
+type Track = { unit: TrackedUnit; start: Pose; turn: number };
 
 /** 只在相邻两张可见快照之间补帧。丢失目标立即清理，重新点亮不跨段连线。 */
 export class RoomTracks {
@@ -11,14 +13,20 @@ export class RoomTracks {
   private tick = -1;
   private tracks = new Map<string, Track>();
 
-  sync(frame: Frame, now: number) {
+  sync(frame: PoseFrame, now: number, reset = false) {
     const next = new Map<string, Track>();
-    const dt = (frame.time - this.time) * 1000;
-    let changed = false;
+    const elapsed = now - this.start;
+    const fresh = this.tick !== frame.tick;
+    let changed = false, duplicate = !fresh && !reset && !frame.paused && frame.time === this.time;
     for (const unit of frame.units) {
+      // The board positions stationed squads as a group. Break the track on
+      // both entry and exit, even if the same squad keeps its original ID.
       if (unit.hp <= 0) continue;
-      const prev = this.tracks.get(unit.id)?.unit;
-      const start = prev && prev.team === unit.team && prev.unitId === unit.unitId
+      const prev = !reset && this.tracks.get(unit.id)?.unit;
+      const same = prev && prev.team === unit.team && prev.unitId === unit.unitId;
+      duplicate &&= !!same && prev.roof === unit.roof && prev.heading === unit.heading && prev.altitude === unit.altitude &&
+        prev.pos[0] === unit.pos[0] && prev.pos[1] === unit.pos[1];
+      const start = same && prev.roof === undefined && unit.roof === undefined
         ? this.sample(unit.id, now)! : { pos: unit.pos, heading: unit.heading, altitude: unit.altitude ?? 0 };
       const delta = unit.heading - start.heading;
       const turn = Math.atan2(Math.sin(delta), Math.cos(delta));
@@ -26,9 +34,11 @@ export class RoomTracks {
           start.pos[0] !== unit.pos[0] || start.pos[1] !== unit.pos[1]) changed = true;
       next.set(unit.id, { unit, start, turn });
     }
-    const fresh = this.tick !== frame.tick;
-    this.duration = !changed || !fresh || frame.paused || dt <= 0 || dt > 500 || now - this.start > 500
-      ? 0 : Math.min(180, dt);
+    // Local selection and HUD changes re-submit the same snapshot. Keep its
+    // interpolation clock. Playback speed scales world time, not packet rate.
+    if (duplicate && next.size === this.tracks.size) return false;
+    this.duration = !changed || !fresh || frame.paused || frame.time <= this.time || elapsed <= 0 || elapsed > 500
+      ? 0 : Math.min(180, elapsed);
     this.start = now;
     this.tick = frame.tick;
     this.time = frame.time;

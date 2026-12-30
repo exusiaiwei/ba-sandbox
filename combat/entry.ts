@@ -11,8 +11,8 @@ type Board = NonNullable<typeof localBoard>;
 
 function roomAction(id: string) {
   const box = document.createElement("div");
-  box.className = "room-duel";
-  box.innerHTML = `<div><b>双人对战</b><small></small></div>
+  box.className = "room-drill";
+  box.innerHTML = `<div><b>多人推演</b><small></small></div>
     <button type="button" class="primary" id="${id}"></button>`;
   return { box, button: box.querySelector("button")!, hint: box.querySelector("small")! };
 }
@@ -25,15 +25,16 @@ export function setupCombat(board: Board, store: Store, room: Room, replay: Repl
   button.className = "pill-btn";
   button.innerHTML = orderIconSvg("attack", 16) + "<span></span>";
   $("replayBtn").after(button);
-  const local = roomAction("roomDuelCreate"), joined = roomAction("roomDuelAction");
+  const local = roomAction("roomDrillCreate"), joined = roomAction("roomDrillAction");
   const carry = $<HTMLInputElement>("roomCarry");
-  local.button.textContent = "开私密对战";
+  local.button.textContent = "建房推演";
   $("roomLocal").prepend(local.box);
   $("roomIn").querySelector(".lecture-box")!.before(joined.box);
 
   let channel = store.table?.battle;
   let detach: (() => void) | undefined;
-  let refresh: (() => void) | undefined;
+  let mounting = false, retry = 0, failed = "";
+  let checkPreview: (() => void) | undefined;
   let busy = false;
   let messageTimer = 0;
   let wake: (() => void) | undefined;
@@ -45,23 +46,48 @@ export function setupCombat(board: Board, store: Store, room: Room, replay: Repl
     local.box.hidden = hidden || !!store.room || !!packRevision(map());
     joined.box.hidden = hidden || !store.room || !channel?.supported || store.readOnly;
     if (local.box.hidden && joined.box.hidden) return;
-    if (battle) {
-      joined.hint.textContent = battle.guest ? battle.host + " 对 " + battle.guest : battle.host + " 在等红方";
-      joined.button.textContent = battle.guest ? "对战中" : "执红方加入";
-      joined.button.disabled = busy || !!battle.guest || store.lecturer !== null;
+    const units = store.forMap(map()).filter(m => m.type === "unit");
+    const count = units.length ? "蓝 " + units.filter(m => m.color === "own").length +
+      " · 红 " + units.filter(m => m.color === "enemy").length : "空沙盘";
+    local.hint.textContent = carry.checked ? count + " · 带上当前标注" : "从空沙盘开始";
+    local.button.disabled = busy || !board.local;
+    joined.hint.textContent = battle ? "正在跟随房间" : store.lecturer !== null ? "请先结束讲解" : count + " · 全房一起推演";
+    joined.button.textContent = battle ? "同步中" : "开始推演";
+    joined.button.disabled = busy || !!battle || !board.roomReady(map());
+  }
+
+  function report(e: unknown) {
+    closePopovers();
+    const note = $("planImportResult");
+    note.textContent = e instanceof Error ? e.message : "推演未能启动";
+    note.hidden = false;
+    clearTimeout(messageTimer);
+    messageTimer = window.setTimeout(() => { note.hidden = true; }, 5000);
+  }
+
+  // 房间是唯一的入口。推演状态、地图和协作文档可能以任意顺序到达。
+  async function follow() {
+    const table = channel, state = table?.state;
+    if (!table || !state || mounting || inPreview() || state.id === failed) return;
+    if (!board.roomReady(state.map) || state.map !== map()) {
+      if (!retry) retry = window.setTimeout(() => { retry = 0; sync(); }, 350);
       return;
     }
-    const units = store.forMap(map()).filter(m => m.type === "unit");
-    const a = units.filter(m => m.color === "own").length;
-    const b = units.filter(m => m.color === "enemy").length;
-    const why = store.lecturer !== null ? "请先结束讲解" :
-      !a || !b ? "请先摆好红蓝双方单位" : a + b > 96 ? "最多 96 个单位" : "";
-    const count = "蓝 " + a + "  ·  红 " + b;
-    local.hint.textContent = !carry.checked ? "需勾选带上当前地图标注" : why || count + "  ·  带上当前标注";
-    local.button.disabled = busy || !!why || !carry.checked || !board.local;
-    joined.hint.textContent = why || count + "  ·  你执蓝方";
-    joined.button.textContent = "执蓝方发起";
-    joined.button.disabled = busy || !!why;
+    const current = () => store.table?.battle === table && table.state?.id === state.id && map() === state.map;
+    mounting = true;
+    try {
+      const { enter } = await import("./start");
+      if (current() && !inPreview() && board.roomReady(state.map)) {
+        await enter(board, { channel: table, room, current, isHost: state.isHost,
+          readOnly: store.readOnly, onExit(fn) { checkPreview = fn; } });
+      }
+    } catch (e) {
+      if (current()) {
+        failed = state.id;
+        report(e);
+        if (state.isHost) await table.leave().catch(report);
+      }
+    } finally { mounting = false; sync(); }
   }
 
   function sync() {
@@ -71,18 +97,19 @@ export function setupCombat(board: Board, store: Store, room: Room, replay: Repl
       channel = store.table?.battle;
     }
     if (!detach && channel) detach = channel.subscribe(sync);
-    refresh?.();
     wake?.();
     const inRoom = !!store.room, battle = channel?.state;
-    const label = !inRoom ? "战斗模拟" : !battle ? "发起对战" : battle.guest ? "对战中" : "加入对战";
-    button.hidden = replay.active || !!store.shared || (inRoom && (!channel?.supported || store.readOnly || store.lecturer !== null));
-    button.disabled = busy || (inRoom && !!battle?.guest);
-    button.title = !inRoom ? "单机推演 · 双人对战可在房间里发起" : !battle ? "用当前部署对战，你执蓝方" :
-      battle.guest ? battle.host + " 和 " + battle.guest + " 正在对战" : battle.host + " 已开局，点击执红方";
+    checkPreview?.();
+    if (!battle) failed = "";
+    const retrying = battle && failed === battle.id;
+    const label = !inRoom ? "战斗模拟" : !battle ? "开始推演" : retrying ? "重新同步" : "同步推演";
+    button.hidden = replay.active || !!store.shared || (inRoom && (!channel?.supported || (!battle && (store.readOnly || store.lecturer !== null))));
+    button.disabled = busy || (inRoom && (battle ? !retrying : !board.roomReady(map())));
+    button.title = !inRoom ? "单人推演 · 在房间中可一起推演" : battle ? "跟随房间推演" : "从当前沙盘开始，全房一起推演";
     button.setAttribute("aria-label", label);
     button.querySelector("span")!.textContent = label;
-    button.classList.toggle("on", !!battle && !battle.guest);
     updatePanel();
+    if (battle) void follow();
   }
 
   // 建房握手与桌面完成首张地图同步是两件事。只接着进入这一次新建的私密房间。
@@ -93,12 +120,12 @@ export function setupCombat(board: Board, store: Store, room: Room, replay: Repl
         wake = undefined;
         if (error) reject(Error(error)); else resolve();
       };
-      const timeout = setTimeout(() => finish("房间仍在同步，稍后可点「发起对战」"), 10000);
+      const timeout = setTimeout(() => finish("房间仍在同步，稍后可点「开始推演」"), 10000);
       wake = () => {
         const table = store.table, active = table?.activity;
         if (store.room?.key !== key || map() !== slug || active?.replay || (active?.map && active.map !== slug))
           return finish("房间已切换，请重新发起");
-        if (table?.ready && !table.battle.supported) return finish("此房间暂不支持对战");
+        if (table?.ready && !table.battle.supported) return finish("此房间暂不支持推演");
         if (active?.map && table?.ready && store.roomProvider?.synced) finish();
       };
       wake();
@@ -107,37 +134,26 @@ export function setupCombat(board: Board, store: Store, room: Room, replay: Repl
 
   async function launch(createRoom = false) {
     if (inPreview() || busy || button.hidden || button.disabled) return;
-    if (createRoom && (store.room || local.button.disabled || !carry.checked || !board.local || packRevision(map()))) return;
+    if (createRoom && (store.room || local.button.disabled || !board.local || packRevision(map()))) return;
     busy = true;
     sync();
     try {
       if (createRoom) {
         const slug = map();
-        const key = await room.create(true);
+        const key = await room.create(carry.checked);
         if (!key) return;
         await waitForRoom(key, slug);
         if (store.room?.key !== key || channel?.state) return;
       }
       if (store.room) {
-        const table = channel, prior = table?.state?.id;
-        if (!table?.supported || table.state?.guest) return;
-        const { enterRoom } = await import("./room-match");
-        if (channel === table && !inPreview() && prior === table.state?.id)
-          await enterRoom(board, table, room, () => store.table?.battle === table && !store.readOnly,
-            f => { refresh = f; });
+        if (channel?.state) failed = "";
+        else if (channel?.supported && board.roomReady(map())) await channel.start(room.name, map());
       } else if (!createRoom && board.local) {
         const current = board.capture();
         const { enter } = await import("./start");
-        if (current() && board.local) await enter();
+        if (current() && board.local) await enter(board);
       }
-    } catch (e) {
-      closePopovers();
-      const note = $("planImportResult");
-      note.textContent = e instanceof Error ? e.message : "启动对战失败";
-      note.hidden = false;
-      clearTimeout(messageTimer);
-      messageTimer = window.setTimeout(() => { note.hidden = true; }, 4000);
-    } finally { busy = false; sync(); }
+    } catch (e) { report(e); } finally { busy = false; sync(); }
   }
 
   store.onRoomChange(sync);
@@ -151,4 +167,5 @@ export function setupCombat(board: Board, store: Store, room: Room, replay: Repl
   button.onclick = joined.button.onclick = () => void launch();
   local.button.onclick = () => void launch(true);
   sync();
+  return sync;
 }

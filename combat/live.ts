@@ -15,6 +15,8 @@
 // Reacquire unit references by id after restore/reset. Close before changing
 // the rules. Omitting economy lets the editor add reinforcements freely.
 import type { localBoard } from "../src/main";
+import type { HeightField } from "../src/heightfield";
+import type { BuildingHit } from "../src/buildings";
 import type { Mark } from "../src/scene-contract.ts";
 import { fetchCardBytes } from "./card-source.ts";
 import { bindCombat } from "./binding.ts";
@@ -25,9 +27,13 @@ import { Playback, speeds, type Rate } from "./time.ts";
 import type { Rules } from "./reinforcements";
 
 
-export type Sandbox = ReturnType<typeof createSandbox> & Pick<Awaited<ReturnType<typeof bindCombat>>, "environment">;
+export type Sandbox = ReturnType<typeof createSandbox> & Pick<Awaited<ReturnType<typeof bindCombat>>, "environment"> & {
+  hf: HeightField;
+  garrisonAt(p: [number, number]): BuildingHit | null;
+};
 type Options = {
   deployment?: Mark[];
+  roomCurrent?: () => boolean;
   signal?: AbortSignal;
   scenario?: (cards: Map<number,Card>, nav: ReturnType<typeof navigation>) => Promise<Mark[]>;
   report?: (msg: string) => void;
@@ -39,7 +45,7 @@ export function localClock(board: NonNullable<typeof localBoard>) {
   let cleanup: (() => void) | undefined;
   let valid: (() => boolean) | undefined;
   let generation = 0;
-  let frame = 0;
+  let frame = 0, background = 0, shared = false;
   const clock = new Playback();
   const listeners = new Set<(state: Sandbox) => void>();
   const onClose = new Set<() => void>();
@@ -48,6 +54,7 @@ export function localClock(board: NonNullable<typeof localBoard>) {
   }
   function pause() {
     cancelAnimationFrame(frame);
+    clearInterval(background);
     const dt = clock.stop(performance.now());
     if (world?.session.running && dt) world.session.tick(dt);
     world?.session.pause();
@@ -66,7 +73,7 @@ export function localClock(board: NonNullable<typeof localBoard>) {
   }
   function refresh() {
     if (valid && !valid()) return close();
-    if (world) { world.sync(); notify(); }
+    if (world) { if (!shared) world.sync(); notify(); }
   }
   board.onChange(refresh);
   board.onSwitch(() => { if (world || opening) close(); });
@@ -74,8 +81,9 @@ export function localClock(board: NonNullable<typeof localBoard>) {
   async function connect(token: number, rules: Rules, options: Options) {
     await board.ready;
     const hf = board.view.hf, current = board.capture();
-    const local = () => generation === token && board.view.hf === hf && current() && board.local;
-    if (!hf || !local()) throw new Error("请在本地地图中启用推演");
+    const local = () => generation === token && board.view.hf === hf && current() &&
+      (options.roomCurrent ? options.roomCurrent() : board.local);
+    if (!hf || !local()) throw new Error("当前沙盘无法进入推演");
     const data = await fetchCardBytes(options.signal);
     if (!local()) throw new Error("地图或方案已切换");
     const { environment, cards: catalogue } = await bindCombat(board.environment, data, hf.rules);
@@ -86,11 +94,15 @@ export function localClock(board: NonNullable<typeof localBoard>) {
       // UI 推演只读入场副本。显式调用本机开发接口时才跟随编辑器。
       const scenario = (await options.scenario?.(catalogue, nav)) ?? options.deployment;
       if (!local()) throw new Error("地图或方案已切换");
+      const garrisonAt = (p: [number, number]) => board.scenery.garrisonAt(...p);
       const sandbox = createSandbox({ map: slug, spawns, hf, grid: nav.grid, route: nav.route, costs: nav.costs,
         cards: catalogue, marks: () => scenario ?? board.snapshot().marks.slice(),
-        garrisonAt: p => board.scenery.garrisonAt(...p), report: options.report ?? (text => console.warn(text)),
+        garrisonAt, report: options.report ?? (text => console.warn(text)),
       }, rules);
-      world = Object.assign(sandbox, { environment });
+      shared = !!options.roomCurrent;
+      world = Object.assign(sandbox, { environment, hf,
+        garrisonAt: (p: [number, number]) => board.scenery.findBuilding(...p, 1, { includeNonEnterable: true, includeDestroyed: true }),
+      });
       cleanup = nav.close;
       valid = local;
       return world;
@@ -130,13 +142,21 @@ export function localClock(board: NonNullable<typeof localBoard>) {
       cancelAnimationFrame(frame);
       if (!s.session.running) clock.start(performance.now());
       s.session.play();
-      function tick() {
+      function advance() {
         if (s !== world || !s.session.running) return;
         if (!valid?.()) return close();
-        s.session.tick(clock.elapsed(performance.now()));
-        frame = requestAnimationFrame(tick);
+        const dt = clock.elapsed(performance.now());
+        // 托管页切到后台也继续运行，系统挂起后避免一次补算整段空档。
+        s.session.tick(shared ? Math.min(dt, clock.speed) : dt);
         notify();
       }
+      function tick() {
+        if (s !== world || !s.session.running) return;
+        frame = requestAnimationFrame(tick);
+        advance();
+      }
+      clearInterval(background);
+      if (shared) background = window.setInterval(() => { if (document.hidden) advance(); }, 100);
       frame = requestAnimationFrame(tick);
     },
     async step(seconds = 1) {
